@@ -1,0 +1,182 @@
+<title>PiNode 字体配色三选一</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap">
+<style>
+/* 布局概念：三套方案用同一段界面，上下排列，只换字体、字号和颜色。 */
+:root{color-scheme:dark;--page:#0e0e0f;--fg:#e6e6e6;--fg-2:#9a9a9a;--line:rgba(255,255,255,.08)}
+*{box-sizing:border-box}
+body{background:var(--page);color:var(--fg);font:15px/1.65 "Inter","Noto Sans SC",sans-serif;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:40px 72px}
+.page{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:56px}
+h1{font-size:26px;font-weight:600;margin:0}
+h2{font-size:19px;font-weight:600;margin:0}
+.lede,.note{color:var(--fg-2);max-width:72ch;margin:8px 0 0;text-wrap:pretty}
+.diag{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px 32px;margin-top:20px}
+.diag div{border-top:1px solid var(--line);padding-top:12px;font-size:14px;color:var(--fg-2)}
+.diag b{display:block;color:var(--fg);font-weight:500;margin-bottom:4px}
+.opt-head{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:6px}
+.opt-head .tag{font:12px "JetBrains Mono",monospace;color:var(--fg-2);border:1px solid var(--line);border-radius:4px;padding:1px 7px}
+.specs{display:flex;flex-wrap:wrap;gap:6px 22px;font-size:13px;color:var(--fg-2);margin:10px 0 16px}
+.specs i{display:inline-block;width:11px;height:11px;border-radius:3px;vertical-align:-1px;margin-right:6px;border:1px solid rgba(255,255,255,.15)}
+.scroll{overflow-x:auto;padding-bottom:6px}
+
+/* ===== 通用界面局部，颜色字体全部来自方案变量 ===== */
+.app{width:1120px;display:flex;height:430px;border-radius:10px;overflow:hidden;border:1px solid var(--a-edge);
+  background:var(--a-shell);color:var(--a-fg);font-family:var(--a-font);font-size:var(--a-body);line-height:1.5;-webkit-font-smoothing:antialiased}
+.app svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.side{width:236px;padding:12px 8px;display:flex;flex-direction:column;gap:18px}
+.r{height:30px;display:flex;align-items:center;gap:10px;padding:0 10px;border-radius:var(--a-rrow,6px)}
+.r svg{color:var(--a-fg2)}
+.r .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.r .m{font-size:var(--a-small);color:var(--a-fg3);font-variant-numeric:tabular-nums}
+.r.on{background:var(--a-selrow,var(--a-hover));color:var(--a-strong,var(--a-fg))}
+.g{font-size:var(--a-gsize,var(--a-small));color:var(--a-gcolor,var(--a-fg3));padding:0 10px 4px;font-weight:var(--a-gw)}
+.d{width:7px;height:7px;border-radius:50%;margin:0 4px;flex:none}
+.ok{background:var(--a-ok)} .run{background:var(--a-run)} .fail{background:var(--a-fail)}
+.cv{flex:1;margin:8px 0;border-radius:var(--a-rcv,9px);background:var(--a-canvas);border:1px solid var(--a-line);position:relative;
+  background-image:radial-gradient(circle,var(--a-dot) 1px,transparent 1.2px);background-size:22px 22px}
+.cv svg.w{position:absolute;inset:0;width:100%;height:100%}
+.w path{fill:none;stroke:var(--a-wire);stroke-width:1.2}
+.w path.on{stroke:var(--a-accent);stroke-width:1.5}
+.n{position:absolute;width:208px;padding:11px 13px;border-radius:var(--a-rcard,9px);background:var(--a-card);border:1px solid var(--a-cardline,var(--a-line2));display:flex;flex-direction:column;gap:5px}
+.n .k{display:flex;align-items:center;gap:7px;font-size:var(--a-small);color:var(--a-fg3)}
+.n .k span{margin-left:auto;font-variant-numeric:tabular-nums}
+.n .tt{color:var(--a-strong,var(--a-fg));font-weight:var(--a-tw);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.n.sel{background:var(--a-selcard,var(--a-card));border-color:var(--a-accent);box-shadow:var(--a-selring,0 0 0 1px var(--a-accent))}
+.n .s{display:flex;align-items:center;gap:7px;font-size:var(--a-small);color:var(--a-fg2)}
+.n .s .d{margin:0}
+.comp{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);width:var(--a-compw,440px);border-radius:var(--a-rcomp,12px);background:var(--a-input,var(--a-card));border:1px solid var(--a-compline,var(--a-line2));padding:12px 12px 8px}
+.comp .ph{color:var(--a-fg3);min-height:30px}
+.comp .bar{display:flex;align-items:center;gap:6px;font-size:var(--a-small);color:var(--a-fg2)}
+.comp .chip{display:flex;align-items:center;gap:6px;padding:3px 8px;border-radius:var(--a-rbtn,6px);background:var(--a-chip,var(--a-hover))}
+.comp .go{margin-left:auto;width:28px;height:28px;border-radius:var(--a-rbtn,8px);display:grid;place-items:center;background:var(--a-btn);color:var(--a-btnfg)}
+.insp{width:310px;padding:16px 16px;display:flex;flex-direction:column;gap:18px}
+.crumb{font-size:var(--a-small);color:var(--a-fg3)}
+.title{color:var(--a-strong,var(--a-fg));font-size:var(--a-title);font-weight:var(--a-titlew);line-height:1.3;margin-top:4px;letter-spacing:var(--a-titlels)}
+.pr{display:grid;grid-template-columns:72px 1fr;row-gap:9px;font-size:var(--a-body)}
+.pr dt{color:var(--a-fg3)} .pr dd{margin:0;display:flex;align-items:center;gap:7px}
+.pr code{font:var(--a-small) "JetBrains Mono",monospace;color:var(--a-fg2)}
+.para{color:var(--a-fg2);line-height:1.7}
+.btns{display:flex;gap:8px}
+.b{height:var(--a-bh,30px);padding:0 13px;border-radius:var(--a-rbtn,7px);display:inline-flex;align-items:center;font-size:var(--a-body)}
+.b.p{background:var(--a-btn);color:var(--a-btnfg);font-weight:var(--a-bw,500)}
+.b.s{border:1px solid var(--a-bsline,var(--a-line2));background:var(--a-bsbg,transparent);color:var(--a-fg)}
+
+/* 方案 A：One Dark Pro —— 每个值都是从 VS Code 截图逐像素量出来的。结构是凹陷式：外壳最亮，内容区更暗，输入框最暗，边框比底色更深 */
+.optA{--a-font:"Noto Sans SC","Microsoft YaHei UI",sans-serif;  /* 与方案 C 相同：思源黑体 */
+  --a-body:13px;--a-small:12px;--a-title:14px;--a-titlew:600;--a-titlels:0;--a-tw:400;--a-gw:400;
+  --a-gsize:13px;--a-gcolor:#abb2bf;      /* 分组名和条目同色同号，不做小字灰标签 */
+  --a-shell:#282c34;      /* 标题栏、侧栏 */
+  --a-canvas:#21252b;     /* 内容区，比外壳暗 */
+  --a-input:#1d1f23;      /* 输入框，最暗 */
+  --a-card:#282e36;       /* 对话气泡色，用作节点卡片 */
+  --a-selcard:#323842;    /* 选中行色 */
+  --a-cardline:#181a1f; --a-compline:#181a1f;
+  --a-edge:#181a1f; --a-line:#181a1f; --a-line2:#3e4452;
+  --a-hover:#2c313a; --a-selrow:#323842; --a-chip:#30333d;
+  --a-strong:#d7dae0;     /* 选中条目、标题 */
+  --a-fg:#abb2bf;         /* 几乎所有文字 */
+  --a-fg2:#959ca7;        /* 次要说明 */
+  --a-fg3:#7f848e;        /* 编号、时间 */
+  --a-accent:#61afef; --a-selring:none;
+  --a-dot:transparent; --a-wire:#3e4452;
+  --a-ok:#98c379; --a-run:#e5c07b; --a-fail:#e06c75;
+  --a-btn:#404753; --a-btnfg:#e0e1e3; --a-bw:400; --a-bh:26px; --a-bsline:transparent; --a-bsbg:#30333d;
+  --a-rrow:5px; --a-rcard:5px; --a-rcomp:6px; --a-rbtn:3px; --a-rcv:8px; --a-compw:520px}
+/* 方案 B：Linear 式 —— Inter + 中文黑体，深墨底带一点靛蓝，淡紫强调 */
+.optB{--a-font:"Inter","Noto Sans SC",sans-serif;
+  --a-body:13px;--a-small:12px;--a-title:18px;--a-titlew:600;--a-titlels:-.01em;--a-tw:500;--a-gw:500;
+  --a-shell:#101113;--a-canvas:#151619;--a-card:#1c1d21;--a-hover:#232429;--a-edge:#23252a;--a-line:#22242a;--a-line2:#2e3036;
+  --a-fg:#f2f3f5;--a-fg2:#a1a4ab;--a-fg3:#71747c;--a-accent:#7d86f0;--a-dot:#24262b;--a-wire:#3a3d45;
+  --a-ok:#4cb782;--a-run:#f2c94c;--a-fail:#eb5757;--a-btn:#5e6ad2;--a-btnfg:#ffffff}
+/* 方案 C：暖墨 —— 思源黑体，暖灰底，陶土色强调 */
+.optC{--a-font:"Noto Sans SC","Microsoft YaHei UI",sans-serif;
+  --a-body:13.5px;--a-small:12px;--a-title:18px;--a-titlew:500;--a-titlels:.01em;--a-tw:500;--a-gw:500;
+  --a-shell:#1c1b19;--a-canvas:#222120;--a-card:#2a2927;--a-hover:#31302d;--a-edge:#2e2d2a;--a-line:#2e2d2a;--a-line2:#3b3936;
+  --a-fg:#ebe8e3;--a-fg2:#ada9a2;--a-fg3:#86827b;--a-accent:#d9825b;--a-dot:#2f2e2b;--a-wire:#4a4743;
+  --a-ok:#8fbf7f;--a-run:#e0b25a;--a-fail:#e0705e;--a-btn:#ebe8e3;--a-btnfg:#1c1b19}
+</style>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<symbol id="plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+<symbol id="folder" viewBox="0 0 16 16"><path d="M2 4.5h4l1.5 1.5H14v6.5H2z"/></symbol>
+<symbol id="box" viewBox="0 0 16 16"><path d="M8 2l5.5 3v6L8 14l-5.5-3V5zM2.5 5L8 8l5.5-3M8 8v6"/></symbol>
+<symbol id="check" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="11" height="11" rx="2.5"/><path d="M5.5 8.2l1.8 1.8 3.2-3.6"/></symbol>
+<symbol id="chat" viewBox="0 0 16 16"><path d="M2.5 3.5h11v7.5H7l-3 2.5V11H2.5z"/></symbol>
+<symbol id="up" viewBox="0 0 16 16"><path d="M8 13V3.5M4 7.5l4-4 4 4"/></symbol>
+<symbol id="bot" viewBox="0 0 16 16"><rect x="3" y="5" width="10" height="8" rx="2"/><path d="M8 2.5V5M6 9h.01M10 9h.01"/></symbol>
+</defs></svg>
+
+<template id="tpl">
+  <aside class="side">
+    <div><div class="r"><svg><use href="#plus"/></svg><span class="t">新建模块</span><span class="m">Ctrl N</span></div>
+    <div class="r"><svg><use href="#folder"/></svg><span class="t">打开工程</span></div></div>
+    <div><div class="g">最近对话</div>
+      <div class="r"><i class="d run"></i><span class="t">尝试 VSM 方案</span><span class="m">刚刚</span></div>
+      <div class="r on"><i class="d ok"></i><span class="t">改用 PCF 5×5 采样</span><span class="m">12 分钟</span></div>
+      <div class="r"><i class="d fail"></i><span class="t">合并 bloom 与 tonemap</span><span class="m">昨天</span></div></div>
+  </aside>
+  <main class="cv">
+    <svg class="w"><path d="M226 98C246 98 242 70 262 70"/><path class="on" d="M226 110C246 110 242 176 262 176"/></svg>
+    <div class="n" style="left:18px;top:70px"><div class="k"><svg><use href="#check"/></svg>任务<span>#4</span></div><div class="tt">阴影贴图抗锯齿</div><div class="s">2 轮执行</div></div>
+    <div class="n" style="left:262px;top:30px"><div class="k"><svg><use href="#chat"/></svg>执行轮次<span>#13</span></div><div class="tt">尝试 VSM 方案</div><div class="s"><i class="d run"></i>运行中</div></div>
+    <div class="n sel" style="left:262px;top:140px"><div class="k"><svg><use href="#chat"/></svg>执行轮次<span>#12</span></div><div class="tt">改用 PCF 5×5 采样</div><div class="s"><i class="d ok"></i>已完成</div></div>
+    <div class="comp"><div class="ph">想改什么？怎样算完成？</div><div class="bar"><span class="chip"><svg><use href="#bot"/></svg>Claude</span><span>起点 #12</span><span class="go"><svg><use href="#up"/></svg></span></div></div>
+  </main>
+  <aside class="insp">
+    <div><div class="crumb">渲染管线 / 阴影贴图抗锯齿</div><div class="title">改用 PCF 5×5 采样</div></div>
+    <dl class="pr" style="margin:0"><dt>状态</dt><dd><i class="d ok" style="margin:0"></i>已完成</dd><dt>执行方式</dt><dd>Claude</dd><dt>快照</dt><dd><code>a3f9c21e</code></dd><dt>耗时</dt><dd>4 分 12 秒</dd></dl>
+    <div class="para">阴影采样改为 5×5 PCF，边缘锯齿明显减轻。帧时间增加约 0.3 ms，全部 14 个渲染测试通过。</div>
+    <div class="btns"><span class="b p">查看版本差异</span><span class="b s">打开工作副本</span></div>
+  </aside>
+</template>
+
+<div class="page">
+<header>
+  <h1>字体、字号、配色三选一</h1>
+  <p class="lede">布局沿用第四版不动。下面三套方案用同一段界面，只换字体、字号和颜色，方便直接比较。</p>
+  <div class="diag">
+    <div><b>第四版字体的问题</b>细长的英文展示字配上中文，中文会回落成细体黑体，标题发虚、没有分量。分组名用等宽字，中文部分又回落到别的字体，同一行里混着两种字形。</div>
+    <div><b>第四版字号的问题</b>同时用了 11.5、12、12.5、13、13.5 五个字号，彼此差半个像素，看不出层级，只显得乱。这次每套只留三档：正文、小字、标题。</div>
+    <div><b>第四版配色的问题</b>纯中性灰加一个偏淡的蓝，整体发灰发闷，像没调过色。主文字接近纯白，和深底对比太硬。这次每套都有明确的色温，主文字压到不刺眼的亮度。</div>
+  </div>
+</header>
+
+<section>
+  <div class="opt-head"><h2>A · One Dark Pro</h2><span class="tag">按 VS Code 截图实测值重做</span></div>
+  <div class="diag" style="margin:4px 0 14px">
+    <div><b>明暗关系是凹陷式的</b>实测：外壳 #282c34 最亮，内容区 #21252b 更暗，输入框 #1d1f23 最暗。内容像是刻进外壳里的。上一版我按“越靠前越亮”做，整个反了。</div>
+    <div><b>边框都比底色深</b>内容区、输入框、错误框的边框全是 #181a1f，像一道阴影槽。界面里几乎找不到浅色亮线。上一版卡片用了浅灰描边，一下就成了网页的样子。</div>
+    <div><b>文字几乎只有一种颜色</b>分组名、条目、时间说明全是 #abb2bf，只有选中项和标题提亮到 #d7dae0。没有缩小变灰的小标签。</div>
+    <div><b>圆角很小，按钮很矮</b>按钮 3px 圆角、26px 高；列表行和卡片 5px；输入框 6px。上一版的 8 到 12px 圆角太圆了。</div>
+    <div><b>选中只靠底色</b>选中行就是 #323842 的底色，不加蓝边，不加光环。蓝色在整屏几乎看不到。节点卡片的选中我保留 1px 蓝边，因为画布上需要一眼找到它。</div>
+    <div><b>没有纹理</b>内容区是平涂的。画布的点阵去掉了。</div>
+  </div>
+  <p class="note">颜色来自你本机 VS Code 装的 One Dark Pro 3.20.7，用法按你截图里 VS Code 的实际界面逐像素量出：外壳 #282c34，内容区 #21252b，输入框 #1d1f23，所有边框 #181a1f。主按钮用主题自带的灰色按钮，不用蓝色。状态色用语法高亮的绿、黄、红，蓝色只表示选中。字体和方案 C 一样，统一用思源黑体。连接线是平滑曲线。</p>
+  <div class="specs"><span>正文 13 · 小字 12 · 标题 14 半粗</span><span><i style="background:#282c34"></i>外壳 #282c34</span><span><i style="background:#21252b"></i>内容区 #21252b</span><span><i style="background:#1d1f23"></i>输入框 #1d1f23</span><span><i style="background:#181a1f"></i>边框 #181a1f</span><span><i style="background:#abb2bf"></i>文字 #abb2bf</span><span><i style="background:#d7dae0"></i>标题 #d7dae0</span><span><i style="background:#61afef"></i>选中 #61afef</span><span><i style="background:#98c379"></i><i style="background:#e5c07b"></i><i style="background:#e06c75"></i>状态</span></div>
+  <div class="diag" style="margin:4px 0 18px">
+    <div><b>PiNode 原来用的就是 One Dark</b>原代码里的两个底色正是 One Dark Pro 的侧栏色和编辑器色。原来难看不是色板选错了，是用法不对：到处画分隔线，控件挤在一起，图标是手画的。</div>
+    <div><b>One Dark Pro 的三个讲究</b>分隔线用比底色更深的 #181a1f，不用亮线；正文用偏灰的 #abb2bf，只有选中和标题提到 #d7dae0；按钮是灰的，蓝色只留给链接和选中。</div>
+  </div>
+  <div class="scroll"><div class="app optA"></div></div>
+</section>
+
+<section>
+  <div class="opt-head"><h2>B · Linear 式</h2><span class="tag">最精致</span></div>
+  <p class="note">英文 Inter，中文思源黑体，标题 18 半粗并稍微收紧字距。底色是带一点靛蓝的深墨色，强调色是淡紫。Linear、Raycast 都是这个路子，层次最清楚，也最像现代工具。</p>
+  <div class="specs"><span>正文 13 · 小字 12 · 标题 18 半粗</span><span><i style="background:#101113"></i>#101113</span><span><i style="background:#f2f3f5"></i>#f2f3f5</span><span><i style="background:#7d86f0"></i>#7d86f0</span></div>
+  <div class="scroll"><div class="app optB"></div></div>
+</section>
+
+<section>
+  <div class="opt-head"><h2>C · 暖墨</h2><span class="tag">最有个性</span></div>
+  <p class="note">全部用思源黑体，中文最舒服，正文放大到 13.5。底色是偏暖的墨灰，强调色是陶土橙，主按钮用米白。长时间看不累，和其他开发工具拉开差异，Claude 桌面版走的就是这个方向。</p>
+  <div class="specs"><span>正文 13.5 · 小字 12 · 标题 18 中粗</span><span><i style="background:#1c1b19"></i>#1c1b19</span><span><i style="background:#ebe8e3"></i>#ebe8e3</span><span><i style="background:#d9825b"></i>#d9825b</span></div>
+  <div class="scroll"><div class="app optC"></div></div>
+</section>
+</div>
+
+<script>
+const t=document.getElementById('tpl');
+document.querySelectorAll('.app').forEach(a=>a.appendChild(t.content.cloneNode(true)));
+</script>

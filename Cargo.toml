@@ -1,0 +1,26 @@
+[package]
+name = "pinode"
+version = "0.1.0"
+edition = "2024"
+default-run = "pinode"
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde_json = "1"
+directories = "6"
+fs2 = "0.4"
+html2text = "0.17"
+image = { version = "0.25", default-features = false, features = ["png"] }
+egui-phosphor = { version = "0.9", default-features = false, features = ["regular"] }
+serde = { version = "1", features = ["derive"] }
+url = "2"
+
+tempfile = "3"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
