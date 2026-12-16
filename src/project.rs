@@ -28,20 +28,20 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let result = command("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .context("无法启动 Git")?;
+    let output = git_output(command("git").current_dir(dir).args(args))?;
+    Ok(String::from_utf8_lossy(&output).trim_end().to_owned())
+}
+
+/// Runs a prepared Git command and returns what it printed.
+pub fn git_output(cmd: &mut Command) -> Result<Vec<u8>> {
+    let result = cmd.output().context("无法启动 Git")?;
     ensure!(
         result.status.success(),
         "git {}: {}",
-        args[0],
+        cmd.get_args().next().unwrap_or_default().display(),
         String::from_utf8_lossy(&result.stderr).trim()
     );
-    Ok(String::from_utf8_lossy(&result.stdout)
-        .trim_end()
-        .to_owned())
+    Ok(result.stdout)
 }
 
 pub fn data_dir() -> Result<PathBuf> {

@@ -1,0 +1,120 @@
+// Loaded into Pi for every agent node. It limits what the agent can touch,
+// runs the commands the node may use and takes delivery of its outputs.
+// src/flow/agent.rs writes the configuration and reads the events.
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+
+const OUTPUT_LIMIT = 20000;
+
+// Resolves links in the existing part of a path, so a new file is judged by
+// the directory it would really land in.
+function real(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(real(parent), basename(path));
+  }
+}
+
+function within(path, root) {
+  const rest = relative(real(root), path);
+  return rest.split(/[\\/]/)[0] !== ".." && !isAbsolute(rest);
+}
+
+// Anthropic reports on each response which allowance paid for it.
+function usesExtra(headers) {
+  const value = (name) => headers[`anthropic-ratelimit-unified-${name}`] ?? "";
+  return (
+    value("overage-in-use") === "true" ||
+    value("representative-claim") === "overage" ||
+    (value("status") === "rejected" && value("overage-status").startsWith("allowed"))
+  );
+}
+
+export default function (pi) {
+  const config = JSON.parse(readFileSync(process.env.PINODE_NODE_CONFIG, "utf8"));
+  const deny = (text) => ({ block: true, reason: `PINODE_DENIED ${text}` });
+
+  pi.on("session_start", (_event, ctx) => ctx.ui.setStatus("pinode", "ready"));
+
+  pi.on("after_provider_response", (event, ctx) => {
+    if (config.allow_extra_usage || !usesExtra(event.headers)) return;
+    ctx.ui.setStatus("pinode", "extra_usage");
+    ctx.abort();
+  });
+
+  pi.on("tool_call", (event, ctx) => {
+    if (!config.tools.includes(event.toolName)) return deny(`未授权的工具 ${event.toolName}`);
+    if (typeof event.input.path !== "string") return;
+    // Pi expands shorthands such as ~ itself. Handing it the path that was
+    // checked keeps both sides on the same file.
+    const path = resolve(ctx.cwd, event.input.path);
+    const target = real(path);
+    const writes = event.toolName === "edit" || event.toolName === "write";
+    const inProduct = within(target, ctx.cwd);
+    if (!inProduct && (writes || !config.readable.some((root) => within(target, root)))) {
+      return deny(`${event.toolName} 越出产品目录 ${event.input.path}`);
+    }
+    if (writes && relative(real(ctx.cwd), target).split(/[\\/]/).some((part) => part.toLowerCase() === ".git")) {
+      return deny(`不能修改 Git 数据 ${event.input.path}`);
+    }
+    event.input.path = path;
+  });
+
+  if (config.tools.includes("run_command")) {
+    let runs = 0;
+    pi.registerTool({
+      name: "run_command",
+      label: "run_command",
+      description: "在产品目录运行一条预先定义的命令，返回退出码和输出。",
+      parameters: {
+        type: "object",
+        properties: { name: { type: "string", enum: Object.keys(config.commands) } },
+        required: ["name"],
+        additionalProperties: false,
+      },
+      async execute(_id, { name }, signal, _update, ctx) {
+        const [program, ...args] = config.commands[name];
+        const result = await pi.exec(program, args, { cwd: ctx.cwd, signal });
+        const output = result.stdout + result.stderr;
+        const log = join(config.logs, `${++runs}-${name}.txt`);
+        writeFileSync(log, output);
+        const shown =
+          output.length > OUTPUT_LIMIT ? `（只显示结尾，完整输出在 ${log}）\n${output.slice(-OUTPUT_LIMIT)}` : output;
+        return {
+          content: [{ type: "text", text: `退出码 ${result.code}\n${shown}` }],
+          details: { code: result.code },
+          isError: result.code !== 0,
+        };
+      },
+    });
+  }
+
+  let delivered = false;
+  let reminded = false;
+  pi.registerTool({
+    name: "deliver",
+    label: "deliver",
+    description: "交出本节点的全部产出。工作完成后调用一次。",
+    parameters: config.schema,
+    async execute(_id, outputs) {
+      delivered = true;
+      return { content: [{ type: "text", text: "已交付" }], details: outputs, terminate: true };
+    },
+  });
+
+  let failed = false;
+  pi.on("message_end", (event) => {
+    if (event.message.role === "assistant") failed = event.message.stopReason === "error";
+  });
+  pi.on("agent_before_settle", (event) => {
+    if (delivered || reminded || failed) return;
+    reminded = true;
+    const content = "还没有交付。现在调用 deliver 交出全部产出。";
+    return {
+      entries: [...event.entries, { type: "custom_message", customType: "pinode", content, display: false }],
+      continue: true,
+    };
+  });
+}

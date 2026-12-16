@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,18 +22,11 @@ pub enum Route {
     #[default]
     PiChatGpt,
     Pi,
-    Claude,
     RustTests,
     Manual,
 }
 impl Route {
-    const ALL: [Self; 5] = [
-        Self::PiChatGpt,
-        Self::Pi,
-        Self::Claude,
-        Self::RustTests,
-        Self::Manual,
-    ];
+    const ALL: [Self; 4] = [Self::PiChatGpt, Self::Pi, Self::RustTests, Self::Manual];
     pub fn selectable() -> impl Iterator<Item = Self> {
         Self::ALL.into_iter()
     }
@@ -41,7 +34,6 @@ impl Route {
         match self {
             Self::PiChatGpt => "Pi · GPT 订阅（本地会话）",
             Self::Pi => "Pi · 自选模型",
-            Self::Claude => "Claude Code · Claude 订阅",
             Self::RustTests => "运行 Rust 测试 · 本地",
             Self::Manual => "手动修改 · 本地",
         }
@@ -125,24 +117,12 @@ pub fn packaged(name: &str) -> Result<Command> {
         Ok(command(name))
     }
 }
-fn claude_command() -> Command {
-    let exe = data_dir()
-        .ok()
-        .map(|d| d.join("runtime/node_modules/@anthropic-ai/claude-code-win32-x64/claude.exe"))
-        .filter(|p| p.is_file());
-    command(exe.unwrap_or_else(|| PathBuf::from("claude")))
-}
 fn login_command(route: Route) -> Result<Command> {
     let cmd = match route {
         Route::PiChatGpt => {
             let mut c = packaged("pi")?;
             c.env("PI_CODING_AGENT_DIR", pi_profile()?)
                 .args(["auth", "login", "openai"]);
-            c
-        }
-        Route::Claude => {
-            let mut c = claude_command();
-            c.args(["auth", "login"]);
             c
         }
         _ => bail!("此执行器无需浏览器登录"),
@@ -175,31 +155,82 @@ pub fn login_console(route: Route, json: bool) -> Result<()> {
     ensure!(status.success(), "{} 登录退出状态：{status}", route.name());
     Ok(())
 }
-struct Pipe {
-    child: Child,
-    input: Option<ChildStdin>,
-    lines: Receiver<std::io::Result<String>>,
-    diagnostic: Arc<std::sync::Mutex<String>>,
-    cancel: Arc<AtomicBool>,
-    started: Instant,
-}
-impl Drop for Pipe {
+/// Ends the whole process tree when dropped before the child has exited.
+struct Tree(Child);
+impl Drop for Tree {
     fn drop(&mut self) {
-        self.input.take();
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
             #[cfg(windows)]
             {
                 let _ = command("taskkill")
-                    .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
+                    .args(["/PID", &self.0.id().to_string(), "/T", "/F"])
                     .output();
             }
-            let _ = self.child.kill();
+            let _ = self.0.kill();
         }
-        let _ = self.child.wait();
+        let _ = self.0.wait();
     }
 }
+
+/// When a run may no longer continue: the user stopped it or time ran out.
+#[derive(Clone)]
+pub(crate) struct Limit {
+    pub cancel: Arc<AtomicBool>,
+    pub timeout: Duration,
+}
+impl Limit {
+    fn hour(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            timeout: Duration::from_secs(3600),
+        }
+    }
+    fn check(&self, started: Instant) -> Result<()> {
+        ensure!(!self.cancel.load(Ordering::Relaxed), "用户已停止任务");
+        ensure!(
+            started.elapsed() < self.timeout,
+            "执行超过 {} 分钟，已停止",
+            self.timeout.as_secs() / 60
+        );
+        Ok(())
+    }
+}
+
+/// Runs a command to the end with both output streams written to `log`.
+pub(crate) fn run_logged(
+    mut cmd: Command,
+    dir: &Path,
+    log: &fs::File,
+    limit: &Limit,
+) -> Result<ExitStatus> {
+    let mut tree = Tree(
+        cmd.current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?)
+            .spawn()
+            .with_context(|| format!("无法启动 {}", cmd.get_program().display()))?,
+    );
+    let started = Instant::now();
+    loop {
+        if let Some(status) = tree.0.try_wait()? {
+            return Ok(status);
+        }
+        limit.check(started)?;
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub(crate) struct Pipe {
+    input: Option<ChildStdin>,
+    child: Tree,
+    lines: Receiver<std::io::Result<String>>,
+    diagnostic: Arc<std::sync::Mutex<String>>,
+    limit: Limit,
+    started: Instant,
+}
 impl Pipe {
-    fn open(mut cmd: Command, dir: &Path, cancel: Arc<AtomicBool>) -> Result<Self> {
+    pub(crate) fn open(mut cmd: Command, dir: &Path, limit: Limit) -> Result<Self> {
         let mut child = cmd
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -234,26 +265,22 @@ impl Pipe {
         });
         Ok(Self {
             input: child.stdin.take(),
-            child,
+            child: Tree(child),
             lines,
             diagnostic,
-            cancel,
+            limit,
             started: Instant::now(),
         })
     }
-    fn send(&mut self, v: Value) -> Result<()> {
+    pub(crate) fn send(&mut self, v: Value) -> Result<()> {
         let input = self.input.as_mut().context("执行器输入已关闭")?;
         writeln!(input, "{v}")?;
         input.flush()?;
         Ok(())
     }
-    fn next(&self) -> Result<Value> {
+    pub(crate) fn next(&self) -> Result<Value> {
         loop {
-            ensure!(!self.cancel.load(Ordering::Relaxed), "用户已停止任务");
-            ensure!(
-                self.started.elapsed() < Duration::from_secs(3600),
-                "执行超过一小时，已停止"
-            );
+            self.limit.check(self.started)?;
             match self.lines.recv_timeout(Duration::from_millis(120)) {
                 Ok(v) => {
                     let line = v?;
@@ -288,17 +315,33 @@ fn pi(
             .env_remove("OPENAI_API_KEY");
     }
     cmd.args(["--mode", "rpc", "--no-session", "--model", model]);
-    let mut io = Pipe::open(cmd, dir, cancel)?;
+    let mut io = Pipe::open(cmd, dir, Limit::hour(cancel))?;
+    let answer = pi_turn(&mut io, prompt, |v| {
+        if v["type"] == "tool_execution_start" {
+            let _ = live.send(format!("Pi · {}", v["toolName"]));
+        }
+        Ok(())
+    })?;
+    ensure!(!answer.is_empty(), "Pi 未返回完成结果");
+    Ok(answer)
+}
+
+/// Sends one prompt over Pi's rpc protocol and returns the final reply once Pi
+/// has settled. Model errors only appear in the event stream, so they are
+/// turned into an error here. `observe` sees every event and can end the turn.
+pub(crate) fn pi_turn(
+    io: &mut Pipe,
+    prompt: &str,
+    mut observe: impl FnMut(&Value) -> Result<()>,
+) -> Result<String> {
     io.send(json!({"type":"prompt","message":prompt,"id":"turn"}))?;
     let mut answer = String::new();
     let mut failure = None;
     loop {
         let v = io.next()?;
+        observe(&v)?;
         match v["type"].as_str() {
             Some("response") if v["success"] == false => bail!("Pi: {}", v["error"]),
-            Some("tool_execution_start") => {
-                let _ = live.send(format!("Pi · {}", v["toolName"]));
-            }
             Some("extension_ui_request") => {
                 io.send(json!({"type":"extension_ui_response","id":v["id"],"cancelled":true}))?;
             }
@@ -323,10 +366,7 @@ fn pi(
                 if let Some(e) = failure {
                     bail!("{e}")
                 }
-                ensure!(
-                    v["aborted"] != true && !answer.is_empty(),
-                    "Pi 未返回完成结果"
-                );
+                ensure!(v["aborted"] != true, "Pi 已中止");
                 return Ok(answer);
             }
             _ => {}
@@ -344,65 +384,8 @@ pub fn execute(
     match route {
         Route::PiChatGpt => pi(dir, prompt, GPT_MODEL, true, cancel, live),
         Route::Pi => pi(dir, prompt, model, false, cancel, live),
-        Route::Claude => claude(dir, prompt, cancel, live),
         Route::RustTests => rust_tests(dir, cancel),
         Route::Manual => Err(anyhow!("手动编辑须从工作副本保存")),
-    }
-}
-
-pub fn require_claude() -> Result<()> {
-    let status = claude_command()
-        .args(["auth", "status", "--json"])
-        .output()?;
-    let auth: Value =
-        serde_json::from_slice(&status.stdout).context("无法确认 Claude Code 的登录方式")?;
-    ensure!(
-        auth["loggedIn"] == true && auth["authMethod"] == "claude.ai",
-        "请使用 Claude Code 登录 Claude 订阅账号"
-    );
-    Ok(())
-}
-
-fn claude(
-    dir: &Path,
-    prompt: &str,
-    cancel: Arc<AtomicBool>,
-    live: &Sender<String>,
-) -> Result<String> {
-    require_claude()?;
-    let mut cmd = claude_command();
-    cmd.args([
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--permission-mode",
-        "acceptEdits",
-    ]);
-    let mut io = Pipe::open(cmd, dir, cancel)?;
-    let mut input = io.input.take().context("无法发送输入")?;
-    input.write_all(prompt.as_bytes())?;
-    drop(input);
-    loop {
-        let v = io.next()?;
-        match v["type"].as_str() {
-            Some("assistant") => {
-                for part in v["message"]["content"].as_array().into_iter().flatten() {
-                    if part["type"] == "tool_use" {
-                        let _ = live.send(format!("Claude Code · {}", part["name"]));
-                    }
-                }
-            }
-            Some("result") => {
-                ensure!(
-                    v["is_error"] != true && v["subtype"] == "success",
-                    "Claude Code: {}",
-                    v["result"]
-                );
-                return Ok(v["result"].as_str().unwrap_or_default().to_owned());
-            }
-            _ => {}
-        }
     }
 }
 
@@ -442,12 +425,11 @@ pub(crate) fn cargo_tests(
         command("cargo")
     };
     cmd.arg("test").args(args).env("CARGO_TERM_COLOR", "never");
-    let mut io = Pipe::open(cmd, dir, cancel)?;
+    let mut io = Pipe::open(cmd, dir, Limit::hour(cancel))?;
     io.input.take();
     let mut log = String::new();
     loop {
-        ensure!(!io.cancel.load(Ordering::Relaxed), "测试已取消");
-        ensure!(io.started.elapsed() < Duration::from_secs(3600), "测试超时");
+        io.limit.check(io.started)?;
         match io.lines.recv_timeout(Duration::from_millis(120)) {
             Ok(line) => {
                 let line = line?;
@@ -462,7 +444,7 @@ pub(crate) fn cargo_tests(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let status = io.child.wait()?;
+    let status = io.child.0.wait()?;
     log.push_str(&io.diagnostic.lock().unwrap());
     Ok((status.success(), log))
 }

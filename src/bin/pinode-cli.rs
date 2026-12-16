@@ -14,9 +14,20 @@ use std::{
     time::Duration,
 };
 
+// Kept out of src/bin itself, where Cargo would build it as another program.
+#[path = "pinode-cli/flow.rs"]
+mod flow;
+
 const HELP: &str = "PiNode 命令行
 
 用法  pinode-cli [--project PATH] [--json] COMMAND
+
+工作流 · WORKFLOW 是工作流目录，退出码 0 完成，1 出错，3 等你处理
+  flow check WORKFLOW              检查定义，一次列出全部问题
+  flow start WORKFLOW --product PATH --requirement FILE
+                                 为产品仓库开始一次运行
+  flow list                        所有运行及状态
+  flow show RUN [NODE]             各节点状态，或某个节点的输入、产出和记录
 
 版本计划 · 使用当前工作目录
   loop status                      查看版本、Issue 及验收进度
@@ -56,14 +67,15 @@ const HELP: &str = "PiNode 命令行
   expand ID                      展开节点
   collapse ID                    折叠节点
 
-执行器 ROUTE  pi-chatgpt（默认）、pi、claude
+执行器 ROUTE  pi-chatgpt（默认）、pi
 省略 --project 时使用桌面上次打开的工程，或演示工程。
 包含空格的路径和文本请加引号。使用 -- 结束选项。\n";
 
 struct Output {
     json: Value,
     text: String,
-    success: bool,
+    /// Exit code.
+    code: u8,
 }
 
 impl Output {
@@ -71,7 +83,7 @@ impl Output {
         Self {
             json,
             text,
-            success: true,
+            code: 0,
         }
     }
 }
@@ -165,7 +177,6 @@ fn parse_route(option: Option<&OsStr>) -> Result<Route> {
         match option.map(utf8).transpose()?.unwrap_or("pi-chatgpt") {
             "pi-chatgpt" => Route::PiChatGpt,
             "pi" => Route::Pi,
-            "claude" => Route::Claude,
             route => bail!("未知执行器 {route}，请查阅 pinode-cli --help"),
         },
     )
@@ -354,13 +365,6 @@ fn status(route: Route, explicit: Option<&Path>) -> Result<Output> {
                 format!("{error:#}\n使用 pinode-cli login 完成登录"),
             ),
         },
-        Route::Claude => match runner::require_claude() {
-            Ok(()) => ("ready", "已登录 Claude 订阅账号".into()),
-            Err(error) => (
-                "login_required",
-                format!("{error:#}\n使用 pinode-cli login --route claude 完成登录"),
-            ),
-        },
         Route::Pi => (
             "check_in_client",
             "使用 Pi 查看所选 provider 的授权状态".into(),
@@ -444,7 +448,7 @@ fn run_turn(
     }
     transaction.commit()?;
     let mut output = show(project, &find_node(project, id)?)?;
-    output.success = success;
+    output.code = u8::from(!success);
     Ok(output)
 }
 
@@ -500,7 +504,7 @@ fn release_command(p: &Project, args: &[OsString], json_mode: bool) -> Result<Ou
                 State::Blocked | State::NeedsChange | State::Interrupted
             )
         {
-            out.success = false;
+            out.code = 1;
         }
     }
     Ok(out)
@@ -554,6 +558,7 @@ fn execute(args: &Args) -> Result<Output> {
             }
             return Ok(Output::new(result, text));
         }
+        "flow" => return flow::run(command_args),
         "loop" => {
             return release_command(
                 &Project::open_cli(&project_dir(explicit)?)?,
@@ -782,7 +787,8 @@ fn execute(args: &Args) -> Result<Output> {
     }
 }
 
-fn emit(result: Result<Output>, json: bool) -> Result<bool> {
+/// Prints the result and returns the exit code.
+fn emit(result: Result<Output>, json: bool) -> Result<u8> {
     match result {
         Ok(output) => {
             let mut stdout = io::stdout().lock();
@@ -792,7 +798,7 @@ fn emit(result: Result<Output>, json: bool) -> Result<bool> {
             } else {
                 writeln!(stdout, "{}", output.text.trim_end())?;
             }
-            Ok(output.success)
+            Ok(output.code)
         }
         Err(error) => {
             if json {
@@ -802,7 +808,7 @@ fn emit(result: Result<Output>, json: bool) -> Result<bool> {
             } else {
                 writeln!(io::stderr().lock(), "{error:#}")?;
             }
-            Ok(false)
+            Ok(1)
         }
     }
 }
@@ -818,8 +824,7 @@ fn main() -> ExitCode {
             .any(|arg| arg == "--json"),
     };
     match emit(parsed.and_then(|args| execute(&args)), json) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "{error:#}");
             ExitCode::FAILURE

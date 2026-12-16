@@ -71,13 +71,12 @@ $cli = './target/release/pinode-cli.exe'
 |---|---|
 | Pi · GPT 订阅（本地会话） | Pi 通过 ChatGPT 登录调用 OpenAI Responses，模型为 `openai/gpt-6.2-sol`。PiNode 从所选分支组装上下文，Pi 在本机执行工具。每个 Turn 启动独立的 `pi --mode rpc --no-session`，回复、分叉和快照保存在本地工程中。该入口要求 Pi 自己的 OpenAI 订阅授权。 |
 | Pi · 自选模型 | 模型字段接受 `provider/model`，额度取决于该 provider 在 Pi 中配置的认证。Pi 加载自身的扩展和 MCP 配置。 |
-| Claude Code | 通过官方客户端执行，登录按钮启动其官方流程。先检查订阅登录身份，再发起请求。也可以在 Pi 中自行配置调用官方客户端的兼容扩展。 |
 | 本地 | 手动修改和 Rust 测试均可离线使用；测试项目如有未缓存依赖，Cargo 可能需要联网。 |
 
-本机构建已准备好 Pi 和 Claude Code。迁移到另一台 Windows x64 机器时，先安装 Git 和 Node 22.19+，然后运行以下命令安装执行器。
+本机构建已准备好 Pi。迁移到另一台 Windows x64 机器时，先安装 Git 和 Node 22.19+，然后运行以下命令安装执行器。
 
 ```powershell
-npm.cmd install --prefix "$env:LOCALAPPDATA\PiNode\runtime" @earendil-works/pi-coding-agent@1.6.1 @anthropic-ai/claude-code@2.1.332
+npm.cmd install --prefix "$env:LOCALAPPDATA\PiNode\runtime" @earendil-works/pi-coding-agent@1.6.1
 ```
 
 PiNode 会查找该目录的客户端，或查找 PATH 上的相应可执行文件。
@@ -132,6 +131,6 @@ $cli = 'target/release/pinode-cli.exe'
 & $cli --project C:/Games/MyGame adopt 5 task '已用 Rust 测试验证'
 ```
 
-示例里的编号以各条命令返回的实际节点 ID 为准。`run` 从叶子任务或已完成轮次派生，默认使用 Pi 的 ChatGPT 订阅。其他执行器使用 `--route pi|claude`，其中自选 Pi 模型还需传 `--model PROVIDER/MODEL`。`adopt` 支持 `task` 和 `module` 两种范围。`show` 会列出本轮的工作副本和执行事件。
+示例里的编号以各条命令返回的实际节点 ID 为准。`run` 从叶子任务或已完成轮次派生，默认使用 Pi 的 ChatGPT 订阅。自选 Pi 模型使用 `--route pi --model PROVIDER/MODEL`。`adopt` 支持 `task` 和 `module` 两种范围。`show` 会列出本轮的工作副本和执行事件。
 
 桌面已打开同一工程时，`view` 查看画布状态，`focus ID` 选中并定位节点，`expand ID` 和 `collapse ID` 控制子节点显示，`fit` 把可见节点调整至画布中。

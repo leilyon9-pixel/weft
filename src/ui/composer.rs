@@ -189,34 +189,21 @@ impl App {
             ui.label(note("额度由该 provider 的登录或 API 配置决定。".into()));
         }
         let mut login = false;
-        if self.route == Route::PiChatGpt || login_label(self.route).is_some() {
+        if self.route == Route::PiChatGpt {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
-                if self.route == Route::PiChatGpt {
-                    ui.label(note(format!(
-                        "{} · Pi 执行工具，分支历史保存在本机。",
-                        runner::GPT_MODEL
-                    )));
-                }
-                if let Some(label) = login_label(self.route) {
-                    login = ui
-                        .link(RichText::new(label).size(12.).color(t.fg))
-                        .clicked();
-                }
+                ui.label(note(format!(
+                    "{} · Pi 执行工具，分支历史保存在本机。",
+                    runner::GPT_MODEL
+                )));
+                login = ui
+                    .link(RichText::new("在 Pi 中登录 ChatGPT…").size(12.).color(t.fg))
+                    .clicked();
             });
         }
         if login {
             runner::login(self.route)?;
         }
         Ok(())
-    }
-}
-
-/// Routes whose official sign-in can be opened from the composer.
-fn login_label(route: Route) -> Option<&'static str> {
-    match route {
-        Route::PiChatGpt => Some("在 Pi 中登录 ChatGPT…"),
-        Route::Claude => Some("打开官方登录…"),
-        _ => None,
     }
 }
