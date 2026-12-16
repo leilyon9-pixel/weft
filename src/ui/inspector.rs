@@ -474,7 +474,6 @@ impl App {
                 }
                 ui.add_space(5.);
             }
-            tool_settings::draw_result(ui, &dir);
             if done {
                 egui::CollapsingHeader::new("保存执行结论")
                     .icon(disclosure)

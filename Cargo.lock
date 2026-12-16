@@ -2189,7 +2189,6 @@ dependencies = [
  "eframe",
  "egui-phosphor",
  "fs2",
- "image",
  "raw-window-handle",
  "rfd",
  "rusqlite",

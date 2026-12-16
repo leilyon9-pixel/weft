@@ -65,11 +65,6 @@ $cli = './target/release/pinode-cli.exe'
 
 每轮从派生起点对应的 Git 提交创建独立工作副本。模块下新建任务时以当前 HEAD 为基准，子任务继承上级任务的基准。使用「手动修改 · 本地」可以在编辑器里修改工作副本，回到 PiNode 点「保存工作副本为快照」。集成改动时，可在自己的开发分支按顺序挑选所需提交。
 
-## 每轮工具
-
-- 「MCP 工具 · 本地 stdio」使用指定的服务程序。填写工具名称和 JSON 参数即可调用，留空工具名称可查看服务提供的工具。
-- 「Blender · 导出 GLB」读取本轮工作副本内的 `.blend`，导出 `.glb`，并在执行轮次中显示生成的预览和产物。
-
 ## 执行器与额度
 
 | 执行器 | 设置 |
@@ -99,7 +94,7 @@ PiNode 会查找该目录的客户端，或查找 PATH 上的相应可执行文�
 
 ## 数据和构建
 
-节点、模块坐标、模块依赖、上下文及其来源、事件和快照引用保存在 Git 公共目录下的 `pinode-v1/graph.sqlite`。工作副本与工具记录保存在 `%LOCALAPPDATA%\PiNode\worktrees`，可从节点直接打开。图属于本机工程，普通 Git 克隆不会同步节点数据库。演示项目位于 `%LOCALAPPDATA%\PiNode\demo-game`。
+节点、模块坐标、模块依赖、上下文及其来源、事件和快照引用保存在 Git 公共目录下的 `pinode-v1/graph.sqlite`。工作副本保存在 `%LOCALAPPDATA%\PiNode\worktrees`，可从节点直接打开。图属于本机工程，普通 Git 克隆不会同步节点数据库。演示项目位于 `%LOCALAPPDATA%\PiNode\demo-game`。
 
 使用标准 Rust Windows 工具链可运行 `cargo build --release`。这台电脑已准备 GCC 工具链，可在工程目录执行 `.\build.ps1` 构建，或 `.\build.ps1 -Test` 运行离线测试。
 
@@ -147,8 +142,6 @@ $cli = 'target/release/pinode-cli.exe'
 & $cli --project C:/Games/MyGame adopt 5 task '已用 Rust 测试验证'
 ```
 
-示例里的编号以各条命令返回的实际节点 ID 为准。`run` 从叶子任务或已完成轮次派生，默认使用 Pi 的 ChatGPT 订阅。其他执行器使用 `--route pi|claude|gemini|antigravity`，其中自选 Pi 模型还需传 `--model PROVIDER/MODEL`。`adopt` 支持 `task` 和 `module` 两种范围。`show` 会列出本轮的工作副本、执行事件及工具产物。
-
-直接执行工具可用 `mcp PARENT PROGRAM [--args JSON] [--tool NAME] [--input JSON]` 或 `blender PARENT SOURCE OUTPUT [--program PATH]`。MCP 的启动参数是 JSON 字符串数组，工具参数是 JSON 对象，省略工具名则列出可用工具。Blender 的源文件和导出文件使用相对工作副本的路径。
+示例里的编号以各条命令返回的实际节点 ID 为准。`run` 从叶子任务或已完成轮次派生，默认使用 Pi 的 ChatGPT 订阅。其他执行器使用 `--route pi|claude|gemini|antigravity`，其中自选 Pi 模型还需传 `--model PROVIDER/MODEL`。`adopt` 支持 `task` 和 `module` 两种范围。`show` 会列出本轮的工作副本和执行事件。
 
 桌面已打开同一工程时，`view` 查看画布状态，`focus ID` 选中并定位节点，`expand ID` 和 `collapse ID` 控制子节点显示，`fit` 把可见节点调整至画布中。

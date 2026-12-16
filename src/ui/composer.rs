@@ -91,22 +91,20 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().text_edit_width = ui.available_width();
                 ui.spacing_mut().item_spacing.y = 4.;
-                if self.route == Route::Pi || self.route.is_external() {
+                if self.route == Route::Pi {
                     egui::ScrollArea::vertical()
                         .max_height(canvas_height * 0.45)
                         .show(ui, |ui| self.route_fields(ui))
                         .inner?;
                 }
-                if !self.route.is_external() {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.prompt)
-                            .id(egui::Id::new("turn_prompt"))
-                            .frame(false)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(RichText::new("想改什么？怎样算完成？").color(t.ph)),
-                    );
-                }
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.prompt)
+                        .id(egui::Id::new("turn_prompt"))
+                        .frame(false)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(RichText::new("想改什么？怎样算完成？").color(t.ph)),
+                );
                 ui.horizontal_wrapped(|ui| -> Result<()> {
                     ui.spacing_mut().item_spacing.x = 2.;
                     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
@@ -126,7 +124,7 @@ impl App {
                                 ui.selectable_value(&mut self.route, r, r.name());
                             }
                         });
-                    if !self.route.is_external() && self.route != Route::Pi {
+                    if self.route != Route::Pi {
                         ui.menu_button(icon::GEAR_SIX, |ui| {
                             ui.set_max_width(280.);
                             let r = self.route_fields(ui);
@@ -136,9 +134,7 @@ impl App {
                         .on_hover_text("执行设置与登录");
                     }
                     let ready = self.job.is_none()
-                        && (!self.prompt.trim().is_empty()
-                            || self.route == Route::RustTests
-                            || self.route.is_external());
+                        && (!self.prompt.trim().is_empty() || self.route == Route::RustTests);
                     let heading = if n.kind == "Turn" {
                         "派生新一轮"
                     } else {
@@ -167,9 +163,7 @@ impl App {
                 })
                 .inner?;
                 let ready = self.job.is_none()
-                    && (!self.prompt.trim().is_empty()
-                        || self.route == Route::RustTests
-                        || self.route.is_external());
+                    && (!self.prompt.trim().is_empty() || self.route == Route::RustTests);
                 if ready
                     && ui.input_mut(|i| {
                         i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -218,9 +212,6 @@ impl App {
         }
         if login {
             runner::login(self.route)?;
-        }
-        if self.route.is_external() {
-            self.tools.draw(ui, self.route);
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use pinode::{
     project::{self, ContextSourceKind, DecisionScope, Node, Project},
-    runner::{self, Route, acp, external::Invocation},
+    runner::{self, Route, acp},
     view_control,
 };
 use serde_json::{Value, json};
@@ -46,8 +46,6 @@ const HELP: &str = "PiNode 命令行
 执行
   run PARENT PROMPT [--route ROUTE] [--model PROVIDER/MODEL]
   test PARENT                    在独立工作副本中运行 cargo test
-  mcp PARENT PROGRAM [--args JSON] [--tool NAME] [--input JSON]
-  blender PARENT SOURCE OUTPUT [--program PATH]
   status [--route ROUTE]          查看执行器连接状态
   login [--route ROUTE]           运行执行器的官方登录流程
 
@@ -59,7 +57,6 @@ const HELP: &str = "PiNode 命令行
   collapse ID                    折叠节点
 
 执行器 ROUTE  pi-chatgpt（默认）、pi、claude、gemini、antigravity
-MCP 的 --args 接受 JSON 字符串数组，--input 接受 JSON 对象。不填 --tool 时列出工具。
 省略 --project 时使用桌面上次打开的工程，或演示工程。
 包含空格的路径和文本请加引号。使用 -- 结束选项。\n";
 
@@ -289,32 +286,16 @@ fn show(project: &Project, node: &Node) -> Result<Output> {
     if node.kind == "Turn" {
         let worktree = project.runs.join(node.id.to_string());
         let events = turn_events(project, node.id)?;
-        let records = runner::external::records(&worktree)?;
         lines.extend([
             format!("执行器 {}", node.route),
             format!("工作副本 {}", worktree.display()),
         ]);
         lines.extend(events.iter().cloned());
-        for (dir, record) in &records {
-            for file in &record.files {
-                if let Ok(path) = file.resolve(&worktree, dir) {
-                    lines.push(format!("{} {}", file.label, path.display()));
-                }
-            }
-        }
         if !node.reply.is_empty() {
             lines.push(format!("\n{}", node.reply));
         }
         data["worktree"] = json!(worktree);
         data["events"] = json!(events);
-        data["tool_results"] = json!(
-            records
-                .iter()
-                .map(|(dir, record)| json!({
-                    "directory": dir, "record": record
-                }))
-                .collect::<Vec<_>>()
-        );
     }
     Ok(Output::new(data, lines.join("\n")))
 }
@@ -443,7 +424,6 @@ fn run_turn(
     prompt: &str,
     route: Route,
     model: &str,
-    invocation: Option<Invocation>,
     json: bool,
 ) -> Result<Output> {
     let label = match route {
@@ -470,18 +450,15 @@ fn run_turn(
                 runner::require_pi_chatgpt().context("使用 pinode-cli login 完成登录")?;
             }
             project::create_worktree(root, worktree, &base)?;
-            let reply = match invocation {
-                Some(tool) => tool.run(worktree, cancel, &send_event)?,
-                None => runner::execute(
-                    route,
-                    worktree,
-                    &input,
-                    model,
-                    cancel,
-                    &send_event,
-                    &send_ui,
-                )?,
-            };
+            let reply = runner::execute(
+                route,
+                worktree,
+                &input,
+                model,
+                cancel,
+                &send_event,
+                &send_ui,
+            )?;
             Ok((reply, project::snapshot(worktree)?))
         });
         loop {
@@ -692,7 +669,7 @@ fn execute(args: &Args) -> Result<Output> {
             return Ok(Output::new(data, text));
         }
         "open" | "graph" | "board" | "link" | "unlink" | "move" | "show" | "context" | "diff"
-        | "module" | "task" | "adopt" | "run" | "test" | "mcp" | "blender" => {}
+        | "module" | "task" | "adopt" | "run" | "test" => {}
         _ => bail!("未知命令 {name}，请查阅 pinode-cli --help"),
     }
 
@@ -843,7 +820,6 @@ fn execute(args: &Args) -> Result<Output> {
                 utf8(prompt)?,
                 route,
                 model.unwrap_or_default(),
-                None,
                 args.json,
             )
         }
@@ -855,87 +831,8 @@ fn execute(args: &Args) -> Result<Output> {
                 "运行 cargo test",
                 Route::RustTests,
                 "",
-                None,
                 args.json,
             )
-        }
-        "mcp" | "blender" => {
-            let (parent, route, tool) = tool_invocation(name, command_args)?;
-            run_turn(
-                &project,
-                parent,
-                &tool.title(),
-                route,
-                "",
-                Some(tool),
-                args.json,
-            )
-        }
-        _ => unreachable!(),
-    }
-}
-
-fn tool_invocation(name: &str, args: &[OsString]) -> Result<(i64, Route, Invocation)> {
-    match name {
-        "mcp" => {
-            let (positional, [args, name, input]) =
-                parse_command_args(args, ["--args", "--tool", "--input"])?;
-            let [parent, program] = exact(
-                positional,
-                "mcp PARENT PROGRAM [--args JSON] [--tool NAME] [--input JSON]",
-            )?;
-            let args = serde_json::from_str(args.map(utf8).transpose()?.unwrap_or("[]"))
-                .context("--args 需要 JSON 字符串数组")?;
-            let name = name
-                .map(utf8)
-                .transpose()?
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned);
-            ensure!(
-                input.is_none() || name.is_some(),
-                "--input 需要与 --tool 一起使用"
-            );
-            let arguments: Value =
-                serde_json::from_str(input.map(utf8).transpose()?.unwrap_or("{}"))
-                    .context("--input 需要 JSON 对象")?;
-            ensure!(arguments.is_object(), "--input 需要 JSON 对象");
-            let program = utf8(program)?.trim().to_owned();
-            ensure!(!program.is_empty(), "请填写 MCP 服务程序");
-            Ok((
-                node_id(parent)?,
-                Route::Mcp,
-                Invocation::Mcp {
-                    program,
-                    args,
-                    name,
-                    arguments,
-                },
-            ))
-        }
-        "blender" => {
-            let (positional, [program]) = parse_command_args(args, ["--program"])?;
-            let [parent, source, output] =
-                exact(positional, "blender PARENT SOURCE OUTPUT [--program PATH]")?;
-            let source = utf8(source)?.to_owned();
-            let output = utf8(output)?.to_owned();
-            ensure!(
-                source.to_ascii_lowercase().ends_with(".blend"),
-                "请填写 .blend 源文件路径"
-            );
-            ensure!(
-                output.to_ascii_lowercase().ends_with(".glb"),
-                "请填写 .glb 输出路径"
-            );
-            Ok((
-                node_id(parent)?,
-                Route::Blender,
-                Invocation::Blender {
-                    source,
-                    output,
-                    program: program.map(PathBuf::from),
-                },
-            ))
         }
         _ => unreachable!(),
     }

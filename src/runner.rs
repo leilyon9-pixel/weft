@@ -2,7 +2,6 @@ use crate::project::{command, data_dir};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 pub mod acp;
-pub mod external;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -27,28 +26,21 @@ pub enum Route {
     Pi,
     Claude,
     Gemini,
-    Mcp,
-    Blender,
     RustTests,
     Manual,
 }
 impl Route {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 7] = [
         Self::PiChatGpt,
         Self::Antigravity,
         Self::Pi,
         Self::Claude,
         Self::Gemini,
-        Self::Mcp,
-        Self::Blender,
         Self::RustTests,
         Self::Manual,
     ];
     pub fn selectable() -> impl Iterator<Item = Self> {
         Self::ALL.into_iter()
-    }
-    pub fn is_external(self) -> bool {
-        matches!(self, Self::Mcp | Self::Blender)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -57,8 +49,6 @@ impl Route {
             Self::Pi => "Pi · 自选模型",
             Self::Claude => "Claude Code · Claude 订阅",
             Self::Gemini => "Gemini CLI · API key",
-            Self::Mcp => "MCP 工具 · 本地 stdio",
-            Self::Blender => "Blender · 导出 GLB",
             Self::RustTests => "运行 Rust 测试 · 本地",
             Self::Manual => "手动修改 · 本地",
         }
@@ -426,7 +416,6 @@ pub fn execute(
         Route::Gemini => gemini(dir, prompt, cancel, live),
         Route::RustTests => rust_tests(dir, cancel),
         Route::Manual => Err(anyhow!("手动编辑须从工作副本保存")),
-        Route::Mcp | Route::Blender => Err(anyhow!("请先填写外部工具参数")),
     }
 }
 

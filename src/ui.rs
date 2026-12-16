@@ -7,7 +7,6 @@ mod inspector;
 mod releases;
 mod sidebar;
 mod title_bar;
-mod tool_settings;
 mod view_control;
 mod welcome;
 use crate::{
@@ -85,7 +84,6 @@ pub struct App {
     canvas: Canvas,
     pinned_parent: Option<i64>,
     connection_status: Option<(std::time::Instant, Result<(), String>)>,
-    tools: tool_settings::ToolSettings,
     selected: Option<i64>,
     focused_issue: Option<i64>,
     scroll_to_issue: bool,
@@ -149,7 +147,6 @@ impl App {
             canvas: Canvas::default(),
             pinned_parent: None,
             connection_status: None,
-            tools: Default::default(),
             selected: None,
             focused_issue: None,
             scroll_to_issue: false,
@@ -424,10 +421,6 @@ impl App {
             ensure!(self.model.contains('/'), "请填写 provider/model");
         }
         let route = self.route;
-        let tool = route
-            .is_external()
-            .then(|| self.tools.invocation(route))
-            .transpose()?;
         let model = self.model.trim().to_owned();
         let label = match route {
             Route::PiChatGpt => format!("Pi · ChatGPT 订阅 · {}", runner::GPT_MODEL),
@@ -436,17 +429,13 @@ impl App {
         };
         let prompt = if route == Route::RustTests && self.prompt.trim().is_empty() {
             "运行 cargo test".to_owned()
-        } else if let Some(tool) = &tool {
-            tool.title()
         } else {
             self.prompt.clone()
         };
         let (id, base, input) = self.p()?.start(n, &prompt, &label)?;
         let dir = self.workdir(id)?;
         let root = self.p()?.root.clone();
-        if !route.is_external() {
-            self.prompt.clear();
-        }
+        self.prompt.clear();
         if route == Route::Manual {
             match project::create_worktree(&root, &dir, &base) {
                 Ok(()) => {
@@ -465,10 +454,7 @@ impl App {
                 let _session = session;
                 let result = (|| {
                     project::create_worktree(&root, &dir, &base)?;
-                    let reply = match tool {
-                        Some(tool) => tool.run(&dir, stop, &live)?,
-                        None => runner::execute(route, &dir, &input, &model, stop, &live, &client)?,
-                    };
+                    let reply = runner::execute(route, &dir, &input, &model, stop, &live, &client)?;
                     let snapshot = project::snapshot(&dir)?;
                     Ok((reply, snapshot))
                 })();
