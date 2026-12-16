@@ -172,6 +172,40 @@ impl Drop for Tree {
     }
 }
 
+/// Makes everything this process starts end with it, however it ends, so a
+/// killed run leaves no agent or build changing files behind its back.
+pub(crate) fn bind_children() -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+            Threading::GetCurrentProcess,
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `limits` outlives the call that reads it and its size is
+        // given. The job handle is kept open on purpose: Windows closes it
+        // when this process ends, which ends the rest of the job.
+        let bound = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            !job.is_null()
+                && SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of_val(&limits) as u32,
+                ) != 0
+                && AssignProcessToJobObject(job, GetCurrentProcess()) != 0
+        };
+        ensure!(bound, "无法约束子进程：{}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// When a run may no longer continue: the user stopped it or time ran out.
 #[derive(Clone)]
 pub(crate) struct Limit {

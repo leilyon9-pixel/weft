@@ -1,18 +1,61 @@
 //! The only place that knows how Pi is started and limited. The rest of the
 //! engine speaks in terms of a node's permissions and outputs.
 
-use super::definition::{Agent, Give, Node};
+use super::definition::{Agent, Give, Kind, Node, Workflow};
 use crate::runner::{Limit, Pipe, packaged, pi_turn};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
 
 const EXTENSION: &str = include_str!("../../assets/pi-node.mjs");
+/// Isolation and limits rest on this version's options and extension events.
+/// Run tests/flow.rs before moving to another one.
+const PI_VERSION: &str = "1.6.1";
+
+/// What the workflow's agents need and this machine lacks.
+pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
+    let mut providers = BTreeSet::new();
+    for node in workflow.nodes.iter().filter(|n| n.kind == Kind::Agent) {
+        providers.extend(workflow.agent(node)?.model.split('/').next());
+    }
+    if providers.is_empty() {
+        return Ok(vec![]);
+    }
+    let version = packaged("pi")?
+        .arg("--version")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+    if version != PI_VERSION {
+        let found = if version.is_empty() {
+            "没有找到"
+        } else {
+            &version
+        };
+        return Ok(vec![format!(
+            "Pi 需要 {PI_VERSION}，现在是 {found}。按 README 的命令安装"
+        )]);
+    }
+    let mut missing = Vec::new();
+    for provider in providers {
+        let ready = packaged("pi")?
+            .args(["auth", "check", "--provider", provider])
+            .output()?
+            .status
+            .success();
+        if !ready {
+            missing.push(format!(
+                "Pi 没有登录 {provider}：运行 pi auth login {provider}"
+            ));
+        }
+    }
+    Ok(missing)
+}
 
 pub(super) struct Job<'a> {
     pub node: &'a Node,

@@ -1,6 +1,6 @@
-use super::{Output, exact, node_id, parse_command_args, positionals};
+use super::{Output, exact, node_id, parse_command_args, positionals, utf8};
 use anyhow::{Context, Result, bail};
-use pinode::flow::{self, Flow, RunStatus, Step, tail};
+use pinode::flow::{self, Flow, RunStatus, Step, Wait, tail};
 use serde_json::{Value, json};
 use std::{ffi::OsString, fmt::Write, fs, path::Path};
 
@@ -14,12 +14,17 @@ pub fn run(args: &[OsString]) -> Result<Output> {
     };
     match name.to_str() {
         Some("check") => {
-            let [workflow] = positionals(rest, "flow check WORKFLOW")?;
-            let workflow = flow::check(Path::new(workflow))?;
+            let (positional, [product]) = parse_command_args(rest, ["--product"])?;
+            let [workflow] = exact(positional, "flow check WORKFLOW [--product PATH]")?;
+            let workflow = flow::check(Path::new(workflow), product.map(Path::new))?;
             let nodes: Vec<_> = workflow.order().iter().map(|n| &n.id).collect();
+            let scope = match product {
+                Some(_) => "可以开始运行",
+                None => "没有问题。加 --product 再查产品仓库的条件",
+            };
             Ok(Output::new(
                 json!({"name": workflow.name, "nodes": nodes}),
-                format!("{} · 定义没有问题 · {} 个节点", workflow.name, nodes.len()),
+                format!("{} · {} 个节点 · {scope}", workflow.name, nodes.len()),
             ))
         }
         Some("start") => {
@@ -32,9 +37,66 @@ pub fn run(args: &[OsString]) -> Result<Output> {
                 Path::new(workflow),
                 Path::new(product.context("缺少 --product")?),
                 Path::new(requirement.context("缺少 --requirement")?),
-                &|text| eprintln!("{text}"),
+                &progress,
             )?;
             finished(&flow, id)
+        }
+        Some("decide") => {
+            let usage = "flow decide RUN pass|reject [--note TEXT]";
+            let (positional, [note]) = parse_command_args(rest, ["--note"])?;
+            let [run, verdict] = exact(positional, usage)?;
+            let pass = match verdict.to_str() {
+                Some("pass") => true,
+                Some("reject") => false,
+                _ => bail!("用法  pinode-cli {usage}"),
+            };
+            let note = note.map(utf8).transpose()?.unwrap_or_default();
+            let id = node_id(run)?;
+            let flow = Flow::open()?;
+            flow.decide(id, pass, note, &progress)?;
+            finished(&flow, id)
+        }
+        Some("resume") => {
+            const EXTRA: &str = "--allow-extra-usage";
+            let usage = "flow resume RUN [--more N] [--allow-extra-usage]";
+            let (extra, rest): (Vec<_>, Vec<_>) = rest.iter().cloned().partition(|a| a == EXTRA);
+            let (positional, [more]) = parse_command_args(&rest, ["--more"])?;
+            let [run] = exact(positional, usage)?;
+            let more = more
+                .map(|n| utf8(n)?.parse().context("--more 需要正整数"))
+                .transpose()?;
+            let id = node_id(run)?;
+            let flow = Flow::open()?;
+            flow.resume(id, more, !extra.is_empty(), &progress)?;
+            finished(&flow, id)
+        }
+        Some("stop") => {
+            let [run] = positionals(rest, "flow stop RUN")?;
+            let id = node_id(run)?;
+            let flow = Flow::open()?;
+            flow.stop(id)?;
+            let run = flow.run(id)?;
+            let text = match run.status {
+                RunStatus::Stopped => "已停止",
+                _ => "已请求停止，正在执行的节点随即结束",
+            };
+            Ok(Output::new(json!({"run": run}), format!("#{id} {text}")))
+        }
+        Some("todo") => {
+            let [] = positionals(rest, "flow todo")?;
+            let flow = Flow::open()?;
+            let mut items = Vec::new();
+            let mut text = String::new();
+            for run in flow.runs()? {
+                if let Some((item, line)) = pending(&flow, &run)? {
+                    items.push(item);
+                    text.push_str(&line);
+                }
+            }
+            if items.is_empty() {
+                text.push_str("没有等你处理的事");
+            }
+            Ok(Output::new(json!({"items": items}), text))
         }
         Some("list") => {
             let [] = positionals(rest, "flow list")?;
@@ -70,13 +132,60 @@ pub fn run(args: &[OsString]) -> Result<Output> {
     }
 }
 
+fn progress(text: &str) {
+    eprintln!("{text}");
+}
+
 /// The state of a run that this command has just executed.
 fn finished(flow: &Flow, id: i64) -> Result<Output> {
     let mut output = show(flow, id)?;
-    if flow.run(id)?.status == RunStatus::Waiting {
-        output.code = WAITING;
+    let run = flow.run(id)?;
+    output.code = match run.status {
+        RunStatus::Done => 0,
+        RunStatus::Waiting => WAITING,
+        RunStatus::Running | RunStatus::Stopped => 1,
+    };
+    if let Some((_, text)) = pending(flow, &run)? {
+        let _ = write!(output.text, "\n\n{text}");
     }
     Ok(output)
+}
+
+/// What a waiting run needs from the user, and the command that gives it.
+fn pending(flow: &Flow, run: &flow::Run) -> Result<Option<(Value, String)>> {
+    let Some(wait) = run.wait else {
+        return Ok(None);
+    };
+    let id = run.id;
+    let action = match wait {
+        Wait::Confirm => format!("flow decide {id} pass|reject --note TEXT"),
+        Wait::Exhausted => format!("flow resume {id} --more N"),
+        Wait::Failed | Wait::Interrupted => format!("处理原因后 flow resume {id}"),
+        Wait::ExtraUsage => {
+            format!("等套餐额度恢复后 flow resume {id}，或加 --allow-extra-usage 允许额外扣费")
+        }
+    };
+    let steps = flow.steps(id)?;
+    let step = steps.last();
+    let reason = step.map_or("", |s| s.reason.as_str());
+    let node = step.map_or("", |s| s.node.as_str());
+    let mut text = format!(
+        "#{id} {} · {} · {node} {reason}\n  {action}\n",
+        wait.as_str(),
+        run.requirement
+    );
+    let materials = match step {
+        Some(step) if wait == Wait::Confirm => flow.inputs(step.id)?,
+        _ => vec![],
+    };
+    for input in &materials {
+        let _ = writeln!(text, "  看 {} · {}", input.name, input.path.display());
+    }
+    let item = json!({
+        "run": id, "wait": wait, "requirement": run.requirement, "node": node,
+        "reason": reason, "action": action, "materials": materials,
+    });
+    Ok(Some((item, text)))
 }
 
 fn state(run: &flow::Run) -> String {
@@ -102,20 +211,25 @@ fn show(flow: &Flow, id: i64) -> Result<Output> {
     );
     let mut nodes = Vec::new();
     for (node, step) in flow::progress(&workflow, &steps) {
+        let _ = write!(text, "  {} {} · ", node.id, node.title);
         let _ = match step {
-            Some(step) => writeln!(
+            Some(step) => write!(
                 text,
-                "  {} {} · 第 {} 次 · {} {}",
-                node.id,
-                node.title,
+                "第 {} 次 · {} {}",
                 step.attempt,
                 step.status.as_str(),
                 note(step)
             ),
-            None => writeln!(text, "  {} {} · 未运行", node.id, node.title),
+            None => write!(text, "未运行"),
         };
+        let loops = flow::loops(node, &steps);
+        if let Some((used, allowed)) = loops {
+            let _ = write!(text, " · 回边 {used} / {allowed}");
+        }
+        text.push('\n');
         nodes.push(json!({
             "id": node.id, "title": node.title, "kind": node.kind, "latest": step,
+            "loops": loops.map(|(used, allowed)| json!({"used": used, "allowed": allowed})),
         }));
     }
     let _ = write!(text, "用量折算 ${total:.4}（按 API 价，不等于实际扣费）");

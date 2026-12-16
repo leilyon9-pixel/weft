@@ -3,17 +3,22 @@
 //! the records alone.
 
 use crate::{
+    files,
     project::{command, create_worktree, data_dir, git},
-    runner::{Limit, run_logged},
+    runner::{Limit, bind_children, run_logged},
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -26,7 +31,7 @@ mod store;
 mod tests;
 
 use code::{Code, fingerprint};
-use definition::{CHANGES, LOG, REQUIREMENT, fill, split_ref};
+use definition::{CHANGES, COMMENT, LOG, REQUIREMENT, fill, split_ref};
 use store::{Finish, NewStep, Store};
 
 pub use definition::{Kind, Node, Workflow};
@@ -51,9 +56,18 @@ struct Session {
 }
 
 enum Next<'a> {
-    Run(&'a Node, Trigger),
+    Run(Task<'a>),
     Wait(Wait),
     Done,
+}
+
+/// One execution of a node, and why it happens.
+struct Task<'a> {
+    node: &'a Node,
+    trigger: Trigger,
+    cause: Option<i64>,
+    /// The step this one takes over from because it was cut short.
+    redo: Option<Step>,
 }
 
 /// How a step ended when nothing cut it short.
@@ -135,10 +149,9 @@ impl Flow {
         report: &dyn Fn(&str),
     ) -> Result<i64> {
         let source = std::path::absolute(workflow)?;
-        let definition = Workflow::load(&source)?;
+        let definition = check(&source, Some(product))?;
         let product = PathBuf::from(git(product, &["rev-parse", "--show-toplevel"])?);
-        let base = git(&product, &["rev-parse", "--verify", "HEAD"])
-            .context("产品仓库需要至少一次 Git 提交")?;
+        let base = git(&product, &["rev-parse", "HEAD"])?;
         let text = fs::read_to_string(requirement)
             .with_context(|| format!("无法读取需求 {}", requirement.display()))?;
         let summary = text
@@ -178,13 +191,97 @@ impl Flow {
         if !git(&product, &["status", "--porcelain"])?.is_empty() {
             report("产品仓库有未提交的改动，这次运行看不到它们");
         }
-        self.advance(id, report)?;
+        self.advance(id, false, report)?;
         Ok(id)
     }
 
-    /// Executes nodes until the run finishes or needs the user. The caller
-    /// holds the lock.
-    fn advance(&self, id: i64, report: &dyn Fn(&str)) -> Result<()> {
+    /// Answers the node waiting for the user, then executes the run further.
+    pub fn decide(&self, id: i64, pass: bool, note: &str, report: &dyn Fn(&str)) -> Result<()> {
+        let _lock = self.store.lock()?;
+        let run = self.run(id)?;
+        if run.status != RunStatus::Waiting || run.wait != Some(Wait::Confirm) {
+            bail!("运行 #{id} 现在没有要确认的事");
+        }
+        if !pass && note.trim().is_empty() {
+            bail!("打回时用 --note 写明要改什么");
+        }
+        let steps = self.steps(id)?;
+        let step = steps.last().context("运行没有记录")?;
+        let file = self
+            .step_dir(id, step.id)
+            .join("outputs")
+            .join(format!("{COMMENT}.md"));
+        fs::write(&file, note)?;
+        self.output(step.id, COMMENT, &file)?;
+        self.store.finish_step(
+            step.id,
+            &Finish {
+                status: if pass {
+                    StepStatus::Passed
+                } else {
+                    StepStatus::Failed
+                },
+                reason: if pass { "" } else { "被打回" },
+                after: &step.before,
+                denied: json!([]),
+                usage: json!({}),
+            },
+        )?;
+        self.store.continue_run(id, false)?;
+        self.advance(id, false, report)
+    }
+
+    /// Continues a run that was cut short, stopped or ran out of attempts.
+    pub fn resume(
+        &self,
+        id: i64,
+        more: Option<u64>,
+        allow_extra_usage: bool,
+        report: &dyn Fn(&str),
+    ) -> Result<()> {
+        let _lock = self.store.lock()?;
+        let run = self.run(id)?;
+        match (run.status, run.wait) {
+            (RunStatus::Waiting, Some(Wait::Confirm)) => {
+                bail!("运行 #{id} 在等你确认，用 flow decide 处理")
+            }
+            (RunStatus::Waiting | RunStatus::Stopped, _) => {}
+            (status, _) => bail!("运行 #{id} {}，不能继续", status.as_str()),
+        }
+        let workflow = self.workflow(id)?;
+        let steps = self.steps(id)?;
+        let failed = steps.last().filter(|s| s.status == StepStatus::Failed);
+        let mut exhausted = None;
+        if let Some(step) = failed {
+            let node = workflow.node(&step.node)?;
+            exhausted = loops(node, &steps)
+                .filter(|(used, allowed)| used >= allowed)
+                .map(|_| step.id);
+        }
+        match (exhausted, more) {
+            (Some(step), Some(more)) if more > 0 => self.store.allow_more(step, more)?,
+            (Some(_), _) => bail!("回边次数已用完，用 --more N 追加"),
+            (None, Some(_)) => bail!("回边次数还没有用完，不需要 --more"),
+            (None, None) => {}
+        }
+        self.store.continue_run(id, allow_extra_usage)?;
+        self.advance(id, true, report)
+    }
+
+    /// Stops a run. One that is executing stops shortly after this returns.
+    pub fn stop(&self, id: i64) -> Result<()> {
+        match self.run(id)?.status {
+            RunStatus::Running => self.store.request_stop(id),
+            RunStatus::Waiting => self.store.set_run(id, RunStatus::Stopped, None),
+            status => bail!("运行 #{id} {}，不用停止", status.as_str()),
+        }
+    }
+
+    /// Executes nodes until the run finishes or needs the user. `resuming`
+    /// also takes up a step that was cut short or had nowhere to go back to.
+    /// The caller holds the lock.
+    fn advance(&self, id: i64, resuming: bool, report: &dyn Fn(&str)) -> Result<()> {
+        bind_children()?;
         let run = self.run(id)?;
         let key = fingerprint(format!("{}\n{}", run.workflow, run.product).as_bytes())?;
         let cache = self.home.join("cache").join(&key[..12]);
@@ -197,25 +294,73 @@ impl Flow {
             cache,
             cancel: Arc::new(AtomicBool::new(false)),
         };
+        self.store.watch_stop(id, &session.cancel)?;
+        let mut next = match resuming {
+            true => self.take_up(&session)?,
+            false => None,
+        };
         loop {
-            match self.next(&session)? {
-                Next::Run(node, trigger) => {
-                    if let Some(wait) = self.step(&session, node, trigger, report)? {
-                        return self.store.set_run(id, RunStatus::Waiting, Some(wait));
-                    }
-                }
-                Next::Wait(wait) => {
-                    return self.store.set_run(id, RunStatus::Waiting, Some(wait));
-                }
+            let wait = match next.take().map_or_else(|| self.next(&session), Ok)? {
+                Next::Run(task) => self.step(&session, task, report)?,
+                Next::Wait(wait) => Some(wait),
                 Next::Done => return self.store.set_run(id, RunStatus::Done, None),
+            };
+            if session.cancel.load(Ordering::Relaxed) {
+                return self.store.set_run(id, RunStatus::Stopped, None);
+            }
+            if wait.is_some() {
+                return self.store.set_run(id, RunStatus::Waiting, wait);
             }
         }
     }
 
+    /// What to run first when continuing, if the records alone would only say
+    /// to wait.
+    fn take_up<'a>(&self, session: &'a Session) -> Result<Option<Next<'a>>> {
+        let Some(last) = self.steps(session.run.id)?.pop() else {
+            return Ok(None);
+        };
+        let node = session.workflow.node(&last.node)?;
+        Ok(match last.status {
+            StepStatus::Interrupted => Some(Next::Run(Task {
+                node,
+                trigger: last.trigger,
+                cause: last.cause,
+                redo: Some(last),
+            })),
+            StepStatus::Failed if node.on_fail.is_none() => Some(Next::Run(Task {
+                node,
+                trigger: Trigger::Retry,
+                cause: None,
+                redo: None,
+            })),
+            _ => None,
+        })
+    }
+
     fn next<'a>(&self, session: &'a Session) -> Result<Next<'a>> {
         let steps = self.steps(session.run.id)?;
-        if steps.last().is_some_and(|s| s.status == StepStatus::Failed) {
-            return Ok(Next::Wait(Wait::Failed));
+        if let Some(last) = steps.last() {
+            let node = session.workflow.node(&last.node)?;
+            match last.status {
+                StepStatus::Waiting => return Ok(Next::Wait(Wait::Confirm)),
+                StepStatus::Failed => {
+                    let (Some(back), Some((used, allowed))) = (&node.on_fail, loops(node, &steps))
+                    else {
+                        return Ok(Next::Wait(Wait::Failed));
+                    };
+                    if used >= allowed {
+                        return Ok(Next::Wait(Wait::Exhausted));
+                    }
+                    return Ok(Next::Run(Task {
+                        node: session.workflow.node(&back.goto)?,
+                        trigger: Trigger::Back,
+                        cause: Some(last.id),
+                        redo: None,
+                    }));
+                }
+                _ => {}
+            }
         }
         // A result holds only while it is newer than everything it was based
         // on, so redoing a node also redoes the nodes after it.
@@ -235,28 +380,61 @@ impl Flow {
                 {
                     settled.insert(&node.id, step.id);
                 }
-                _ if node.kind == Kind::Human => return Ok(Next::Wait(Wait::Confirm)),
-                _ => return Ok(Next::Run(node, Trigger::Forward)),
+                _ => {
+                    return Ok(Next::Run(Task {
+                        node,
+                        trigger: Trigger::Forward,
+                        cause: None,
+                        redo: None,
+                    }));
+                }
             }
         }
         Ok(Next::Done)
     }
 
     /// Runs one node and records it. Returns why the run has to wait if the
-    /// node was cut short.
-    fn step(
-        &self,
-        session: &Session,
-        node: &Node,
-        trigger: Trigger,
-        report: &dyn Fn(&str),
-    ) -> Result<Option<Wait>> {
+    /// node needs the user or was cut short.
+    fn step(&self, session: &Session, task: Task, report: &dyn Fn(&str)) -> Result<Option<Wait>> {
         let run = &session.run;
-        let inputs = node
-            .reads
-            .iter()
-            .map(|name| self.input(session, name))
-            .collect::<Result<Vec<_>>>()?;
+        let node = task.node;
+        let mut inputs = Vec::new();
+        for name in &node.reads {
+            inputs.push(
+                self.input(session, name)?
+                    .with_context(|| format!("还没有产出 {name}"))?,
+            );
+        }
+        let mut notices = Vec::new();
+        if let Some(cause) = task.cause {
+            let steps = self.steps(run.id)?;
+            let step = steps
+                .iter()
+                .find(|s| s.id == cause)
+                .context("找不到打回的记录")?;
+            let failed = session.workflow.node(&step.node)?;
+            notices.push(format!(
+                "“{}”没有通过：{}。当前目录保留着已有的改动，在其上修正。",
+                failed.title, step.reason
+            ));
+            for name in failed.on_fail.iter().flat_map(|back| &back.send) {
+                // A node that failed early may not have produced everything.
+                if let Some(input) = self.input(session, name)? {
+                    inputs.push(Input {
+                        feedback: true,
+                        ..input
+                    });
+                }
+            }
+        }
+        if let Some(redo) = &task.redo
+            && node.writes
+        {
+            notices.push(format!(
+                "上一次执行没有做完（{}）。当前目录可能有未完成的改动，检查后在其上继续。",
+                redo.reason
+            ));
+        }
         let index = session.dir.join("index");
         let code = Code {
             dir: &session.product,
@@ -264,26 +442,49 @@ impl Flow {
             base: &run.base,
         };
         let count = self.steps(run.id)?.len() + 1;
-        let before = code.snapshot(&format!("run-{}/{count}-before", run.id))?;
+        let name = format!("run-{}/{count}-before", run.id);
+        let mut before = code.snapshot(&name)?;
+        if let Some(redo) = &task.redo
+            && redo.after.is_empty()
+            && !node.writes
+            && before != redo.before
+        {
+            // The process died before it could undo what the node changed.
+            code.restore(&redo.before)?;
+            before = code.snapshot(&name)?;
+        }
+        let human = node.kind == Kind::Human;
         let step = self.store.add_step(
             &NewStep {
                 run: run.id,
                 node: &node.id,
-                trigger,
+                trigger: task.trigger,
+                cause: task.cause,
+                status: if human {
+                    StepStatus::Waiting
+                } else {
+                    StepStatus::Running
+                },
                 definition: &fingerprint(session.workflow.node_text(node)?.as_bytes())?,
                 before: &before,
             },
             &inputs,
         )?;
-        report(&format!("{} · 开始", node.title));
         let dir = self.step_dir(run.id, step);
         fs::create_dir_all(dir.join("outputs"))?;
+        if human {
+            report(&format!("{} · 等你处理", node.title));
+            return Ok(Some(Wait::Confirm));
+        }
+        report(&format!("{} · 开始", node.title));
 
         let mut agent = agent::Report::default();
-        let result = match node.kind {
-            Kind::Agent => self.run_agent(session, node, step, &inputs, &mut agent, report),
-            Kind::Command => self.run_commands(session, node, step, &inputs, report),
-            Kind::Human => bail!("人工节点不由引擎执行"),
+        let result = if node.kind == Kind::Agent {
+            let prompt =
+                prompt::task(&session.workflow, node, &session.product, &inputs, &notices)?;
+            self.run_agent(session, node, step, &inputs, &prompt, &mut agent, report)
+        } else {
+            self.run_commands(session, node, step, &inputs, report)
         };
         let after = code.snapshot(&format!("run-{}/{count}-after", run.id))?;
         let strayed = !node.writes && after != before;
@@ -333,18 +534,12 @@ impl Flow {
         node: &Node,
         step: i64,
         inputs: &[Input],
+        prompt: &str,
         agent: &mut agent::Report,
         report: &dyn Fn(&str),
     ) -> Result<Verdict> {
-        let workflow = &session.workflow;
         let dir = self.step_dir(session.run.id, step);
-        let task = prompt::task(
-            workflow,
-            node,
-            &session.product,
-            inputs.iter().map(|i| (i.name.as_str(), i.path.as_path())),
-        )?;
-        fs::write(dir.join("prompt.md"), &task)?;
+        fs::write(dir.join("prompt.md"), prompt)?;
         let commands = node
             .commands
             .iter()
@@ -353,15 +548,15 @@ impl Flow {
         agent::run(
             &agent::Job {
                 node,
-                agent: workflow.agent(node)?,
+                agent: session.workflow.agent(node)?,
                 product: &session.product,
                 dir: &dir,
                 system: &prompt::system(node),
-                prompt: &task,
+                prompt,
                 commands,
                 env: &session.env()?,
                 readable: inputs.iter().map(|i| i.path.clone()).collect(),
-                allow_extra_usage: false,
+                allow_extra_usage: session.run.allow_extra_usage,
                 limit: session.limit(node),
             },
             agent,
@@ -442,16 +637,17 @@ impl Flow {
             .add_output(step, name, path, &fingerprint(&fs::read(path)?)?)
     }
 
-    /// The latest version of an output within this run.
-    fn input(&self, session: &Session, name: &str) -> Result<Input> {
+    /// The latest version of an output within this run, if there is one yet.
+    fn input(&self, session: &Session, name: &str) -> Result<Option<Input>> {
         if name == REQUIREMENT {
             let path = session.dir.join("requirement.md");
-            return Ok(Input {
+            return Ok(Some(Input {
                 name: name.into(),
                 from_step: None,
                 fingerprint: fingerprint(&fs::read(&path)?)?,
                 path,
-            });
+                feedback: false,
+            }));
         }
         let (node, output) = split_ref(name).context("产出引用格式有误")?;
         for step in self.steps(session.run.id)?.iter().rev() {
@@ -463,15 +659,16 @@ impl Flow {
                 .into_iter()
                 .find(|o| o.name == output)
             {
-                return Ok(Input {
+                return Ok(Some(Input {
                     name: name.into(),
                     from_step: Some(step.id),
                     path: found.path,
+                    feedback: false,
                     fingerprint: found.fingerprint,
-                });
+                }));
             }
         }
-        bail!("还没有产出 {name}")
+        Ok(None)
     }
 }
 
@@ -509,9 +706,64 @@ impl Session {
     }
 }
 
-/// Problems that would stop this workflow from running, all at once.
-pub fn check(workflow: &Path) -> Result<Workflow> {
-    Workflow::load(&std::path::absolute(workflow)?)
+/// Loads a workflow and makes sure it could run now. Everything missing is
+/// reported at once. Conditions on the product are checked when it is given.
+pub fn check(workflow: &Path, product: Option<&Path>) -> Result<Workflow> {
+    let workflow = Workflow::load(&std::path::absolute(workflow)?)?;
+    let mut missing = agent::missing(&workflow)?;
+    if let Some(product) = product {
+        missing.extend(missing_in(&workflow, product)?);
+    }
+    if !missing.is_empty() {
+        bail!("缺少前置条件：\n- {}", missing.join("\n- "));
+    }
+    Ok(workflow)
+}
+
+fn missing_in(workflow: &Workflow, product: &Path) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    if git(product, &["rev-parse", "--verify", "HEAD"]).is_err() {
+        missing.push("产品目录需要是至少有一次提交的 Git 仓库".into());
+        return Ok(missing);
+    }
+    let root = PathBuf::from(git(product, &["rev-parse", "--show-toplevel"])?);
+    let files: BTreeSet<_> = workflow.nodes.iter().flat_map(|n| &n.files).collect();
+    for name in files {
+        if files::target(&root, name).is_err()
+            || git(&root, &["cat-file", "-e", &format!("HEAD:{name}")]).is_err()
+        {
+            missing.push(format!("产品仓库的最近一次提交里没有 {name}"));
+        }
+    }
+    for condition in &workflow.requires {
+        let met = command(&condition.run[0])
+            .args(&condition.run[1..])
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !met {
+            missing.push(format!("{}：{}", condition.name, condition.fix));
+        }
+    }
+    Ok(missing)
+}
+
+/// How often a node has sent the run back and how often it may.
+pub fn loops(node: &Node, steps: &[Step]) -> Option<(u64, u64)> {
+    let back = node.on_fail.as_ref()?;
+    let own: BTreeMap<i64, u64> = steps
+        .iter()
+        .filter(|s| s.node == node.id)
+        .map(|s| (s.id, s.more))
+        .collect();
+    // Taking up an interrupted step again repeats its cause.
+    let used: BTreeSet<i64> = steps
+        .iter()
+        .filter_map(|s| s.cause)
+        .filter(|cause| own.contains_key(cause))
+        .collect();
+    Some((used.len() as u64, back.max + own.values().sum::<u64>()))
 }
 
 /// Nodes in the order they run, each with its latest step.

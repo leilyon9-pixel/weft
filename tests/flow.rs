@@ -1,7 +1,7 @@
 //! Runs workflows through the command line with the real Pi. The model is a
 //! scripted server on this machine, so nothing here needs a login or network.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use pinode::project::{self, git};
 use serde_json::{Value, json};
 use std::{
@@ -10,9 +10,10 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -77,6 +78,9 @@ impl Lab {
                 "commands": {
                     "has-hello": ["git","grep","--no-index","-q","hello","greeting.txt"],
                     "version": ["git","--version"],
+                    // Leaves a file in the lab, but only if it gets to finish.
+                    "slow": ["node","-e",
+                        "setTimeout(()=>require('fs').writeFileSync('../../../../late.txt',''),3000)"],
                 },
                 "nodes": nodes,
             })
@@ -103,7 +107,9 @@ impl Lab {
             .args(args)
             .current_dir(self.root.path())
             .env("PINODE_FLOW_HOME", self.path("home"))
-            .env("PI_CODING_AGENT_DIR", self.path("profile"));
+            .env("PI_CODING_AGENT_DIR", self.path("profile"))
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ANTHROPIC_OAUTH_TOKEN");
         cmd
     }
 
@@ -120,13 +126,33 @@ impl Lab {
     }
 
     fn start(&self, code: i32) -> Result<Value> {
-        let args = ["start", "workflow", "--product", "product"];
-        self.invoke(
-            &[&args[..], &["--requirement", "requirement.md"]].concat(),
-            code,
-        )
+        self.invoke(&START, code)
+    }
+
+    /// Starts a run in the background and returns once its first node is busy.
+    fn start_slow(&self, run: &str) -> Result<Child> {
+        let child = self.command(&START).stdout(Stdio::null()).spawn()?;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            if let Ok(shown) = self.invoke(&["show", run], 0)
+                && shown["nodes"][0]["latest"]["activity"] == "slow"
+            {
+                return Ok(child);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        bail!("运行 {run} 没有开始")
     }
 }
+
+const START: [&str; 6] = [
+    "start",
+    "workflow",
+    "--product",
+    "product",
+    "--requirement",
+    "requirement.md",
+];
 
 fn write(path: &Path, text: &str) -> Result<()> {
     fs::create_dir_all(path.parent().context("目录")?)?;
@@ -301,5 +327,133 @@ fn model_errors_and_extra_usage_interrupt_the_run() -> Result<()> {
     assert_eq!(run["run"]["id"], 2);
     assert_eq!(run["run"]["wait"], "额外用量");
     assert_eq!(lab.requests.lock().unwrap().len(), 2);
+
+    lab.script([
+        Reply::Extra(
+            "write",
+            json!({"path": "greeting.txt", "content": "hello\n"}),
+        ),
+        deliver(),
+    ]);
+    let run = lab.invoke(&["resume", "2", "--allow-extra-usage"], 0)?;
+    assert_eq!(run["run"]["status"], "完成");
+    Ok(())
+}
+
+#[test]
+fn rejected_work_goes_back_with_feedback_until_attempts_run_out() -> Result<()> {
+    let mut work = implement();
+    work["reads"] = json!(["run.requirement", "plan.text", "approve.comment"]);
+    let lab = Lab::new(json!([
+        {"id":"plan","title":"方案","kind":"agent","reads":["run.requirement"],"gives":{"text":"方案"}},
+        {"id":"approve","title":"确认","kind":"human","reads":["plan.text"],
+         "on_fail":{"goto":"plan","max":2,"send":["approve.comment"]}},
+        work,
+        {"id":"check","title":"检查","kind":"command","reads":["implement.changes"],"run":["version","has-hello"],
+         "on_fail":{"goto":"implement","max":1,"send":["check.log"]}},
+    ]))?;
+    let plan = |text: &str| Reply::Call("deliver", json!({"text": text}));
+    let greet = |text: &str| {
+        [
+            Reply::Call("write", json!({"path": "greeting.txt", "content": text})),
+            deliver(),
+        ]
+    };
+    let asked = |index: usize| lab.requests.lock().unwrap()[index].to_string();
+
+    lab.script([plan("第一版方案")]);
+    assert_eq!(lab.start(3)?["run"]["wait"], "确认");
+    let todo = lab.invoke(&["todo"], 0)?;
+    assert_eq!(todo["items"][0]["materials"][0]["name"], "plan.text");
+    lab.invoke(&["resume", "1"], 1)?;
+    lab.invoke(&["decide", "1", "reject"], 1)?;
+
+    lab.script([plan("第二版方案")]);
+    lab.invoke(&["decide", "1", "reject", "--note", "语气要礼貌"], 3)?;
+    assert!(!asked(0).contains("语气要礼貌"));
+    assert!(asked(1).contains("语气要礼貌"));
+
+    lab.script(greet("hi"));
+    lab.script(greet("hey"));
+    let run = lab.invoke(&["decide", "1", "pass", "--note", "可以做了"], 3)?;
+    assert_eq!(run["run"]["wait"], "回边用完");
+    assert!(asked(2).contains("第二版方案") && asked(2).contains("可以做了"));
+    assert!(!asked(2).contains("git version"));
+    assert!(asked(4).contains("git version") && asked(4).contains("has-hello 退出码 1"));
+
+    lab.invoke(&["resume", "1"], 1)?;
+    lab.script(greet("hello"));
+    let run = lab.invoke(&["resume", "1", "--more", "1"], 0)?;
+    let attempts: Vec<_> = run["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["latest"]["attempt"].as_i64().unwrap())
+        .collect();
+    assert_eq!(attempts, [2, 2, 3, 3]);
+    assert_eq!(run["nodes"][3]["loops"], json!({"used": 2, "allowed": 2}));
+    assert_eq!(lab.invoke(&["todo"], 0)?["items"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn killed_and_stopped_runs_end_their_processes_and_can_continue() -> Result<()> {
+    let lab = Lab::new(json!([
+        {"id":"slow","title":"慢","kind":"command","run":["slow"]},
+        {"id":"after","title":"之后","kind":"command","reads":["slow.log"],"run":["version"]},
+    ]))?;
+    let late = lab.path("late.txt");
+
+    let mut child = lab.start_slow("1")?;
+    lab.invoke(&START, 1)?;
+    child.kill()?;
+    child.wait()?;
+    let runs = lab.invoke(&["list"], 0)?;
+    assert_eq!(runs["runs"][0]["status"], "等待");
+    assert_eq!(runs["runs"][0]["wait"], "中断");
+
+    let mut child = lab.start_slow("2")?;
+    lab.invoke(&["stop", "2"], 0)?;
+    assert_eq!(child.wait()?.code(), Some(1));
+    assert_eq!(lab.invoke(&["show", "2"], 0)?["run"]["status"], "已停止");
+    thread::sleep(Duration::from_secs(4));
+    assert!(!late.exists(), "被结束的命令还在运行");
+
+    for run in ["1", "2"] {
+        let run = lab.invoke(&["resume", run], 0)?;
+        assert_eq!(run["nodes"][0]["latest"]["attempt"], 2);
+        assert_eq!(run["nodes"][1]["latest"]["attempt"], 1);
+    }
+    assert!(late.exists());
+    Ok(())
+}
+
+#[test]
+fn missing_conditions_are_listed_together_and_nothing_starts() -> Result<()> {
+    let mut work = implement();
+    work["files"] = json!(["docs/rules.md"]);
+    work["agent"] = json!({"executor":"pi","model":"anthropic/any","effort":"off"});
+    let lab = Lab::new(json!([work]))?;
+    let file = lab.path("workflow/workflow.json");
+    let mut workflow: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+    workflow["requires"] = json!([
+        {"name":"工具甲","run":["no-such-program"],"fix":"安装甲"},
+        {"name":"设置乙","run":["git","config","pinode.missing"],"fix":"设置乙的值"},
+        {"name":"有的","run":["git","--version"],"fix":"不该出现"},
+    ]);
+    write(&file, &workflow.to_string())?;
+    for args in [&["check", "workflow", "--product", "product"][..], &START] {
+        let error = lab.invoke(args, 1)?["error"].as_str().unwrap().to_owned();
+        for expected in [
+            "安装甲",
+            "设置乙的值",
+            "docs/rules.md",
+            "pi auth login anthropic",
+        ] {
+            assert!(error.contains(expected), "缺少“{expected}”：\n{error}");
+        }
+        assert!(!error.contains("不该出现"));
+    }
+    assert_eq!(lab.invoke(&["list"], 0)?["runs"], json!([]));
     Ok(())
 }

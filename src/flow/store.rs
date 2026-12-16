@@ -9,6 +9,10 @@ use serde_json::Value;
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -47,21 +51,26 @@ text_enum!(RunStatus {
     Running = "运行中",
     Waiting = "等待",
     Done = "完成",
+    Stopped = "已停止",
 });
 text_enum!(Wait {
     Confirm = "确认",
     Failed = "不通过",
+    Exhausted = "回边用完",
     Interrupted = "中断",
     ExtraUsage = "额外用量",
 });
 text_enum!(StepStatus {
     Running = "运行中",
+    Waiting = "等待",
     Passed = "通过",
     Failed = "不通过",
     Interrupted = "中断",
 });
 text_enum!(Trigger {
     Forward = "前进",
+    Back = "回边",
+    Retry = "重试",
 });
 
 #[derive(Serialize)]
@@ -76,6 +85,7 @@ pub struct Run {
     pub branch: String,
     pub status: RunStatus,
     pub wait: Option<Wait>,
+    pub allow_extra_usage: bool,
     pub created: String,
     pub updated: String,
 }
@@ -86,7 +96,16 @@ pub struct Step {
     pub node: String,
     pub attempt: i64,
     pub trigger: Trigger,
+    /// The failed step that sent the run back here.
+    pub cause: Option<i64>,
     pub status: StepStatus,
+    /// Code before and after. `after` stays empty if the process died.
+    #[serde(skip)]
+    pub before: String,
+    #[serde(skip)]
+    pub after: String,
+    /// Times the user allowed going back beyond the limit, granted here.
+    pub more: u64,
     pub reason: String,
     pub activity: String,
     pub denied: Value,
@@ -109,6 +128,8 @@ pub struct Input {
     /// The step that produced it. The requirement comes from no step.
     pub from_step: Option<i64>,
     pub path: PathBuf,
+    /// Sent along by the node that failed, rather than read by this one.
+    pub feedback: bool,
     #[serde(skip)]
     pub fingerprint: String,
 }
@@ -117,6 +138,8 @@ pub struct NewStep<'a> {
     pub run: i64,
     pub node: &'a str,
     pub trigger: Trigger,
+    pub cause: Option<i64>,
+    pub status: StepStatus,
     pub definition: &'a str,
     pub before: &'a str,
 }
@@ -131,6 +154,7 @@ pub struct Finish<'a> {
 
 pub struct Store {
     db: Connection,
+    file: PathBuf,
     lock: PathBuf,
 }
 
@@ -138,12 +162,14 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, workflow TEXT NOT NULL, product TEXT NOT NULL,
   requirement TEXT NOT NULL, base TEXT NOT NULL, branch TEXT NOT NULL,
-  status TEXT NOT NULL, wait TEXT,
+  status TEXT NOT NULL, wait TEXT, stop INTEGER NOT NULL DEFAULT 0,
+  allow_extra_usage INTEGER NOT NULL DEFAULT 0,
   created TEXT NOT NULL DEFAULT (datetime('now','localtime')),
   updated TEXT NOT NULL DEFAULT (datetime('now','localtime')));
 CREATE TABLE IF NOT EXISTS steps(
   id INTEGER PRIMARY KEY, run INTEGER NOT NULL REFERENCES runs(id), node TEXT NOT NULL,
-  attempt INTEGER NOT NULL, trigger TEXT NOT NULL, status TEXT NOT NULL,
+  attempt INTEGER NOT NULL, trigger TEXT NOT NULL, cause INTEGER REFERENCES steps(id),
+  more INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
   definition TEXT NOT NULL, before TEXT NOT NULL, after TEXT NOT NULL DEFAULT '',
   activity TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
   denied TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT '{}',
@@ -155,18 +181,20 @@ CREATE TABLE IF NOT EXISTS outputs(
 CREATE TABLE IF NOT EXISTS inputs(
   step INTEGER NOT NULL REFERENCES steps(id), position INTEGER NOT NULL, name TEXT NOT NULL,
   from_step INTEGER REFERENCES steps(id), path TEXT NOT NULL, fingerprint TEXT NOT NULL,
-  PRIMARY KEY(step,position));
+  feedback INTEGER NOT NULL, PRIMARY KEY(step,position));
 ";
 
 impl Store {
     pub fn open(home: &Path) -> Result<Self> {
         fs::create_dir_all(home)?;
-        let db = Connection::open(home.join("flow.sqlite"))?;
+        let file = home.join("flow.sqlite");
+        let db = Connection::open(&file)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
         db.execute_batch(SCHEMA)?;
         let store = Self {
             db,
+            file,
             lock: home.join("flow.lock"),
         };
         store.recover()?;
@@ -256,6 +284,51 @@ impl Store {
         Ok(())
     }
 
+    /// Marks a run as being executed again and forgets any earlier stop.
+    pub fn continue_run(&self, id: i64, allow_extra_usage: bool) -> Result<()> {
+        self.db.execute(
+            "UPDATE runs SET stop=0, allow_extra_usage=allow_extra_usage OR ? WHERE id=?",
+            params![allow_extra_usage, id],
+        )?;
+        self.set_run(id, RunStatus::Running, None)
+    }
+
+    /// Asks the process executing the run to stop.
+    pub fn request_stop(&self, id: i64) -> Result<()> {
+        self.db.execute("UPDATE runs SET stop=1 WHERE id=?", [id])?;
+        Ok(())
+    }
+
+    /// Sets `cancel` once someone asks for the run to stop. Ends by itself
+    /// when nothing else holds `cancel`.
+    pub fn watch_stop(&self, id: i64, cancel: &Arc<AtomicBool>) -> Result<()> {
+        let db = Connection::open(&self.file)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let cancel = Arc::downgrade(cancel);
+        thread::spawn(move || {
+            while let Some(cancel) = cancel.upgrade() {
+                if db.query_row("SELECT stop FROM runs WHERE id=?", [id], |r| r.get(0)) == Ok(true)
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+                drop(cancel);
+                thread::sleep(Duration::from_millis(300));
+            }
+        });
+        Ok(())
+    }
+
+    /// Allows the failed step to send the run back `more` times beyond its
+    /// limit.
+    pub fn allow_more(&self, step: i64, more: u64) -> Result<()> {
+        self.db.execute(
+            "UPDATE steps SET more=more+? WHERE id=?",
+            params![more, step],
+        )?;
+        Ok(())
+    }
+
     pub fn runs(&self) -> Result<Vec<Run>> {
         self.query("SELECT * FROM runs ORDER BY id DESC", [], run_row)
     }
@@ -279,13 +352,14 @@ impl Store {
     pub fn add_step(&self, step: &NewStep, inputs: &[Input]) -> Result<i64> {
         let transaction = self.db.unchecked_transaction()?;
         transaction.execute(
-            "INSERT INTO steps(run,node,attempt,trigger,status,definition,before)
-             VALUES(?1,?2,(SELECT count(*)+1 FROM steps WHERE run=?1 AND node=?2),?3,?4,?5,?6)",
+            "INSERT INTO steps(run,node,attempt,trigger,cause,status,definition,before)
+             VALUES(?1,?2,(SELECT count(*)+1 FROM steps WHERE run=?1 AND node=?2),?3,?4,?5,?6,?7)",
             params![
                 step.run,
                 step.node,
                 step.trigger,
-                StepStatus::Running,
+                step.cause,
+                step.status,
                 step.definition,
                 step.before
             ],
@@ -293,14 +367,16 @@ impl Store {
         let id = transaction.last_insert_rowid();
         for (position, input) in inputs.iter().enumerate() {
             transaction.execute(
-                "INSERT INTO inputs(step,position,name,from_step,path,fingerprint) VALUES(?,?,?,?,?,?)",
+                "INSERT INTO inputs(step,position,name,from_step,path,fingerprint,feedback)
+                 VALUES(?,?,?,?,?,?,?)",
                 params![
                     id,
                     position as i64,
                     input.name,
                     input.from_step,
                     input.path.to_string_lossy(),
-                    input.fingerprint
+                    input.fingerprint,
+                    input.feedback
                 ],
             )?;
         }
@@ -363,6 +439,7 @@ impl Store {
                     name: r.get("name")?,
                     from_step: r.get("from_step")?,
                     path: PathBuf::from(r.get::<_, String>("path")?),
+                    feedback: r.get("feedback")?,
                     fingerprint: r.get("fingerprint")?,
                 })
             },
@@ -392,6 +469,7 @@ fn run_row(r: &Row) -> rusqlite::Result<Run> {
         branch: r.get("branch")?,
         status: r.get("status")?,
         wait: r.get("wait")?,
+        allow_extra_usage: r.get("allow_extra_usage")?,
         created: r.get("created")?,
         updated: r.get("updated")?,
     })
@@ -406,7 +484,11 @@ fn step_row(r: &Row) -> rusqlite::Result<Step> {
         node: r.get("node")?,
         attempt: r.get("attempt")?,
         trigger: r.get("trigger")?,
+        cause: r.get("cause")?,
         status: r.get("status")?,
+        before: r.get("before")?,
+        after: r.get("after")?,
+        more: r.get("more")?,
         reason: r.get("reason")?,
         activity: r.get("activity")?,
         denied: json("denied")?,

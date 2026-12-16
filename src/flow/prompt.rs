@@ -1,7 +1,10 @@
 //! Everything an agent node is told. There is no other channel: no chat
 //! history and no rules from outside the workflow.
 
-use super::definition::{Node, Workflow};
+use super::{
+    definition::{Node, Workflow},
+    store::Input,
+};
 use anyhow::{Context, Result};
 use std::{fmt::Write, fs, path::Path};
 
@@ -32,21 +35,29 @@ pub fn system(node: &Node) -> String {
     text
 }
 
-pub fn task<'a>(
+/// `notices` say why this is not the node's first attempt.
+pub fn task(
     workflow: &Workflow,
     node: &Node,
     product: &Path,
-    inputs: impl Iterator<Item = (&'a str, &'a Path)>,
+    inputs: &[Input],
+    notices: &[String],
 ) -> Result<String> {
     let mut text = workflow.instructions(node)?;
     text.push_str("\n# 输入\n");
-    for (name, path) in inputs {
-        material(&mut text, "input", name, path)?;
+    for input in inputs.iter().filter(|i| !i.feedback) {
+        material(&mut text, "input", &input.name, &input.path)?;
     }
     if !node.files.is_empty() {
         text.push_str("\n# 产品文件\n");
         for name in &node.files {
             material(&mut text, "file", name, &product.join(name))?;
+        }
+    }
+    if !notices.is_empty() {
+        let _ = writeln!(text, "\n# 这次为什么重做\n\n{}", notices.join("\n"));
+        for input in inputs.iter().filter(|i| i.feedback) {
+            material(&mut text, "feedback", &input.name, &input.path)?;
         }
     }
     Ok(text)
