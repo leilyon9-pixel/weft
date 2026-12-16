@@ -91,8 +91,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().text_edit_width = ui.available_width();
                 ui.spacing_mut().item_spacing.y = 4.;
-                let pi = matches!(self.route, Route::Pi | Route::PiChatGpt);
-                if self.route == Route::Pi || self.route.is_external() || self.pi_tool.is_some() {
+                if self.route == Route::Pi || self.route.is_external() {
                     egui::ScrollArea::vertical()
                         .max_height(canvas_height * 0.45)
                         .show(ui, |ui| self.route_fields(ui))
@@ -127,35 +126,7 @@ impl App {
                                 ui.selectable_value(&mut self.route, r, r.name());
                             }
                         });
-                    if pi {
-                        let (rule, _) = ui.allocate_exact_size(vec2(9., 12.), egui::Sense::hover());
-                        ui.painter().vline(
-                            rule.center().x,
-                            rule.y_range(),
-                            Stroke::new(1.0f32, t.wire),
-                        );
-                        egui::ComboBox::from_id_salt("turn_pi_tool")
-                            .icon(caret)
-                            .selected_text(small(format!(
-                                "{}  {}",
-                                icon::WRENCH,
-                                self.pi_tool.map_or("无工具", Route::name)
-                            )))
-                            .width(90.)
-                            .truncate()
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.pi_tool, None, "无");
-                                for tool in Route::selectable().filter(|r| r.is_external()) {
-                                    ui.selectable_value(&mut self.pi_tool, Some(tool), tool.name());
-                                }
-                            })
-                            .response
-                            .on_hover_text("授权 Pi 调用一次工具（可选）");
-                    }
-                    if !self.route.is_external()
-                        && self.route != Route::Pi
-                        && self.pi_tool.is_none()
-                    {
+                    if !self.route.is_external() && self.route != Route::Pi {
                         ui.menu_button(icon::GEAR_SIX, |ui| {
                             ui.set_max_width(280.);
                             let r = self.route_fields(ui);
@@ -250,8 +221,6 @@ impl App {
         }
         if self.route.is_external() {
             self.tools.draw(ui, self.route);
-        } else if let Some(tool) = self.pi_tool {
-            self.tools.draw(ui, tool);
         }
         Ok(())
     }

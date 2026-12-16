@@ -86,7 +86,6 @@ pub struct App {
     pinned_parent: Option<i64>,
     connection_status: Option<(std::time::Instant, Result<(), String>)>,
     tools: tool_settings::ToolSettings,
-    pi_tool: Option<Route>,
     selected: Option<i64>,
     focused_issue: Option<i64>,
     scroll_to_issue: bool,
@@ -151,7 +150,6 @@ impl App {
             pinned_parent: None,
             connection_status: None,
             tools: Default::default(),
-            pi_tool: None,
             selected: None,
             focused_issue: None,
             scroll_to_issue: false,
@@ -219,7 +217,6 @@ impl App {
             self.releases = Default::default();
             self.canvas = Canvas::default();
             self.pinned_parent = None;
-            self.pi_tool = None;
             self.compare = None;
             self.title.clear();
             self.prompt.clear();
@@ -431,16 +428,6 @@ impl App {
             .is_external()
             .then(|| self.tools.invocation(route))
             .transpose()?;
-        let pi_tool = if matches!(route, Route::Pi | Route::PiChatGpt) {
-            self.pi_tool
-                .map(|tool| self.tools.invocation(tool))
-                .transpose()?
-        } else {
-            None
-        };
-        if let Some(tool) = &pi_tool {
-            runner::validate_pi_tool(tool)?;
-        }
         let model = self.model.trim().to_owned();
         let label = match route {
             Route::PiChatGpt => format!("Pi · ChatGPT 订阅 · {}", runner::GPT_MODEL),
@@ -460,9 +447,6 @@ impl App {
         if !route.is_external() {
             self.prompt.clear();
         }
-        if pi_tool.is_some() {
-            self.pi_tool = None;
-        }
         if route == Route::Manual {
             match project::create_worktree(&root, &dir, &base) {
                 Ok(()) => {
@@ -481,12 +465,9 @@ impl App {
                 let _session = session;
                 let result = (|| {
                     project::create_worktree(&root, &dir, &base)?;
-                    let reply = match (tool, pi_tool) {
-                        (Some(tool), _) => tool.run(&dir, stop, &live)?,
-                        (_, Some(tool)) => runner::execute_pi_with_tool(
-                            route, &dir, &input, &model, stop, &live, tool,
-                        )?,
-                        _ => runner::execute(route, &dir, &input, &model, stop, &live, &client)?,
+                    let reply = match tool {
+                        Some(tool) => tool.run(&dir, stop, &live)?,
+                        None => runner::execute(route, &dir, &input, &model, stop, &live, &client)?,
                     };
                     let snapshot = project::snapshot(&dir)?;
                     Ok((reply, snapshot))

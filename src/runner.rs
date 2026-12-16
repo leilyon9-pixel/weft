@@ -3,7 +3,6 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 pub mod acp;
 pub mod external;
-mod pi_tool;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -302,7 +301,6 @@ fn pi(
     subscription: bool,
     cancel: Arc<AtomicBool>,
     live: &Sender<String>,
-    tool: Option<external::Invocation>,
 ) -> Result<String> {
     ensure!(
         model.contains('/'),
@@ -316,13 +314,7 @@ fn pi(
             .env_remove("OPENAI_API_KEY");
     }
     cmd.args(["--mode", "rpc", "--no-session", "--model", model]);
-    let mut configured_tool = tool
-        .map(|invocation| pi_tool::ConfiguredTool::attach(&mut cmd, invocation))
-        .transpose()?;
-    let mut io = Pipe::open(cmd, dir, cancel.clone())?;
-    if let Some(tool) = &configured_tool {
-        tool.confirm_loaded(&mut io)?;
-    }
+    let mut io = Pipe::open(cmd, dir, cancel)?;
     io.send(json!({"type":"prompt","message":prompt,"id":"turn"}))?;
     let mut answer = String::new();
     let mut failure = None;
@@ -334,11 +326,7 @@ fn pi(
                 let _ = live.send(format!("Pi · {}", v["toolName"]));
             }
             Some("extension_ui_request") => {
-                let response = match &mut configured_tool {
-                    Some(tool) => tool.response(&v, dir, cancel.clone(), live),
-                    None => pi_tool::cancelled_dialog(&v),
-                };
-                io.send(response)?;
+                io.send(json!({"type":"extension_ui_response","id":v["id"],"cancelled":true}))?;
             }
             Some("message_end") if v["message"]["role"] == "assistant" => {
                 let m = &v["message"];
@@ -435,47 +423,13 @@ pub fn execute(
 ) -> Result<String> {
     match route {
         Route::Antigravity => acp::run(route, dir, prompt, cancel, live, ui),
-        Route::PiChatGpt => pi(dir, prompt, GPT_MODEL, true, cancel, live, None),
-        Route::Pi => pi(dir, prompt, model, false, cancel, live, None),
+        Route::PiChatGpt => pi(dir, prompt, GPT_MODEL, true, cancel, live),
+        Route::Pi => pi(dir, prompt, model, false, cancel, live),
         Route::Claude => claude(dir, prompt, cancel, live),
         Route::Gemini => gemini(dir, prompt, cancel, live),
         Route::RustTests => rust_tests(dir, cancel),
         Route::Manual => Err(anyhow!("手动编辑须从工作副本保存")),
         Route::WebRead | Route::Mcp | Route::Blender => Err(anyhow!("请先填写外部工具参数")),
-    }
-}
-
-pub fn validate_pi_tool(invocation: &external::Invocation) -> Result<()> {
-    match invocation {
-        external::Invocation::Mcp { name, .. } => ensure!(
-            name.as_ref().is_some_and(|name| !name.trim().is_empty()),
-            "请填写允许 Pi 调用的 MCP 工具名"
-        ),
-        external::Invocation::Blender { program, .. } => ensure!(
-            program
-                .as_ref()
-                .is_some_and(|program| program.is_absolute() && program.is_file()),
-            "请为 Pi 工具指定 Blender 可执行文件的完整路径"
-        ),
-        external::Invocation::WebRead { .. } => {}
-    }
-    Ok(())
-}
-
-pub fn execute_pi_with_tool(
-    route: Route,
-    dir: &Path,
-    prompt: &str,
-    model: &str,
-    cancel: Arc<AtomicBool>,
-    live: &Sender<String>,
-    invocation: external::Invocation,
-) -> Result<String> {
-    validate_pi_tool(&invocation)?;
-    match route {
-        Route::PiChatGpt => pi(dir, prompt, GPT_MODEL, true, cancel, live, Some(invocation)),
-        Route::Pi => pi(dir, prompt, model, false, cancel, live, Some(invocation)),
-        _ => bail!("此执行方式不支持绑定 Pi 工具"),
     }
 }
 

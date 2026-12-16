@@ -55,9 +55,3 @@
 启动原生窗口并装配项目库。
 
 入口 `src/main.rs` 和 `src/lib.rs`。
-
-## Pi 工具扩展
-
-把已配置工具的调用请求交给桌面端执行器。
-
-入口 `assets/pi-configured-tool.mjs`。
