@@ -7,7 +7,5 @@ if ($Build -or !(Test-Path -LiteralPath (Join-Path $release 'pinode.exe'))) {
 }
 $preview = Join-Path $PSScriptRoot 'target\preview'
 [System.IO.Directory]::CreateDirectory($preview) | Out-Null
-foreach ($name in 'pinode.exe','pinode_live.dll') {
-    Copy-Item -LiteralPath (Join-Path $release $name) -Destination (Join-Path $preview $name) -Force
-}
+Copy-Item -LiteralPath (Join-Path $release 'pinode.exe') -Destination (Join-Path $preview 'pinode.exe') -Force
 Start-Process -FilePath (Join-Path $preview 'pinode.exe') -WorkingDirectory $PSScriptRoot -ArgumentList ('"' + $PSScriptRoot + '"')

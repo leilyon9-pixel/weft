@@ -50,12 +50,6 @@
 
 入口 `src/bin/pinode-cli.rs`。
 
-## 布局运行时
-
-加载无状态的布局和演示工程规则，支持 Windows 本地热更新。
-
-入口 `src/runtime.rs` 和 `runtime/src/lib.rs`。
-
 ## 应用入口
 
 启动原生窗口并装配项目库。

@@ -2270,8 +2270,6 @@ dependencies = [
  "fs2",
  "html2text",
  "image",
- "libloading",
- "pinode-runtime",
  "raw-window-handle",
  "rfd",
  "rusqlite",
@@ -2280,10 +2278,6 @@ dependencies = [
  "tempfile",
  "url",
 ]
-
-[[package]]
-name = "pinode-runtime"
-version = "0.1.0"
 
 [[package]]
 name = "piper"

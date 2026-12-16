@@ -7,6 +7,9 @@ use std::collections::{HashMap, HashSet};
 const MIN_ZOOM: f32 = 0.16;
 const READABLE_ZOOM: f32 = 0.60;
 const MAX_ZOOM: f32 = 1.90;
+const COLUMN_GAP: f32 = 36.0;
+const ROW_GAP: f32 = 12.0;
+const CLEARANCE: f32 = 10.0;
 
 #[derive(Default)]
 struct Layout {
@@ -16,9 +19,8 @@ struct Layout {
 
 impl Layout {
     fn new(nodes: &[Node], boards: &IssueBoards) -> Self {
-        let rules = pinode::runtime::rules(false, 0);
-        let column_step = CARD.x + rules.column_gap;
-        let row_step = CARD.y + rules.row_gap;
+        let column_step = CARD.x + COLUMN_GAP;
+        let row_step = CARD.y + ROW_GAP;
         let mut layout = Self {
             children: HashMap::new(),
             rects: vec![Rect::NOTHING; nodes.len()],
@@ -65,7 +67,7 @@ impl Layout {
                 let mut rect = Rect::from_min_size(pos2(x, next_y), CARD);
                 while let Some(block) = occupied
                     .iter()
-                    .find(|block| block.expand(rules.clearance).intersects(rect))
+                    .find(|block| block.expand(CLEARANCE).intersects(rect))
                 {
                     next_y = block.bottom() + row_step - CARD.y;
                     rect = Rect::from_min_size(pos2(x, next_y), CARD);

@@ -264,13 +264,10 @@ impl Project {
         )?;
         let count: i64 = transaction.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
         let demo = root == data.join("demo-game");
-        #[cfg(windows)]
-        let _ = crate::runtime::refresh();
-        let rules = crate::runtime::rules(demo, count);
-        if rules.create_module != 0 {
+        if demo && count == 0 {
             Self::insert(&transaction, None, "Module", "核心玩法", head, "", "")?;
         }
-        if rules.seed_demo_task != 0 {
+        if demo && count <= 1 {
             let module: i64 = transaction.query_row(
                 "SELECT id FROM nodes WHERE kind='Module' AND parent IS NULL",
                 [],

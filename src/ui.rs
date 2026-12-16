@@ -80,8 +80,6 @@ pub struct App {
     view_control: Option<pinode::view_control::Server>,
     data_version: i64,
     next_project_refresh: Instant,
-    #[cfg(windows)]
-    next_runtime_refresh: Instant,
     nodes: Vec<Node>,
     links: Vec<(i64, i64)>,
     canvas: Canvas,
@@ -147,8 +145,6 @@ impl App {
             view_control: None,
             data_version: 0,
             next_project_refresh: Instant::now(),
-            #[cfg(windows)]
-            next_runtime_refresh: Instant::now(),
             nodes: vec![],
             links: vec![],
             canvas: Canvas::default(),
@@ -666,19 +662,6 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        #[cfg(windows)]
-        {
-            let now = Instant::now();
-            if now >= self.next_runtime_refresh {
-                self.next_runtime_refresh = now + PROJECT_REFRESH_INTERVAL;
-                match pinode::runtime::refresh() {
-                    Ok(true) => self.canvas.relayout(&self.nodes),
-                    Ok(false) => {}
-                    Err(error) => self.last_error = Some(format!("{error:#}")),
-                }
-            }
-            ctx.request_repaint_after(self.next_runtime_refresh.saturating_duration_since(now));
-        }
         let poll = self.poll();
         self.report(poll);
         let scan = self.poll_scan(ctx);

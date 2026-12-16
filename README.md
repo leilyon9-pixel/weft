@@ -155,9 +155,3 @@ $cli = 'target/release/pinode-cli.exe'
 直接执行工具可用 `web PARENT URL`、`mcp PARENT PROGRAM [--args JSON] [--tool NAME] [--input JSON]` 或 `blender PARENT SOURCE OUTPUT [--program PATH]`。MCP 的启动参数是 JSON 字符串数组，工具参数是 JSON 对象，省略工具名则列出可用工具。Blender 的源文件和导出文件使用相对工作副本的路径。
 
 桌面已打开同一工程时，`view` 查看画布状态，`focus ID` 选中并定位节点，`expand ID` 和 `collapse ID` 控制子节点显示，`fit` 把可见节点调整至画布中。
-
-### Windows DLL 热更新
-
-先运行一次 `./build.ps1`，然后打开 `target/release/pinode.exe`。开发时在另一个 PowerShell 窗口运行 `./build.ps1 -Watch`，保存 `runtime/src/lib.rs` 后会自动编译并发布 DLL。也可用 `./build.ps1 -Runtime` 单次发布。编译失败时继续使用上次成功的版本。
-
-运行中的窗口每 400 毫秒检查同目录的 `pinode_live.dll`。画布间距的改动会在当前画布生效，项目初始化规则在下一次打开项目时执行。选中节点、视角、输入草稿、数据库连接和执行任务由主程序持有。修改窗口组件、执行器或 DLL 接口布局时需要重新构建并启动主程序。发布时把 `pinode_live.dll` 放在 exe 旁边。
