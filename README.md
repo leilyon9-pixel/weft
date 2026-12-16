@@ -6,7 +6,7 @@
 
 ## 首次打开已有工程
 
-如果工程图为空，PiNode 会在后台扫描本地工作区并保存初始图。模块之间的虚线箭头从使用方指向被引用方。选中一个模块，切到右侧「模块详情」即可在「建图依据」查看文档位置、部分源码路径、主要类型和引用行。扫描结果和手写的模块约束分开保存。建图不会运行项目代码、调用模型、上传文件或自动新建 Issue。
+如果工程图为空，PiNode 会在后台扫描本地工作区并保存初始图。模块之间的虚线箭头从使用方指向被引用方。选中一个模块，切到右侧「模块详情」即可在「建图依据」查看文档位置、部分源码路径、主要类型和引用行。扫描结果和手写的模块约束分开保存。建图不会运行项目代码、调用模型或上传文件。
 
 建议在 [架构文档](docs/architecture.md) 中用二级标题写模块名，在下面写职责和相对仓库根目录的源码路径。比如在 `docs/architecture.md` 中写一节 `## 背包`，正文写“管理道具容量。入口 `src/bag.rs`。” 同一节可以列出多个文件或目录。缺少文档时根据源码目录、文件名和类型推断，只有文档时从有说明的章节起步。两者都无法识别时保留空图。
 
@@ -23,34 +23,29 @@ $cli = './target/release/pinode-cli.exe'
 & $cli --project . show 1          # 按实际节点 ID 查看依据
 ```
 
-## 模块 Issue 看板
+## 工作流
 
-单击画布或左侧导航中的模块，右侧默认打开「Issue 看板」。看板按验收状态分组，已交付的排在最后。点击卡片进入对应版本，查看记录、修改或复验。从版本详情点击 Issue 编号可回到所属模块并高亮该卡片。
+一条工作流是一个目录：`workflow.json` 写有哪些节点、怎么交接，`nodes/` 下每个节点一份说明。节点分三种：调用 agent、运行命令、等你确认。一次运行把一份需求交给工作流，在产品仓库的独立副本里执行，提交留在 `pinode/run-<编号>` 分支，由你决定是否合并。格式见[方案](docs/graph-engine.md)。
 
-模块卡片显示已交付 Issue 数和总数。没有建单的版本不计入。展开模块只展示普通任务和执行分支，Issue 不再单独占用画布位置。切到「模块详情」可新建普通任务、编辑模块约束或调整依赖。
-
-## 用 PiNode 开发自身
-
-在仓库根目录运行 `./dev.ps1 -Build`，会编译并用 `target/preview` 下的副本打开这个仓库。这样 Windows 上运行中的窗口不会占用发布文件。已有构建时可用 `./dev.ps1`。要体验新编译的桌面功能，关闭旧预览，再运行 `./dev.ps1 -Build`。
-
-打开左上角「版本计划」。每个版本描述一个用户可验证的行为，关联一个功能节点和一个**预先编写的 Rust 单元测试**。按希望交付的顺序添加目标，远期目标可以稍后再加。模块名完全匹配时复用已有节点。首次使用可选 `cycle::tests::progress` 验证交付计数。
-
-1. 点「检查并推进」。引擎按顺序在当前工作区运行 `cargo test --release --offline --locked --lib --bins -- <完整测试名> --exact --color never`。使用本机已有依赖和 Cargo.lock。集成测试和文档测试不在该命令范围内。
-2. 已满足就保留证据并继续。目标测试明确失败才建 Issue，多次复验沿用同一张。测试名错误、编译失败或运行环境有问题都会暂停，不会误报为功能缺陷。可在建单前更正测试名。
-3. 对待修改项选择「用 Pi 修改并复验」或「选择本地补丁」，也可以在编辑器修改后再检查。Pi 需要登录，会收到目标、模块约定、近期交付摘要和测试失败记录。每次调用使用新会话。补丁采用 Git 统一差异格式。**两种执行方式都直接作用于当前工作目录**，包含未提交文件，不自动提交或推送。仅运行可信测试和补丁，检查改动时也要核对验收测试本身。中断后先检查工作区再复验，不自动重放写入。
-4. 验收通过后自动检查下一版，遇到需要修改的版本会等待选择执行方式。预先勾选「通过后等我体验」的版本还需要体验确认。工作区改变时先复验。后移版本需要记录原因并自行确认后续目标能独立交付。
-
-计划、运行记录和验收日志保存在本机 Git 公共目录的 `pinode-v1/graph.sqlite`。从版本详情可定位工程图中的模块和 Issue。版本记录表示该次测试时的结果，工作区指纹不保存文件内容。跨版本、跨模块的完整回归仍需执行 `./build.ps1 -Test`。下面的分叉画布仍使用独立 Git 副本，未提交的自身改动只在「版本计划」中可见。
-
-桌面与 CLI 共享同一份计划。命令行示例中的「检查」会实际运行测试，`status` 只读计划。使用具体版本编号执行 `loop patch ID FILE`、`loop pi ID` 或 `loop confirm ID`。检查遇到失败或阻塞时返回非零退出码。
+PiNode 用 [workflows/pinode-dev](workflows/pinode-dev/workflow.json) 开发自身：写方案 → 你确认 → 实现 → 构建和测试 → 验收 → 提交。agent 由 Pi 用 Claude 订阅执行，首次使用先运行 `pi auth login anthropic`。
 
 ```powershell
 $cli = './target/release/pinode-cli.exe'
-& $cli --project . loop status
-& $cli --project . loop add '版本计划' '查看已交付版本数量' 'cycle::tests::progress'
-& $cli --project . loop check
-& $cli --project . --json loop status
+& $cli flow check workflows/pinode-dev --product .
+& $cli flow start workflows/pinode-dev --product . --requirement 需求.md
+& $cli flow todo                                  # 等你处理的事，附要看的文件和命令
+& $cli flow decide 1 pass --note '补充要求'
+& $cli flow decide 1 reject --note '要改什么'
+& $cli flow show 1 implement                      # 某个节点的输入、产出、费用和被拦的调用
+& $cli flow resume 1                              # 中断或停止后继续
 ```
+
+* 运行从产品仓库的最近一次提交开始，看不到未提交的改动。下一次运行前先合并上一次的成果。
+* 同一时间只执行一个运行，等你确认时不占用。执行中的命令行窗口被关掉，运行会标为中断，可用 `resume` 继续。
+* 用到套餐之外的额外用量时运行会停下。等额度恢复后 `resume`，或加 `--allow-extra-usage` 允许扣费。
+* 运行记录和副本在 `%LOCALAPPDATA%\PiNode` 的 `flow.sqlite`、`runs` 和 `cache` 中。桌面目前还看不到工作流，只能用命令行。
+
+要查看新编译的桌面程序，运行 `./dev.ps1 -Build`。它打开 `target/preview` 下的副本，不占用发布文件。
 
 ## 体验一次分叉
 
@@ -110,8 +105,7 @@ if ($graph.links.Count) {
 
 * `open` 返回 `nodes`、`links`、按节点 ID 索引的 `sources` 和本次 `added` 统计。若只核对当前图，使用 `graph`。如需检查初始化会读取哪些模块，用 `init --preview`。预览只报告推断结果，实际补全统计见 `init`。
 * `move ID X Y` 设置模块的画布坐标。`link SRC DST` 表示 SRC 依赖 DST，`unlink SRC DST` 移除该依赖。两条命令反复调用都能保留目标状态，`changed` 表示这次是否真的改动。调整后用 `graph` 复核。
-* `board ID` 无需窗口即可查看模块的 Issue 分组和交付进度。模块 ID 取自 `graph`，其中仍保留原始 Issue 节点和父子关系。
-* 只在检查运行中窗口时使用 `view`、`focus ID` 等命令。`view` 返回 `page`、`scanning`、`status`。工程图页面还提供可见卡片的 `cards[].bounds`（相对画布的左、上、右、下）、`links`（起点与终点 ID 对）、`on_screen_ids` 和 `selected_source`。启动时等 `scanning` 为 false 后再核对结果。`focus` 指定模块或 Issue 时，`selected_id` 指向模块，`issue_board` 返回当前看板分组，`focused_issue` 标明高亮的 Issue。
+* 只在检查运行中窗口时使用 `view`、`focus ID` 等命令。`view` 返回 `page`、`scanning`、`status`。工程图页面还提供可见卡片的 `cards[].bounds`（相对画布的左、上、右、下）、`links`（起点与终点 ID 对）、`on_screen_ids` 和 `selected_source`。启动时等 `scanning` 为 false 后再核对结果。
 
 ### 任务和执行
 

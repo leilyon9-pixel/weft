@@ -35,21 +35,10 @@ const HELP: &str = "PiNode 命令行
                                  中断、停止或回边用完后继续
   flow stop RUN                    停止运行，之后可用 resume 继续
 
-版本计划 · 使用当前工作目录
-  loop status                      查看版本、Issue 及验收进度
-  loop add MODULE GOAL TEST [review]  按顺序添加一个可验收目标
-  loop check                       检查当前目标，通过后继续
-  loop patch ID FILE               应用此 Issue 的本地补丁并复验
-  loop pi ID                       用 Pi 修改当前工程并复验
-  loop confirm ID                  体验通过并继续
-  loop correct ID TEST             更正未建单版本的测试名
-  loop defer ID REASON             后移当前版本并记录原因
-
 工程图
   open                           无窗口打开工程，仅在空图时初始化，返回工程图
   init [--preview]               从设计文档和源码补全工程图，--preview 只预览
   graph                          读取现有节点、依赖和建图依据
-  board ID                       按状态查看模块的 Issue 看板
   move ID X Y                    设置模块在画布中的坐标
   link SRC DST                   添加依赖，SRC 使用 DST
   unlink SRC DST                 移除依赖
@@ -68,7 +57,7 @@ const HELP: &str = "PiNode 命令行
 
 已打开的桌面窗口
   view                           查看窗口选择及画布状态
-  focus ID                       定位节点，Issue 在所属模块看板中高亮
+  focus ID                       定位节点
   fit                            将可见节点调整至画布中
   expand ID                      展开节点
   collapse ID                    折叠节点
@@ -458,64 +447,6 @@ fn run_turn(
     Ok(output)
 }
 
-fn release_command(p: &Project, args: &[OsString], json_mode: bool) -> Result<Output> {
-    use pinode::cycle::{Action, Plan, Spec, State, dispatch};
-    let fields = args.iter().map(|s| utf8(s)).collect::<Result<Vec<_>>>()?;
-    let action = match fields.as_slice() {
-        [] | ["status"] => None,
-        ["add", module, goal, test] | ["add", module, goal, test, "review"] => {
-            Some(Action::Add(Spec {
-                module: module.to_string(),
-                goal: goal.to_string(),
-                test: test.to_string(),
-                review: fields.len() == 5,
-            }))
-        }
-        ["check"] => Some(Action::Check),
-        ["pi", id] => Some(Action::Pi(id.parse()?)),
-        ["patch", id, file] => Some(Action::Patch(id.parse()?, PathBuf::from(file))),
-        ["confirm", id] => Some(Action::Confirm(id.parse()?)),
-        ["correct", id, test] => Some(Action::Correct(id.parse()?, test.to_string())),
-        ["defer", id, reason] => Some(Action::Defer(id.parse()?, reason.to_string())),
-        _ => bail!("请查看 pinode-cli --help 中的 loop 用法"),
-    };
-    let checking = matches!(
-        action,
-        Some(Action::Check | Action::Pi(_) | Action::Patch(..) | Action::Confirm(_))
-    );
-    let plan = if let Some(a) = action {
-        let (tx, rx) = mpsc::channel::<String>();
-        let logger = std::thread::spawn(move || {
-            for msg in rx {
-                if !json_mode {
-                    eprintln!("{msg}");
-                }
-            }
-        });
-        let result = dispatch(p, a, Arc::new(AtomicBool::new(false)), &tx);
-        drop(tx);
-        let _ = logger.join();
-        result?
-    } else {
-        Plan::load(p)?
-    };
-    let mut out = Output::new(json!(&plan), plan.summary());
-    if let Some(v) = plan.current() {
-        if let Some(r) = v.history.last() {
-            out.text.push_str(&format!("\n{}\n{}", r.event, r.body));
-        }
-        if checking
-            && matches!(
-                v.state,
-                State::Blocked | State::NeedsChange | State::Interrupted
-            )
-        {
-            out.code = 1;
-        }
-    }
-    Ok(out)
-}
-
 fn execute(args: &Args) -> Result<Output> {
     let Some((name, command_args)) = args.command.split_first() else {
         return Ok(Output::new(json!({"help": HELP}), HELP.into()));
@@ -565,13 +496,6 @@ fn execute(args: &Args) -> Result<Output> {
             return Ok(Output::new(result, text));
         }
         "flow" => return flow::run(command_args),
-        "loop" => {
-            return release_command(
-                &Project::open_cli(&project_dir(explicit)?)?,
-                command_args,
-                args.json,
-            );
-        }
         "status" | "login" => {
             let (positional, [route]) = parse_command_args(command_args, ["--route"])?;
             let [] = exact(positional, &format!("{name} [--route ROUTE]"))?;
@@ -623,42 +547,13 @@ fn execute(args: &Args) -> Result<Output> {
             );
             return Ok(Output::new(data, text));
         }
-        "open" | "graph" | "board" | "link" | "unlink" | "move" | "show" | "context" | "diff"
-        | "module" | "task" | "adopt" | "run" | "test" => {}
+        "open" | "graph" | "link" | "unlink" | "move" | "show" | "context" | "diff" | "module"
+        | "task" | "adopt" | "run" | "test" => {}
         _ => bail!("未知命令 {name}，请查阅 pinode-cli --help"),
     }
 
     let project = Project::open_cli(&project_dir(explicit)?)?;
     match name {
-        "board" => {
-            let [id] = positionals(command_args, "board ID")?;
-            let module = find_node(&project, node_id(id)?)?;
-            ensure!(module.kind == "Module", "请指定模块 ID");
-            let boards = pinode::cycle::Plan::load(&project)?.issue_boards();
-            let groups = boards.groups(module.id);
-            let (delivered, total) = boards.progress(module.id);
-            let mut text = format!("{} · Issue 已交付 {delivered}/{total}", module.title);
-            for group in groups {
-                text.push_str(&format!(
-                    "\n{} · {}",
-                    group.state.label(),
-                    group.issues.len()
-                ));
-                for issue in &group.issues {
-                    text.push_str(&format!(
-                        "\n  #{}  V{}  {}",
-                        issue.id, issue.version, issue.title
-                    ));
-                }
-            }
-            Ok(Output::new(
-                json!({
-                    "module_id": module.id, "title": module.title, "delivered": delivered,
-                    "total": total, "groups": groups,
-                }),
-                text,
-            ))
-        }
         "open" | "graph" => {
             let [] = positionals(command_args, name)?;
             if name == "graph" {

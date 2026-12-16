@@ -44,8 +44,6 @@ pub struct ViewState {
     pub links: Vec<(i64, i64)>,
     pub selected_source: Option<crate::bootstrap::Module>,
     pub selected_id: Option<i64>,
-    pub issue_board: Option<Vec<crate::cycle::IssueGroup>>,
-    pub focused_issue: Option<i64>,
     pub visible_ids: Vec<i64>,
     pub collapsed_ids: Vec<i64>,
     pub on_screen_ids: Vec<i64>,

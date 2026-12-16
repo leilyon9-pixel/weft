@@ -1,6 +1,5 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Vec2, pos2};
-use pinode::cycle::IssueBoards;
 use pinode::view_control::ViewState;
 use std::collections::{HashMap, HashSet};
 
@@ -18,7 +17,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(nodes: &[Node], boards: &IssueBoards) -> Self {
+    fn new(nodes: &[Node]) -> Self {
         let column_step = CARD.x + COLUMN_GAP;
         let row_step = CARD.y + ROW_GAP;
         let mut layout = Self {
@@ -26,11 +25,7 @@ impl Layout {
             rects: vec![Rect::NOTHING; nodes.len()],
         };
         for (index, node) in nodes.iter().enumerate() {
-            if boards.owner(node.id).is_none() {
-                // Older CLI-created branches under an Issue still need a visible parent.
-                let parent = node.parent.map(|id| boards.owner(id).unwrap_or(id));
-                layout.children.entry(parent).or_default().push(index);
-            }
+            layout.children.entry(node.parent).or_default().push(index);
         }
         let roots = layout.children.get(&None).map_or(&[][..], Vec::as_slice);
         let mut occupied = Vec::with_capacity(nodes.len());
@@ -110,7 +105,6 @@ impl Layout {
 }
 
 pub(super) struct Canvas {
-    pub(super) boards: IssueBoards,
     layout: Layout,
     collapsed: HashSet<i64>,
     viewport: Option<Rect>,
@@ -127,7 +121,6 @@ pub(super) struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Self {
-            boards: IssueBoards::default(),
             layout: Layout::default(),
             collapsed: HashSet::new(),
             viewport: None,
@@ -150,7 +143,7 @@ enum Action {
 
 impl Canvas {
     pub(super) fn relayout(&mut self, nodes: &[Node]) {
-        self.layout = Layout::new(nodes, &self.boards);
+        self.layout = Layout::new(nodes);
         self.collapsed
             .retain(|id| self.layout.children.contains_key(&Some(*id)));
     }
@@ -336,7 +329,7 @@ impl Canvas {
         let focus = selected.and_then(|id| index.get(&id)).map(|&i| {
             let mut set = ancestry.clone();
             let parent = nodes[i].parent.unwrap_or(nodes[i].id);
-            let mut pending = vec![self.boards.owner(parent).unwrap_or(parent)];
+            let mut pending = vec![parent];
             while let Some(id) = pending.pop() {
                 set.insert(id);
                 if let Some(children) = self.layout.children.get(&Some(id)) {
@@ -363,10 +356,7 @@ impl Canvas {
         draw_connections(&paint, &screen, &dependencies, module, t, self.zoom);
         let mut edges = Vec::new();
         for &i in &visible {
-            if let Some(parent) = nodes[i]
-                .parent
-                .and_then(|id| index.get(&self.boards.owner(id).unwrap_or(id)).copied())
-            {
+            if let Some(parent) = nodes[i].parent.and_then(|id| index.get(&id).copied()) {
                 let a = screen[parent].right_center();
                 let b = screen[i].left_center();
                 if viewport.intersects(Rect::from_two_pos(a, b).expand(4.)) {
@@ -442,10 +432,8 @@ impl Canvas {
                 .iter()
                 .filter(|&&c| nodes[c].kind == "Task")
                 .count();
-            let progress = self.boards.progress(node.id);
-            let mut summary = card_summary(node, count, tasks, progress);
+            let mut summary = card_summary(node, count, tasks);
             if count == 0
-                && progress.1 == 0
                 && let Some(source) = sources.get(&node.id)
             {
                 summary = if source.file_count == 0 {
@@ -740,14 +728,8 @@ impl App {
             |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(title(t, "分支画布", 12.)).on_hover_ui(|ui| {
-                        let [modules, tasks, turns] = ["Module", "Task", "Turn"].map(|kind| {
-                            self.nodes
-                                .iter()
-                                .filter(|n| {
-                                    n.kind == kind && self.canvas.boards.owner(n.id).is_none()
-                                })
-                                .count()
-                        });
+                        let [modules, tasks, turns] = ["Module", "Task", "Turn"]
+                            .map(|kind| self.nodes.iter().filter(|n| n.kind == kind).count());
                         ui.label(format!("{modules} 模块 · {tasks} 任务 · {turns} 轮"));
                         ui.label("双击节点聚焦 · 拖动空白平移 · 滚轮缩放");
                     });
@@ -867,9 +849,8 @@ impl App {
     }
 }
 
-fn card_summary(node: &Node, count: usize, tasks: usize, (done, total): (usize, usize)) -> String {
+fn card_summary(node: &Node, count: usize, tasks: usize) -> String {
     match node.kind.as_str() {
-        "Module" if total > 0 => format!("Issue · 已交付 {done}/{total}"),
         "Module" => format!("{count} 个任务"),
         "Task" if tasks > 0 => format!("{tasks} 个子任务"),
         _ => format!("{count} 轮"),
@@ -881,56 +862,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn issue_card_shows_release_state() {
-        use pinode::cycle::{Plan, Spec, State, Version};
+    fn collapsing_hides_children_until_expanded() {
         let nodes = [
             node(1, None, 0., 0.),
             node(2, Some(1), 0., 0.),
             node(3, Some(1), 0., 0.),
             node(4, Some(2), 0., 0.),
         ];
-        let mut plan = Plan {
-            versions: vec![Version {
-                id: 7,
-                node: 1,
-                issue: Some(2),
-                state: State::Reviewing,
-                spec: Spec {
-                    module: "Node 1".into(),
-                    goal: "Node 2".into(),
-                    test: "test".into(),
-                    review: true,
-                },
-                history: vec![],
-                note: String::new(),
-                evidence: String::new(),
-            }],
-        };
-        let mut canvas = Canvas {
-            boards: plan.issue_boards(),
-            ..Default::default()
-        };
+        let mut canvas = Canvas::default();
         canvas.relayout(&nodes);
-        assert_eq!(canvas.view_state(&nodes, Some(1)).visible_ids, [1, 3, 4]);
-        assert_eq!(canvas.layout.rects[2].top(), canvas.layout.rects[0].top());
-        assert_eq!(canvas.boards.groups(1)[0].state.label(), "待体验");
-        assert_eq!(
-            card_summary(&nodes[0], 2, 2, canvas.boards.progress(1)),
-            "Issue · 已交付 0/1"
-        );
-        assert_eq!(card_summary(&nodes[2], 2, 0, (0, 0)), "2 轮");
+        let mut visible = canvas.view_state(&nodes, Some(1)).visible_ids;
+        visible.sort();
+        assert_eq!(visible, [1, 2, 3, 4]);
+        assert_eq!(card_summary(&nodes[0], 2, 2), "2 个任务");
+        assert_eq!(card_summary(&nodes[2], 2, 0), "2 轮");
         canvas.collapse(1);
         assert_eq!(canvas.view_state(&nodes, None).visible_ids, [1]);
         canvas.expand(1);
-        plan.versions[0].state = State::Delivered;
-        canvas.boards = plan.issue_boards();
-        canvas.relayout(&nodes);
-        assert_eq!(
-            card_summary(&nodes[0], 2, 2, canvas.boards.progress(1)),
-            "Issue · 已交付 1/1"
-        );
-        assert_eq!(canvas.view_state(&nodes, None).visible_ids, [1, 3, 4]);
-        canvas.relayout(&nodes[..2]);
+        assert_eq!(canvas.view_state(&nodes, None).visible_ids.len(), 4);
+        canvas.relayout(&nodes[..1]);
         canvas.collapse(1);
         assert!(canvas.collapsed.is_empty());
     }
@@ -965,7 +915,7 @@ mod tests {
             node(7, Some(4), 32., 56.),
             node(8, Some(2), 32., 56.),
         ];
-        let layout = Layout::new(&nodes, &IssueBoards::default());
+        let layout = Layout::new(&nodes);
         assert_eq!(layout.rects[0].min, pos2(32., 56.));
         assert_eq!(layout.rects[1].min, pos2(248., 56.));
         for (i, a) in layout.rects.iter().enumerate() {

@@ -47,7 +47,6 @@ fn priority(name: &str) -> Option<u8> {
                     | "__tests__"
                     | "generated"
                     | "plugins"
-                    | "discuss"
                     | "coverage"
                     | "out"
                     | "external"

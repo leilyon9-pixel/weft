@@ -4,7 +4,6 @@ mod chrome;
 mod composer;
 mod design;
 mod inspector;
-mod releases;
 mod sidebar;
 mod title_bar;
 mod view_control;
@@ -53,7 +52,6 @@ fn save_setting(name: &str, value: &str) -> Result<()> {
 /// Right sidebar pages.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
-    Board,
     Detail,
     Process,
     Context,
@@ -69,7 +67,6 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 pub struct App {
-    releases: releases::Panel,
     scan: Option<(bool, Receiver<Result<bootstrap::Graph>>)>,
     sources: std::collections::HashMap<i64, bootstrap::Module>,
     project: Option<Project>,
@@ -82,8 +79,6 @@ pub struct App {
     pinned_parent: Option<i64>,
     connection_status: Option<(std::time::Instant, Result<(), String>)>,
     selected: Option<i64>,
-    focused_issue: Option<i64>,
-    scroll_to_issue: bool,
     path: String,
     font: String,
     opening: bool,
@@ -112,7 +107,6 @@ pub struct App {
 }
 impl Drop for App {
     fn drop(&mut self) {
-        self.releases.cancel();
         self.view_control = None;
         if let Some(j) = &self.job {
             j.cancel.store(true, Ordering::Relaxed)
@@ -132,7 +126,6 @@ impl App {
             find_theme(&load_setting(THEME_SETTING).unwrap_or_default()),
         );
         let mut s = Self {
-            releases: Default::default(),
             scan: None,
             sources: Default::default(),
             project: None,
@@ -145,8 +138,6 @@ impl App {
             pinned_parent: None,
             connection_status: None,
             selected: None,
-            focused_issue: None,
-            scroll_to_issue: false,
             path: String::new(),
             font,
             opening: false,
@@ -197,10 +188,7 @@ impl App {
         self.project.as_ref().context("请先打开工程")
     }
     fn open(&mut self, path: &Path) -> Result<()> {
-        ensure!(
-            self.job.is_none() && !self.releases.busy(),
-            "请等待本轮结束"
-        );
+        ensure!(self.job.is_none(), "请等待本轮结束");
         if self.project.as_ref().is_none_or(|p| p.root != path) {
             let p = Project::open(path)?;
             self.path = p.root.to_string_lossy().to_string();
@@ -208,7 +196,6 @@ impl App {
             self.view_control = pinode::view_control::Server::start(&p.root).ok();
             self.project = Some(p);
             self.scan = None;
-            self.releases = Default::default();
             self.canvas = Canvas::default();
             self.pinned_parent = None;
             self.compare = None;
@@ -216,7 +203,6 @@ impl App {
             self.prompt.clear();
             self.selected = None;
             self.tab = Tab::Detail;
-            self.focused_issue = None;
             self.creating_module = false;
             self.decision.clear();
             self.decision_scope = DecisionScope::Task;
@@ -277,7 +263,6 @@ impl App {
         let transaction = project.db.unchecked_transaction()?;
         let nodes = project.nodes()?;
         let sources = bootstrap::reports(project)?;
-        let plan = pinode::cycle::Plan::load(project)?;
         let links = transaction
             .prepare("SELECT src,dst FROM links")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -288,8 +273,6 @@ impl App {
         });
         self.nodes = nodes;
         self.sources = sources;
-        self.canvas.boards = plan.issue_boards();
-        self.releases.plan = plan;
         self.links = links;
         self.data_version = version;
         self.events = None;
@@ -328,11 +311,7 @@ impl App {
     fn choose(&mut self, id: Option<i64>) {
         self.creating_module = false;
         self.show_right = id.is_some();
-        self.focused_issue = None;
-        self.scroll_to_issue = false;
         if self.node(id).is_some_and(|n| n.kind == "Module") {
-            self.tab = Tab::Board;
-        } else if self.tab == Tab::Board {
             self.tab = Tab::Detail;
         }
         if self.selected == id {
@@ -349,19 +328,13 @@ impl App {
         self.detail = None;
         self.link_to = None;
     }
-    fn show_node(&mut self, requested: i64) {
-        let owner = self.canvas.boards.owner(requested);
-        let id = owner.unwrap_or(requested);
+    fn show_node(&mut self, id: i64) {
         let mut parent = self.node(Some(id)).and_then(|n| n.parent);
         while let Some(ancestor) = parent {
             self.canvas.expand(ancestor);
             parent = self.node(parent).and_then(|n| n.parent);
         }
         self.choose(Some(id));
-        if owner.is_some() {
-            self.focused_issue = Some(requested);
-            self.scroll_to_issue = true;
-        }
         self.canvas.reveal(id);
     }
     fn new_module(&mut self, ctx: &egui::Context) {
@@ -601,28 +574,19 @@ impl eframe::App for App {
         self.report(poll);
         let scan = self.poll_scan(ctx);
         self.report(scan);
-        if self.releases.poll() {
-            let result = self.reload();
-            self.report(result);
-        }
         let refresh = self.refresh_project(ctx);
         self.report(refresh);
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.releases.busy() {
-                self.closing = true;
-                self.releases.cancel();
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            }
-            if let Some(j) = &self.job {
-                self.closing = true;
-                j.cancel.store(true, Ordering::Relaxed);
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            }
+        if ctx.input(|i| i.viewport().close_requested())
+            && let Some(j) = &self.job
+        {
+            self.closing = true;
+            j.cancel.store(true, Ordering::Relaxed);
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if self.closing && self.job.is_none() && !self.releases.busy() {
+        if self.closing && self.job.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.job.is_some() || self.releases.busy() {
+        if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         #[cfg(windows)]
@@ -653,10 +617,6 @@ impl eframe::App for App {
                 });
         }
         let view_command = self.receive_view_command(ctx);
-        if workspace && self.releases.open {
-            self.release_workspace(ctx);
-            return;
-        }
         if !workspace {
             self.welcome(ctx);
             return;

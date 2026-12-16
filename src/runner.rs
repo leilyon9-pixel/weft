@@ -424,16 +424,6 @@ pub fn execute(
 }
 
 fn rust_tests(dir: &Path, cancel: Arc<AtomicBool>) -> Result<String> {
-    let (ok, log) = cargo_tests(dir, &[], cancel)?;
-    ensure!(ok, "cargo test 失败\n{log}");
-    Ok(format!("cargo test 通过\n{log}"))
-}
-
-pub(crate) fn cargo_tests(
-    dir: &Path,
-    args: &[&str],
-    cancel: Arc<AtomicBool>,
-) -> Result<(bool, String)> {
     ensure!(
         dir.join("Cargo.toml").is_file(),
         "此工作副本根目录缺少 Cargo.toml"
@@ -458,7 +448,7 @@ pub(crate) fn cargo_tests(
     } else {
         command("cargo")
     };
-    cmd.arg("test").args(args).env("CARGO_TERM_COLOR", "never");
+    cmd.arg("test").env("CARGO_TERM_COLOR", "never");
     let mut io = Pipe::open(cmd, dir, Limit::hour(cancel))?;
     io.input.take();
     let mut log = String::new();
@@ -480,5 +470,6 @@ pub(crate) fn cargo_tests(
     }
     let status = io.child.0.wait()?;
     log.push_str(&io.diagnostic.lock().unwrap());
-    Ok((status.success(), log))
+    ensure!(status.success(), "cargo test 失败\n{log}");
+    Ok(format!("cargo test 通过\n{log}"))
 }

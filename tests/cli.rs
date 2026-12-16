@@ -60,11 +60,6 @@ fn agents_edit_module_layout_and_links_without_a_window() -> Result<()> {
     let a = id(&f.invoke(&["module", "商店"], true)?)?;
     let b = id(&f.invoke(&["module", "背包"], true)?)?;
     let child = id(&f.invoke(&["task", &a, "结算"], true)?)?;
-    assert_eq!(
-        f.invoke(&["board", &a], true)?["groups"],
-        serde_json::json!([])
-    );
-    assert!(f.invoke(&["board", &child], false)?["error"].is_string());
     assert_eq!(f.invoke(&["link", &a, &b], true)?["changed"], true);
     assert_eq!(f.invoke(&["link", &a, &b], true)?["changed"], false);
     assert_eq!(

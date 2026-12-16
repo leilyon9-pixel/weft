@@ -1,0 +1,83 @@
+{
+  "format": 1,
+  "name": "PiNode 开发",
+  "agent": { "executor": "pi", "model": "anthropic/claude-opus-5-5", "effort": "medium" },
+  "env": { "CARGO_TARGET_DIR": "{cache}/target" },
+  "commands": {
+    "build": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1"],
+    "test": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1", "-Test"],
+    "stage": ["git", "add", "-A"],
+    "commit": ["git", "commit", "-F", "{implement.commit_message}"]
+  },
+  "requires": [
+    {
+      "name": "Git 提交身份",
+      "run": ["git", "config", "user.email"],
+      "fix": "运行 git config 设置 user.name 和 user.email"
+    },
+    {
+      "name": "Rust 工具链",
+      "run": ["powershell", "-NoProfile", "-Command", "if (!(Test-Path ~/.cargo/bin/cargo.exe)) { exit 1 }"],
+      "fix": "安装 Rust 的 Windows 工具链"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "plan",
+      "title": "方案",
+      "kind": "agent",
+      "reads": ["run.requirement"],
+      "files": ["AGENTS.md", "docs/architecture.md"],
+      "gives": { "plan": "方案正文，含调研结论、改动范围和验收标准" }
+    },
+    {
+      "id": "approve",
+      "title": "确认方案",
+      "kind": "human",
+      "reads": ["run.requirement", "plan.plan"],
+      "on_fail": { "goto": "plan", "max": 5, "send": ["plan.plan", "approve.comment"] }
+    },
+    {
+      "id": "implement",
+      "title": "实现",
+      "kind": "agent",
+      "reads": ["run.requirement", "plan.plan", "approve.comment"],
+      "files": ["AGENTS.md", "docs/architecture.md"],
+      "writes": true,
+      "commands": ["build", "test"],
+      "timeout_minutes": 90,
+      "gives": {
+        "summary": "改了什么、没做什么",
+        "commit_message": "提交说明，第一行不超过 50 字"
+      }
+    },
+    {
+      "id": "check",
+      "title": "构建和测试",
+      "kind": "command",
+      "reads": ["implement.changes"],
+      "run": ["build", "test"],
+      "on_fail": { "goto": "implement", "max": 3, "send": ["check.log"] }
+    },
+    {
+      "id": "review",
+      "title": "验收",
+      "kind": "agent",
+      "reads": ["run.requirement", "plan.plan", "implement.changes", "check.log"],
+      "files": ["AGENTS.md"],
+      "gives": {
+        "verdict": { "choices": ["pass", "fail"], "about": "是否通过" },
+        "report": "问题、依据、验了什么、没验到什么"
+      },
+      "pass": { "verdict": "pass" },
+      "on_fail": { "goto": "implement", "max": 2, "send": ["review.report"] }
+    },
+    {
+      "id": "commit",
+      "title": "提交",
+      "kind": "command",
+      "reads": ["implement.changes", "implement.commit_message", "review.report"],
+      "run": ["stage", "commit"]
+    }
+  ]
+}

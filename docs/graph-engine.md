@@ -1,6 +1,6 @@
 # Graph Engine 第一版方案
 
-状态：已放行（2026-12-16），卡 1、卡 2 已完成，卡 3 未开工。
+状态：已放行（2026-12-16），卡 1、卡 2 已完成，卡 3 的旧实现已删除，正在做首次真实运行。第 1 节的现状是动工前的记录。
 
 ## 结论
 
@@ -127,154 +127,11 @@ workflows/pinode-dev/
 
 ### 完整示例：PiNode 自身开发
 
-`workflow.json`：
-
-```json
-{
-  "format": 1,
-  "name": "PiNode 开发",
-  "agent": { "executor": "pi", "model": "anthropic/claude-opus-5-5", "effort": "medium" },
-  "env": { "CARGO_TARGET_DIR": "{cache}/target" },
-  "commands": {
-    "build": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1"],
-    "test": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1", "-Test"],
-    "stage": ["git", "add", "-A"],
-    "commit": ["git", "commit", "-F", "{implement.commit_message}"]
-  },
-  "requires": [
-    {
-      "name": "Git 提交身份",
-      "run": ["git", "config", "user.email"],
-      "fix": "运行 git config 设置 user.name 和 user.email"
-    },
-    {
-      "name": "Rust 工具链",
-      "run": ["powershell", "-NoProfile", "-Command", "if (!(Test-Path ~/.cargo/bin/cargo.exe)) { exit 1 }"],
-      "fix": "安装 Rust 的 Windows 工具链"
-    }
-  ],
-  "nodes": [
-    {
-      "id": "plan",
-      "title": "方案",
-      "kind": "agent",
-      "reads": ["run.requirement"],
-      "files": ["AGENTS.md", "docs/architecture.md"],
-      "gives": { "plan": "方案正文，含调研结论、改动范围和验收标准" }
-    },
-    {
-      "id": "approve",
-      "title": "确认方案",
-      "kind": "human",
-      "reads": ["run.requirement", "plan.plan"],
-      "on_fail": { "goto": "plan", "max": 5, "send": ["plan.plan", "approve.comment"] }
-    },
-    {
-      "id": "implement",
-      "title": "实现",
-      "kind": "agent",
-      "reads": ["run.requirement", "plan.plan", "approve.comment"],
-      "files": ["AGENTS.md", "docs/architecture.md"],
-      "writes": true,
-      "commands": ["build", "test"],
-      "timeout_minutes": 90,
-      "gives": {
-        "summary": "改了什么、没做什么",
-        "commit_message": "提交说明，第一行不超过 50 字"
-      }
-    },
-    {
-      "id": "check",
-      "title": "构建和测试",
-      "kind": "command",
-      "reads": ["implement.changes"],
-      "run": ["build", "test"],
-      "on_fail": { "goto": "implement", "max": 3, "send": ["check.log"] }
-    },
-    {
-      "id": "review",
-      "title": "验收",
-      "kind": "agent",
-      "reads": ["run.requirement", "plan.plan", "implement.changes", "check.log"],
-      "files": ["AGENTS.md"],
-      "gives": {
-        "verdict": { "choices": ["pass", "fail"], "about": "是否通过" },
-        "report": "问题、依据、验了什么、没验到什么"
-      },
-      "pass": { "verdict": "pass" },
-      "on_fail": { "goto": "implement", "max": 2, "send": ["review.report"] }
-    },
-    {
-      "id": "commit",
-      "title": "提交",
-      "kind": "command",
-      "reads": ["implement.changes", "implement.commit_message", "review.report"],
-      "run": ["stage", "commit"]
-    }
-  ]
-}
-```
+见 [workflows/pinode-dev/](../workflows/pinode-dev/workflow.json)，那里是唯一一份定义，流程图在第 6 节。
 
 本机 PowerShell 默认禁止运行脚本文件，所以构建命令带 `-ExecutionPolicy Bypass`，只对这一个进程生效。
 
 `{cache}` 是引擎为“工作流 + 产品”保留的缓存目录，多次运行共用，避免每次从头编译。它与主仓库的 `target` 分开，否则会去覆盖正在运行引擎的 `pinode-cli.exe`。`{节点.产出}` 在命令里替换成该产出的文件路径。命令按参数数组执行，不拼接成一行。引用了节点产出的命令（如 `commit`）只能由命令节点使用，不能授权给 agent。
-
-`nodes/plan.md`：
-
-```markdown
-为这次需求写实施方案。先读懂相关代码和调用关系，再写方案。
-
-方案包含：
-- 调研结论：现有实现在哪、能复用什么。不确定的写明，不要猜。
-- 改动范围：改哪些文件，每处做什么；替换旧实现时写明删什么。
-- 验收标准：逐条可检查，能写成自动测试的指明测试放在哪。
-- 需要用户决定的事。没有就写“无”。
-
-收到打回意见时，逐条回应并给出完整的新方案，不要只写差异。
-```
-
-`nodes/approve.md`：
-
-```markdown
-看方案的范围、验收标准和需要你决定的事。
-通过时可以写补充要求，实现节点会读到。打回时写明要改什么。
-```
-
-`nodes/implement.md`：
-
-```markdown
-按已确认的方案修改当前目录的代码，并为验收标准补上自动测试。
-
-- 只改方案范围内的内容；同一件事只保留一处实现，改实现时直接替换旧的。
-- 不留调试代码、注释掉的旧代码和未使用的内容。
-- 交付前先运行 build 和 test，自己修到通过。
-- 需要的命令没有提供时，不要绕过，在 summary 里写明缺什么。
-- 收到构建日志或验收报告时，在现有改动上修正；不得删除或放宽测试来通过。
-- 方案行不通时停止修改，在 summary 里写明原因。
-```
-
-`nodes/check.md`：
-
-```markdown
-完整构建，再跑全部离线测试。两条命令都成功才通过。
-```
-
-`nodes/review.md`：
-
-```markdown
-独立验收。你看不到实现者的说明，只依据需求、方案、代码差异和测试日志判断。
-
-- 逐条核对验收标准，每条给出代码位置或测试名作依据。
-- 检查是否超出范围、重复实现、留下旧代码，是否削弱了原有测试。
-- 只有违反需求、方案或 AGENTS.md 的问题才判 fail。其他建议写进报告，不影响结论。
-- 不得新增方案之外的验收要求。
-```
-
-`nodes/commit.md`：
-
-```markdown
-把验收通过的改动提交到本次运行的分支。不推送，不合并。
-```
 
 ### 节点实际收到什么
 

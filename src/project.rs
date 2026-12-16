@@ -236,8 +236,7 @@ impl Project {
               PRIMARY KEY(turn_id,source_order));
             CREATE TABLE IF NOT EXISTS events(node INTEGER REFERENCES nodes(id),body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS module_sources(
-                node INTEGER PRIMARY KEY REFERENCES nodes(id), origin TEXT NOT NULL UNIQUE, report TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS release_plan(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);")?;
+                node INTEGER PRIMARY KEY REFERENCES nodes(id), origin TEXT NOT NULL UNIQUE, report TEXT NOT NULL);")?;
         for (column, migration) in [
             (
                 "decision_scope",

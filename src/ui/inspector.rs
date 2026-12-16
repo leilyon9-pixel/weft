@@ -49,12 +49,6 @@ impl App {
                                 ui.spacing_mut().text_edit_width = ui.available_width();
                                 ui.spacing_mut().combo_width = ui.available_width();
                                 let r = match self.tab {
-                                    Tab::Board => {
-                                        if let Some(module) = selected {
-                                            self.issue_board(ui, &module);
-                                        }
-                                        Ok(())
-                                    }
                                     Tab::Detail => self.detail_tab(ui, selected),
                                     Tab::Process => {
                                         self.process_tab(ui, selected);
@@ -102,15 +96,9 @@ impl App {
                 (Tab::Process, "执行过程", events),
                 (Tab::Context, "上下文", sources),
             ];
-            let module_tabs;
-            let tabs = if let Some(module) = self.node(self.selected).filter(|n| n.kind == "Module")
-            {
-                let (_, total) = self.canvas.boards.progress(module.id);
-                module_tabs = [
-                    (Tab::Board, "Issue 看板", Some(total)),
-                    (Tab::Detail, "模块详情", None),
-                ];
-                &module_tabs[..]
+            let module = [(Tab::Detail, "模块详情", None)];
+            let tabs = if self.node(self.selected).is_some_and(|n| n.kind == "Module") {
+                &module[..]
             } else {
                 &standard[..]
             };
@@ -161,90 +149,6 @@ impl App {
                 }
             }
         });
-    }
-
-    fn issue_board(&mut self, ui: &mut Ui, module: &Node) {
-        self.node_header(ui, module);
-        let t = theme(ui.ctx());
-        let groups = self.canvas.boards.groups(module.id);
-        ui.add_space(6.);
-        if groups.is_empty() {
-            ui.label(title(t, "暂无 Issue", 13.));
-            ui.colored_label(t.fg2, "版本目标的验收测试失败时，Issue 会自动出现在这里。");
-            return;
-        }
-        let scroll = std::mem::take(&mut self.scroll_to_issue);
-        for group in groups {
-            let color = releases::color(t, group.state);
-            ui.add_space(5.);
-            ui.horizontal(|ui| {
-                ui.label(title(t, group.state.label(), 13.).color(color));
-                ui.label(
-                    RichText::new(group.issues.len().to_string())
-                        .size(12.)
-                        .color(t.fg2),
-                );
-            });
-            ui.add_space(2.);
-            for issue in &group.issues {
-                let selected = self.focused_issue == Some(issue.id);
-                let id = ui.id().with(("issue", issue.id));
-                let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
-                let card = egui::Frame::new()
-                    .inner_margin(10)
-                    .corner_radius(6)
-                    .fill(if selected {
-                        t.sel
-                    } else if hovered {
-                        t.hover
-                    } else {
-                        t.card
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if selected { t.accent } else { t.groove },
-                    ))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("#{}  ·  V{}", issue.id, issue.version))
-                                    .size(12.)
-                                    .color(t.fg2),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(RichText::new("查看版本 ↗").size(12.).color(t.accent));
-                                },
-                            );
-                        });
-                        ui.add(egui::Label::new(&issue.title).wrap().selectable(false));
-                    });
-                let response = ui.interact(card.response.rect, id, Sense::click());
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        self.job.is_none(),
-                        &issue.title,
-                    )
-                });
-                focus_ring(ui, &response);
-                if selected && scroll {
-                    response.scroll_to_me(Some(egui::Align::Center));
-                }
-                if self.job.is_some() {
-                    response.on_hover_text("请等待本轮结束后查看版本");
-                } else if response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.focused_issue = Some(issue.id);
-                    self.releases.select(issue.version);
-                }
-                ui.add_space(4.);
-            }
-        }
     }
 
     /// Breadcrumb of clickable ancestors followed by the node's title.
@@ -347,30 +251,6 @@ impl App {
                         }
                     }
                 });
-        }
-        let mut release = None;
-        for v in self
-            .releases
-            .plan
-            .versions
-            .iter()
-            .filter(|v| v.node == n.id && v.issue.is_none())
-        {
-            ui.add_space(5.);
-            let label = format!("V{} · {}　查看版本 ↗", v.id, v.state.label());
-            if ui
-                .add_enabled_ui(self.job.is_none(), |ui| ui.link(label))
-                .inner
-                .clicked()
-            {
-                release = Some(v.id);
-            }
-            if !v.note.is_empty() {
-                ui.label(&v.note);
-            }
-        }
-        if let Some(id) = release {
-            self.releases.select(id);
         }
         let turn = n.kind == "Turn";
         let done = turn && n.status == "已完成";
