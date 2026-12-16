@@ -56,7 +56,7 @@ const HELP: &str = "PiNode 命令行
   expand ID                      展开节点
   collapse ID                    折叠节点
 
-执行器 ROUTE  pi-chatgpt（默认）、pi、claude、gemini、antigravity
+执行器 ROUTE  pi-chatgpt（默认）、pi、claude、antigravity
 省略 --project 时使用桌面上次打开的工程，或演示工程。
 包含空格的路径和文本请加引号。使用 -- 结束选项。\n";
 
@@ -166,7 +166,6 @@ fn parse_route(option: Option<&OsStr>) -> Result<Route> {
             "pi-chatgpt" => Route::PiChatGpt,
             "pi" => Route::Pi,
             "claude" => Route::Claude,
-            "gemini" => Route::Gemini,
             "antigravity" => Route::Antigravity,
             route => bail!("未知执行器 {route}，请查阅 pinode-cli --help"),
         },
@@ -356,12 +355,6 @@ fn status(route: Route, explicit: Option<&Path>) -> Result<Output> {
                 format!("{error:#}\n使用 pinode-cli login 完成登录"),
             ),
         },
-        Route::Gemini
-            if std::env::var("GEMINI_API_KEY").is_ok_and(|key| !key.trim().is_empty()) =>
-        {
-            ("ready", "已设置 GEMINI_API_KEY".into())
-        }
-        Route::Gemini => ("configuration_required", "请设置 GEMINI_API_KEY".into()),
         Route::Claude => match runner::require_claude() {
             Ok(()) => ("ready", "已登录 Claude 订阅账号".into()),
             Err(error) => (

@@ -140,18 +140,13 @@ impl App {
                     } else {
                         "发起一轮"
                     };
-                    let action = if self.route == Route::Gemini {
-                        "信任本轮工作副本并执行"
-                    } else {
-                        "创建并执行"
-                    };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         send = ui
                             .add_enabled_ui(ready, |ui| {
                                 button(ui, &format!("{}  执行", icon::ARROW_UP), Kind::Primary)
                             })
                             .inner
-                            .on_hover_text(format!("{heading} · {action} · Ctrl+Enter"))
+                            .on_hover_text(format!("{heading} · 创建并执行 · Ctrl+Enter"))
                             .on_disabled_hover_text(if self.job.is_some() {
                                 "等待当前执行结束"
                             } else {

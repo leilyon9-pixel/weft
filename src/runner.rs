@@ -25,17 +25,15 @@ pub enum Route {
     Antigravity,
     Pi,
     Claude,
-    Gemini,
     RustTests,
     Manual,
 }
 impl Route {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 6] = [
         Self::PiChatGpt,
         Self::Antigravity,
         Self::Pi,
         Self::Claude,
-        Self::Gemini,
         Self::RustTests,
         Self::Manual,
     ];
@@ -48,7 +46,6 @@ impl Route {
             Self::Antigravity => "Antigravity · Google 账号",
             Self::Pi => "Pi · 自选模型",
             Self::Claude => "Claude Code · Claude 订阅",
-            Self::Gemini => "Gemini CLI · API key",
             Self::RustTests => "运行 Rust 测试 · 本地",
             Self::Manual => "手动修改 · 本地",
         }
@@ -121,7 +118,6 @@ mod subscription_tests {
 pub fn packaged(name: &str) -> Result<Command> {
     let rel = match name {
         "pi" => "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
-        "gemini" => "@google/gemini-cli/bundle/gemini.js",
         _ => bail!("未知运行时"),
     };
     let js = data_dir()?.join("runtime/node_modules").join(rel);
@@ -346,59 +342,6 @@ fn pi(
         }
     }
 }
-fn gemini(
-    dir: &Path,
-    prompt: &str,
-    cancel: Arc<AtomicBool>,
-    live: &Sender<String>,
-) -> Result<String> {
-    ensure!(
-        std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty()),
-        "Gemini API key 未配置。请设置 GEMINI_API_KEY 后重新启动 PiNode。"
-    );
-    let mut cmd = packaged("gemini")?;
-    let home = data_dir()?.join("gemini-api");
-    let config = home.join(".gemini");
-    fs::create_dir_all(&config)?;
-    let settings = config.join("settings.json");
-    fs::write(
-        &settings,
-        r#"{"security":{"auth":{"selectedType":"gemini-api-key","enforcedType":"gemini-api-key"}}}"#,
-    )?;
-    cmd.env("GEMINI_CLI_HOME", &home)
-        .env("GEMINI_DEFAULT_AUTH_TYPE", "gemini-api-key")
-        .args([
-            "-p",
-            "请执行标准输入中的任务。",
-            "--output-format",
-            "stream-json",
-            "--skip-trust",
-            "--approval-mode",
-            "auto_edit",
-        ]);
-    let mut io = Pipe::open(cmd, dir, cancel)?;
-    let mut stdin = io.input.take().context("无法发送输入")?;
-    stdin.write_all(prompt.as_bytes())?;
-    drop(stdin);
-    let mut reply = String::new();
-    loop {
-        let v = io.next()?;
-        match v["type"].as_str() {
-            Some("message") if v["role"] == "assistant" => {
-                reply.push_str(v["content"].as_str().unwrap_or(""))
-            }
-            Some("tool_use") => {
-                let _ = live.send(format!("Gemini · {}", v["tool_name"]));
-            }
-            Some("error") if v["severity"] == "error" => bail!("Gemini: {}", v["message"]),
-            Some("result") => {
-                ensure!(v["status"] == "success", "Gemini: {}", v["error"]);
-                return Ok(reply);
-            }
-            _ => {}
-        }
-    }
-}
 pub fn execute(
     route: Route,
     dir: &Path,
@@ -413,7 +356,6 @@ pub fn execute(
         Route::PiChatGpt => pi(dir, prompt, GPT_MODEL, true, cancel, live),
         Route::Pi => pi(dir, prompt, model, false, cancel, live),
         Route::Claude => claude(dir, prompt, cancel, live),
-        Route::Gemini => gemini(dir, prompt, cancel, live),
         Route::RustTests => rust_tests(dir, cancel),
         Route::Manual => Err(anyhow!("手动编辑须从工作副本保存")),
     }

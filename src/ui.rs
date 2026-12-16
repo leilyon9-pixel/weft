@@ -411,12 +411,6 @@ impl App {
         if self.route == Route::PiChatGpt {
             runner::require_pi_chatgpt()?;
         }
-        if self.route == Route::Gemini {
-            ensure!(
-                std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty()),
-                "请设置 GEMINI_API_KEY，重新打开 PiNode"
-            )
-        }
         if self.route == Route::Pi {
             ensure!(self.model.contains('/'), "请填写 provider/model");
         }
