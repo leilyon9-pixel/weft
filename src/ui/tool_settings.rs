@@ -1,5 +1,3 @@
-mod presets;
-
 use crate::{
     project::command,
     runner::{
@@ -21,7 +19,6 @@ pub(super) struct ToolSettings {
     blend_program: String,
     blend_source: String,
     blend_output: String,
-    presets: presets::Editor,
 }
 
 impl Default for ToolSettings {
@@ -35,16 +32,12 @@ impl Default for ToolSettings {
             blend_program: String::new(),
             blend_source: String::new(),
             blend_output: "asset.glb".into(),
-            presets: presets::Editor::default(),
         }
     }
 }
 
 impl ToolSettings {
     pub(super) fn draw(&mut self, ui: &mut Ui, route: Route) {
-        if matches!(route, Route::Mcp | Route::Blender) {
-            self.draw_presets(ui, route);
-        }
         match route {
             Route::WebRead => {
                 field(ui, "网页地址", &mut self.web_url, "https://example.com/");
