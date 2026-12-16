@@ -101,7 +101,6 @@ fn run_rust_validation_on_project_snapshot() -> Result<()> {
         "",
         Arc::new(AtomicBool::new(false)),
         &tx,
-        &mpsc::channel().0,
     )?;
     assert!(result.contains("1 passed"));
     Ok(())

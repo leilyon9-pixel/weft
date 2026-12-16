@@ -70,16 +70,9 @@ $cli = './target/release/pinode-cli.exe'
 | 执行器 | 设置 |
 |---|---|
 | Pi · GPT 订阅（本地会话） | Pi 通过 ChatGPT 登录调用 OpenAI Responses，模型为 `openai/gpt-6.2-sol`。PiNode 从所选分支组装上下文，Pi 在本机执行工具。每个 Turn 启动独立的 `pi --mode rpc --no-session`，回复、分叉和快照保存在本地工程中。该入口要求 Pi 自己的 OpenAI 订阅授权。 |
-| Antigravity · Google 账号 | 选择该入口后，点击「打开官方登录」，按官方终端提示登录个人 Google 账号。随后在 Task 内发起交互，模型和可用额度取决于 Google 账号。操作需要授权时，节点窗口显示工具请求和可选决定。 |
 | Pi · 自选模型 | 模型字段接受 `provider/model`，额度取决于该 provider 在 Pi 中配置的认证。Pi 加载自身的扩展和 MCP 配置。 |
 | Claude Code | 通过官方客户端执行，登录按钮启动其官方流程。先检查订阅登录身份，再发起请求。也可以在 Pi 中自行配置调用官方客户端的兼容扩展。 |
 | 本地 | 手动修改和 Rust 测试均可离线使用；测试项目如有未缓存依赖，Cargo 可能需要联网。 |
-
-### Google AI Pro 与 Antigravity
-
-Google AI Pro 可以为交互式 Antigravity 编码会话提供套餐额度。Google 支持编辑器通过 ACP 启动官方 Agent，由 Google 客户端完成登录、模型调用和工具执行，编辑器展示回复、文件差异和权限请求。Google 对以个人订阅为第三方 Agent 提供模型后端另有限制。[官方 ACP 文档](https://antigravity.google/docs/ide/extensions/acp/) · [Google 对两种集成方式的说明](https://discuss.ai.google.dev/t/an-acp-service-compliance-question/200200/2)
-
-PiNode 作为 ACP 编辑器直接启动官方 Antigravity CLI。每轮由用户从 Task 或已有 Turn 发起，分配独立工作副本，并在新 ACP 会话中传入所选分支的上下文。回复、工具记录和 Git 快照关联到本轮。登录和运行共用本机的 PiNode 专属 Google 配置目录。使用个人套餐时选「Antigravity · Google 账号」。
 
 本机构建已准备好 Pi 和 Claude Code。迁移到另一台 Windows x64 机器时，先安装 Git 和 Node 22.19+，然后运行以下命令安装执行器。
 
@@ -88,8 +81,6 @@ npm.cmd install --prefix "$env:LOCALAPPDATA\PiNode\runtime" @earendil-works/pi-c
 ```
 
 PiNode 会查找该目录的客户端，或查找 PATH 上的相应可执行文件。
-
-本机已安装并验证官方 Antigravity CLI 1.5.18。迁移时可从 [Google 官方发布页](https://github.com/google-antigravity/antigravity-cli/releases) 下载 Windows x64 版本，将 `antigravity.exe` 放到 `%LOCALAPPDATA%\PiNode\runtime\antigravity\`，也可以在 PATH 上安装支持 `agy acp` 的版本。
 
 ## 数据和构建
 
@@ -141,6 +132,6 @@ $cli = 'target/release/pinode-cli.exe'
 & $cli --project C:/Games/MyGame adopt 5 task '已用 Rust 测试验证'
 ```
 
-示例里的编号以各条命令返回的实际节点 ID 为准。`run` 从叶子任务或已完成轮次派生，默认使用 Pi 的 ChatGPT 订阅。其他执行器使用 `--route pi|claude|antigravity`，其中自选 Pi 模型还需传 `--model PROVIDER/MODEL`。`adopt` 支持 `task` 和 `module` 两种范围。`show` 会列出本轮的工作副本和执行事件。
+示例里的编号以各条命令返回的实际节点 ID 为准。`run` 从叶子任务或已完成轮次派生，默认使用 Pi 的 ChatGPT 订阅。其他执行器使用 `--route pi|claude`，其中自选 Pi 模型还需传 `--model PROVIDER/MODEL`。`adopt` 支持 `task` 和 `module` 两种范围。`show` 会列出本轮的工作副本和执行事件。
 
 桌面已打开同一工程时，`view` 查看画布状态，`focus ID` 选中并定位节点，`expand ID` 和 `collapse ID` 控制子节点显示，`fit` 把可见节点调整至画布中。

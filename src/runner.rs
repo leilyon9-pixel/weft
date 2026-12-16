@@ -1,7 +1,6 @@
 use crate::project::{command, data_dir};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
-pub mod acp;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -22,16 +21,14 @@ pub const GPT_MODEL: &str = "openai/gpt-6.2-sol";
 pub enum Route {
     #[default]
     PiChatGpt,
-    Antigravity,
     Pi,
     Claude,
     RustTests,
     Manual,
 }
 impl Route {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 5] = [
         Self::PiChatGpt,
-        Self::Antigravity,
         Self::Pi,
         Self::Claude,
         Self::RustTests,
@@ -43,7 +40,6 @@ impl Route {
     pub fn name(self) -> &'static str {
         match self {
             Self::PiChatGpt => "Pi · GPT 订阅（本地会话）",
-            Self::Antigravity => "Antigravity · Google 账号",
             Self::Pi => "Pi · 自选模型",
             Self::Claude => "Claude Code · Claude 订阅",
             Self::RustTests => "运行 Rust 测试 · 本地",
@@ -147,11 +143,6 @@ fn login_command(route: Route) -> Result<Command> {
         Route::Claude => {
             let mut c = claude_command();
             c.args(["auth", "login"]);
-            c
-        }
-        Route::Antigravity => {
-            let mut c = acp::google_command()?;
-            c.arg("--login");
             c
         }
         _ => bail!("此执行器无需浏览器登录"),
@@ -349,10 +340,8 @@ pub fn execute(
     model: &str,
     cancel: Arc<AtomicBool>,
     live: &Sender<String>,
-    ui: &Sender<acp::Event>,
 ) -> Result<String> {
     match route {
-        Route::Antigravity => acp::run(route, dir, prompt, cancel, live, ui),
         Route::PiChatGpt => pi(dir, prompt, GPT_MODEL, true, cancel, live),
         Route::Pi => pi(dir, prompt, model, false, cancel, live),
         Route::Claude => claude(dir, prompt, cancel, live),

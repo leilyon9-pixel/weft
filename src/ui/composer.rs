@@ -216,7 +216,7 @@ impl App {
 fn login_label(route: Route) -> Option<&'static str> {
     match route {
         Route::PiChatGpt => Some("在 Pi 中登录 ChatGPT…"),
-        Route::Antigravity | Route::Claude => Some("打开官方登录…"),
+        Route::Claude => Some("打开官方登录…"),
         _ => None,
     }
 }

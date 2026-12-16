@@ -2,12 +2,6 @@ use super::*;
 use crate::project::ContextSourceKind;
 use egui::{FontId, Sense, TextEdit, Ui, pos2};
 
-/// What marks a timeline entry.
-enum Marker<'a> {
-    Ring,
-    Icon(&'a str),
-}
-
 impl App {
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
         let t = theme(ctx);
@@ -608,56 +602,9 @@ impl App {
         ui.spacing_mut().item_spacing.y = 6.;
         if let Some((_, rows)) = self.events.as_ref().filter(|(id, _)| *id == n.id) {
             for body in rows {
-                markers.push(entry(ui, t, Marker::Ring, |ui| {
+                markers.push(entry(ui, t, |ui| {
                     ui.add(egui::Label::new(body).wrap());
                 }));
-            }
-        }
-        let mut answer = None;
-        if let Some(j) = self.job.as_mut().filter(|j| j.id == n.id) {
-            if !j.reply.is_empty() {
-                markers.push(entry(ui, t, Marker::Icon(icon::CHAT_TEXT), |ui| {
-                    ui.label(RichText::new("回复").color(t.fg2));
-                    ui.add(egui::Label::new(&j.reply).selectable(true));
-                }));
-            }
-            if let Some(p) = &j.permission {
-                markers.push(entry(ui, t, Marker::Icon(icon::LOCK_SIMPLE), |ui| {
-                    ui.add(egui::Label::new(&p.title).wrap());
-                    egui::Frame::new()
-                        .fill(t.well)
-                        .stroke(Stroke::new(1.0f32, t.groove))
-                        .corner_radius(5)
-                        .inner_margin(9)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 8.;
-                            code_block(ui, "permission", &p.details);
-                            ui.horizontal_wrapped(|ui| {
-                                for (i, (id, name)) in p.options.iter().enumerate() {
-                                    let kind = if i == 0 {
-                                        Kind::Primary
-                                    } else {
-                                        Kind::Secondary
-                                    };
-                                    if button(ui, name, kind).clicked() {
-                                        answer = Some(Some(id.clone()));
-                                    }
-                                }
-                                if button(ui, "取消本次请求", Kind::Ghost).clicked() {
-                                    answer = Some(None);
-                                }
-                            });
-                        });
-                }));
-                markers.push(entry(ui, t, Marker::Ring, |ui| {
-                    ui.label(RichText::new("等待你的决定").color(t.fg2));
-                }));
-            }
-            if let Some(answer) = answer {
-                if let Some(p) = j.permission.take() {
-                    let _ = p.decision.send(answer);
-                }
             }
         }
         if markers.is_empty() {
@@ -733,17 +680,12 @@ impl App {
 
 /// One timeline row: an 18 px marker column and its body. Returns the
 /// marker's center so rows can be joined by the timeline rule.
-fn entry(ui: &mut Ui, t: &Theme, marker: Marker, body: impl FnOnce(&mut Ui)) -> Pos2 {
+fn entry(ui: &mut Ui, t: &Theme, body: impl FnOnce(&mut Ui)) -> Pos2 {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 9.;
         let (rect, _) = ui.allocate_exact_size(vec2(18., 18.), Sense::hover());
-        match marker {
-            Marker::Ring => {
-                ui.painter()
-                    .circle_stroke(rect.center(), 3.5, Stroke::new(1.3f32, t.fg2));
-            }
-            Marker::Icon(symbol) => glyph(ui.painter(), rect.center(), symbol, 14., t.fg2, false),
-        }
+        ui.painter()
+            .circle_stroke(rect.center(), 3.5, Stroke::new(1.3f32, t.fg2));
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 6.;
             body(ui);

@@ -481,7 +481,6 @@ pub fn dispatch(
                     runner::GPT_MODEL,
                     stop.clone(),
                     events,
-                    &mpsc::channel().0,
                 ),
             };
             let v = &mut plan.versions[idx];

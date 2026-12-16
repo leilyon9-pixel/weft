@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use pinode::{
     project::{self, ContextSourceKind, DecisionScope, Node, Project},
-    runner::{self, Route, acp},
+    runner::{self, Route},
     view_control,
 };
 use serde_json::{Value, json};
 use std::{
     ffi::{OsStr, OsString},
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{Arc, atomic::AtomicBool, mpsc},
@@ -56,7 +56,7 @@ const HELP: &str = "PiNode 命令行
   expand ID                      展开节点
   collapse ID                    折叠节点
 
-执行器 ROUTE  pi-chatgpt（默认）、pi、claude、antigravity
+执行器 ROUTE  pi-chatgpt（默认）、pi、claude
 省略 --project 时使用桌面上次打开的工程，或演示工程。
 包含空格的路径和文本请加引号。使用 -- 结束选项。\n";
 
@@ -166,7 +166,6 @@ fn parse_route(option: Option<&OsStr>) -> Result<Route> {
             "pi-chatgpt" => Route::PiChatGpt,
             "pi" => Route::Pi,
             "claude" => Route::Claude,
-            "antigravity" => Route::Antigravity,
             route => bail!("未知执行器 {route}，请查阅 pinode-cli --help"),
         },
     )
@@ -362,10 +361,6 @@ fn status(route: Route, explicit: Option<&Path>) -> Result<Output> {
                 format!("{error:#}\n使用 pinode-cli login --route claude 完成登录"),
             ),
         },
-        Route::Antigravity => (
-            "check_in_client",
-            "使用 pinode-cli login --route antigravity 在官方客户端登录".into(),
-        ),
         Route::Pi => (
             "check_in_client",
             "使用 Pi 查看所选 provider 的授权状态".into(),
@@ -380,35 +375,6 @@ fn status(route: Route, explicit: Option<&Path>) -> Result<Output> {
         json!({"route": route.name(), "status": state, "detail": detail, "project": path}),
         format!("{} · {detail}{project}", route.name()),
     ))
-}
-
-fn choose_permission(permission: acp::Permission, interactive: bool) -> String {
-    let mut selected = None;
-    let mut description = "取消";
-    if interactive {
-        eprintln!("\n{}\n{}", permission.title, permission.details);
-        eprintln!("[0] 取消");
-        for (index, (_, name)) in permission.options.iter().enumerate() {
-            eprintln!("[{}] {name}", index + 1);
-        }
-        eprint!("请选择编号：");
-        let _ = io::stderr().flush();
-        let mut response = String::new();
-        if io::stdin().read_line(&mut response).is_ok() {
-            if let Some((id, name)) = response
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| index.checked_sub(1))
-                .and_then(|index| permission.options.get(index))
-            {
-                selected = Some(id.clone());
-                description = name;
-            }
-        }
-    }
-    let _ = permission.decision.send(selected);
-    format!("权限 · {} · {description}", permission.title)
 }
 
 fn run_turn(
@@ -431,8 +397,6 @@ fn run_turn(
     let worktree = &dir;
     let cancel = Arc::new(AtomicBool::new(false));
     let (send_event, events) = mpsc::channel();
-    let (send_ui, ui) = mpsc::channel();
-    let interactive = !json && io::stdin().is_terminal() && io::stderr().is_terminal();
     let mut event_log = vec![format!("开始 · {label}")];
     if !json {
         eprintln!("执行轮次 #{id} · {label}");
@@ -443,23 +407,10 @@ fn run_turn(
                 runner::require_pi_chatgpt().context("使用 pinode-cli login 完成登录")?;
             }
             project::create_worktree(root, worktree, &base)?;
-            let reply = runner::execute(
-                route,
-                worktree,
-                &input,
-                model,
-                cancel,
-                &send_event,
-                &send_ui,
-            )?;
+            let reply = runner::execute(route, worktree, &input, model, cancel, &send_event)?;
             Ok((reply, project::snapshot(worktree)?))
         });
         loop {
-            for event in ui.try_iter() {
-                if let acp::Event::Permission(permission) = event {
-                    event_log.push(choose_permission(permission, interactive));
-                }
-            }
             for event in events.try_iter() {
                 if !json {
                     eprintln!("{event}");

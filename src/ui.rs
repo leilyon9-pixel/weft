@@ -62,9 +62,6 @@ enum Tab {
 struct Job {
     id: i64,
     started: Instant,
-    interactive: Receiver<runner::acp::Event>,
-    permission: Option<runner::acp::Permission>,
-    reply: String,
     events: Receiver<String>,
     done: Receiver<Result<(String, String)>>,
     pending_events: Vec<String>,
@@ -367,12 +364,6 @@ impl App {
         }
         self.canvas.reveal(id);
     }
-    /// Opens the right sidebar on a turn's execution timeline.
-    fn reveal_turn(&mut self, id: i64) {
-        self.show_right = true;
-        self.tab = Tab::Process;
-        self.show_node(id);
-    }
     fn new_module(&mut self, ctx: &egui::Context) {
         self.choose(None);
         self.creating_module = true;
@@ -440,7 +431,6 @@ impl App {
         } else {
             let (send, done) = mpsc::channel();
             let (live, events) = mpsc::channel();
-            let (client, interactive) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = cancel.clone();
             let session = self.p()?.keep_session_alive();
@@ -448,7 +438,7 @@ impl App {
                 let _session = session;
                 let result = (|| {
                     project::create_worktree(&root, &dir, &base)?;
-                    let reply = runner::execute(route, &dir, &input, &model, stop, &live, &client)?;
+                    let reply = runner::execute(route, &dir, &input, &model, stop, &live)?;
                     let snapshot = project::snapshot(&dir)?;
                     Ok((reply, snapshot))
                 })();
@@ -457,9 +447,6 @@ impl App {
             self.job = Some(Job {
                 id,
                 started: Instant::now(),
-                interactive,
-                permission: None,
-                reply: String::new(),
                 done,
                 events,
                 pending_events: Vec::new(),
@@ -484,16 +471,6 @@ impl App {
                     Some(Err(anyhow::anyhow!("执行线程已停止")))
                 }
             };
-        }
-        let mut asked = false;
-        for event in j.interactive.try_iter() {
-            match event {
-                runner::acp::Event::Text(text) => j.reply.push_str(&text),
-                runner::acp::Event::Permission(p) => {
-                    j.permission = Some(p);
-                    asked = true;
-                }
-            }
         }
         j.pending_events.extend(j.events.try_iter());
         let id = j.id;
@@ -520,9 +497,6 @@ impl App {
             }
             None => false,
         };
-        if asked {
-            self.reveal_turn(id);
-        }
         if !finished {
             return Ok(());
         }
