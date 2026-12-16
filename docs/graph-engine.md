@@ -1,14 +1,13 @@
 # Graph Engine 第一版方案
 
-状态：待放行（2026-12-16）。放行前不写代码。
+状态：已放行（2026-12-16），卡 1、卡 2 实施中。
 
 ## 结论
 
 - **做什么**：一条工作流是一个文本目录，一次运行是“工作流 + 需求 + 产品仓库”。引擎按图执行，进度和等你处理的事在画布和命令行里都能查到。
-- **怎么做**：新建 `src/flow/` 模块。复用现有的进程管理、Claude 调用、Git 工作副本、画布绘制和桌面控制通道，替换掉 `src/cycle.rs` 里写死的循环。
+- **怎么做**：新建 `src/flow/` 模块。复用现有的进程管理、Pi 调用、Git 工作副本、画布绘制和桌面控制通道，替换掉 `src/cycle.rs` 里写死的循环。agent 节点由 Pi 执行，PiNode 给它加一个小扩展来限权和收产出。
 - **先后**：分 6 张卡。第 1 张做完能用命令行跑通“agent → 命令”，第 3 张做完就能用它开发 PiNode，第 5、6 张补上画布和节点对话。
-- **开工前提**：运行从 Git 提交开出工作副本，而当前大量改动还没提交，副本里会缺这些代码。需要先把现状提交一次。
-- **要你们定的事**：见第 8 节，最要紧的是旧工程图（模块/任务/轮次）删不删。
+- **费用**：Pi 用 Claude 订阅直连，目前走套餐额度。引擎每次请求都看响应头，一旦开始用额外用量就停下等人，见第 8 节。
 
 ### 用到的词
 
@@ -35,19 +34,31 @@ PiNode 现在有两套互不相通的执行方式，都不能表达一条可复�
 
 ### 实测到的四个事实
 
-在临时目录用 PiNode 自带的 Claude Code 2.1.332 测得，它们决定了执行器怎么写：
+在临时目录用 PiNode 自带的 Pi 1.6.1 和 Claude Haiku 5.5 测得：
 
-1. 现在的调用方式会读到用户的全局 `CLAUDE.md`。`--setting-sources project` **仍会读到**，`--safe-mode` 读不到，登录照常可用。因此节点统一用 `--safe-mode`。它同时关掉项目自己的规则文件，节点要读什么必须写进定义。
-2. 现在的调用方式（自动接受编辑）在无人值守时**不能跑命令**，`git init` 被直接拒绝；加入白名单后可以。因此节点要声明允许的命令。被拒的命令会出现在返回结果里，可以提示用户补哪一条。
-3. `--json-schema` 能让 agent 按字段交出结果，在现用的流式输出下也有效。因此 agent 的产出走结构化返回，只读节点不需要写文件权限。
-4. 本机 Claude Code 已登录，**Pi 未登录**，而现有默认执行器是 Pi。第一版默认改用 Claude Code。
+1. **不读外部规则：要三个设置一起用。** 默认会读到用户目录、上级目录和项目里的规则文件。`--no-context-files` 能关掉这些 `AGENTS.md`/`CLAUDE.md`，但用户目录的 `SYSTEM.md` 和 `APPEND_SYSTEM.md` **仍会生效**。再用 `--system-prompt` 给出节点自己的系统提示、用空的 `--append-system-prompt` 覆盖追加内容后，系统提示里只剩我们写的文字和当前目录。扩展、技能、模板、项目配置也分别关掉。
+2. **权限：Pi 自己不拦，由我们的扩展拦。** Pi 官方说明它不会在调用工具前征求同意。扩展可以在工具执行前阻止它：测试中读、写工作目录以外的文件都被拦下，文件没有生成。命令不给通用终端，只给一个“按名字运行”的工具，可用的名字由定义列出，不经过 shell 解析，所以不存在拼接命令绕过白名单的问题。没给终端时，agent 会在产出里说明做不到。
+3. **产出：用一个“交付”工具。** 工具的参数格式由节点的 `gives` 生成，Pi 会校验。漏填字段时返回错误，agent 会补全重交；忘了交付时扩展提醒一次，随后正常交出。交付后立即结束，不多花一轮。
+4. **失败：从事件流读，不能看退出码。** 每次工具调用结束都带“是否出错”和原因，被拦下的、命令失败的、格式不对的都能区分。模型出错时（如模型名写错）Pi 的退出码仍是 0，错误只在事件里。扩展加载失败时 Pi 直接退出，码为 1，不会在没有限制的情况下继续跑。
+
+`pi auth check` 能查登录：`anthropic` 已就绪（退出码 0），`openai` 未就绪（退出码 1）。
+
+### 沿用 rpc 模式
+
+Pi 有两种适合程序调用的方式。一次性的 json 模式也测通了，两者事件格式相同，限权和交付效果一样。建议**沿用现在的 rpc**：
+
+- 现有代码已按它写好，包括等待“全部结束”的信号，改动最小。
+- 可以先确认扩展已就绪，再发任务；也能发停止指令，不必直接杀进程。
+- 任务从标准输入以 JSON 发送，不受命令行长度和转义影响。
+
+代价是要自己判断何时结束并关闭进程，现有代码已经做到。每个节点仍启动一个新进程、不存会话。
 
 ### 直接复用
 
 | 现有代码 | 用途 |
 |---|---|
 | `runner.rs` 的 `Pipe` | 启动外部程序、逐行读输出、取消时结束整棵进程树 |
-| `runner.rs` 的 `claude_command`、`require_claude`、`login` | 找到客户端、检查登录、发起登录 |
+| `runner.rs` 的 `packaged`、`pi()` 的事件循环、`login` | 找到 Pi、收发 rpc 消息、发起登录 |
 | `project.rs` 的 `command`、`git`、`data_dir`、`create_worktree` | 无窗口启动程序、调 Git、数据目录、独立工作副本 |
 | `files.rs` 的 `target` | 校验定义里的文件路径没有越出产品目录 |
 | `canvas.rs` 的平移、缩放、适配、聚焦、卡片绘制 | 画布骨架 |
@@ -59,34 +70,26 @@ PiNode 现在有两套互不相通的执行方式，都不能表达一条可复�
 
 | 现有代码 | 改什么 |
 |---|---|
-| `runner.rs` 的 `claude()` | 加安全模式、模型、强度、工具白名单、结构化产出，读出被拒的命令 |
-| `runner.rs` 的 `Pipe` | 超时由节点指定（现写死 1 小时）；完整日志写文件。现在 stderr 超 4000 字节、测试输出超 64000 字节就清空，编译错误可能丢失 |
-| `project.rs` 的 `snapshot` | 现在每次快照都产生提交。改为只存文件树，不污染要交付的提交历史 |
+| `runner.rs` 的 `pi()` | 事件循环抽出来共用。节点执行加上隔离设置、模型、强度和扩展，从事件读出产出、被拦和失败的调用；登录用 `pi auth check` 核对。旧轮次自己的 ChatGPT 登录检查随旧工程图删 |
+| `runner.rs` 的 `Route::Claude`、`claude()`、`claude_command`、`require_claude` | 卡 1 删除。`Route` 的其余路线还在给旧工程图用，随卡 5 一起删 |
+| 新增 `assets/pi-node.mjs` | 唯一的 Pi 扩展：路径限制、按名字运行命令、交付产出、忘记交付时提醒、发现额外用量时中止 |
+| `runner.rs` 的 `Pipe` | 超时由调用方指定（现写死 1 小时） |
+| 命令节点的日志 | 直接写进文件，保留全部内容。旧的 `cargo_tests` 超 64000 字节就清空，不沿用 |
+| 代码快照 | `project.rs` 的 `snapshot` 每次都在当前分支产生提交，不沿用。新快照只存文件树，不污染要交付的提交历史 |
 | `canvas.rs` | 数据从“模块/任务/轮次”换成“节点/边/回边/状态”，位置由依赖关系自动排 |
 | `inspector.rs` | 页签换成“定义、对话、运行记录” |
 | `ui.rs` | 去掉桌面自己的执行线程，改为启动命令行进程并读数据库 |
 | `view_control.rs` | 节点编号由数字改为名字，去掉 Issue 看板字段 |
 
-### 新方向下不再需要（转清理子对话）
+### 新方向下不再需要
 
-**甲、可先行清理，不影响本方案的卡**
-
-| 内容 | 理由 |
-|---|---|
-| `runner.rs` 的 `Codex`、`CodexAcp` 两个执行器，`acp.rs` 中对应分支，`src/tests.rs` 两个联调测试 | 已不能在界面选择 |
-| `src/files.rs` 的 `spec`、`run` 及其测试 | 只供 Codex 使用。同文件的 `target`（路径校验）要保留，见上文“直接复用” |
-| `runner/external.rs`、`runner/external/`、`runner/pi_tool.rs`、`ui/tool_settings.rs`、`ui/tool_settings/`、`assets/pi-configured-tool.mjs`，命令 `web`、`mcp`、`blender` | 网页、MCP、Blender 组件第一版不做，以后应按“节点”重新设计 |
-| `runtime/`、`src/runtime.rs`、`build.ps1` 的 `-Runtime`/`-Watch` 和 DLL 发布、`libloading` 依赖 | 热更新只管画布间距和演示工程初始化 |
-| `Discuss/` | 旧方向的讨论稿和临时网页。其中“验收方不读编码过程”“结论落成文档、不靠 agent 记忆”两条已吸收进本方案 |
-
-**乙、必须由本方案的卡删除，清理子对话不要动**
+Codex、Gemini、Antigravity 执行器，网页、MCP、Blender 组件，工具预设，DLL 热更新和 `Discuss/` 已在 `graph-engine` 分支清理完。剩下的由各卡删除：
 
 | 内容 | 由谁删 |
 |---|---|
-| `src/cycle.rs`、`src/cycle/`、`ui/releases.rs`、`release_plan` 表、命令 `loop`、`board`、Issue 看板及 `IssueBoards` | 卡 3 |
-| 工程图：`src/bootstrap.rs`、`src/bootstrap/`、模块/任务/轮次相关的表和代码、`ui/composer.rs` 的派生逻辑、演示工程、命令 `open`、`init`、`graph`、`module`、`task`、`move`、`link`、`unlink`、`adopt`、`context`、`diff`、`run`、`test`、`show` | 卡 5，待决定点 1 |
-
-**丙、保留待定**：Pi、Gemini、Antigravity 三个执行器，见决定点 4。
+| `src/cycle.rs`（含提示词和指纹函数里残留的 `Discuss`）、`src/cycle/`、`ui/releases.rs`、`release_plan` 表、命令 `loop`、`board`、Issue 看板及 `IssueBoards` | 卡 3 |
+| 工程图：`src/bootstrap.rs`、`src/bootstrap/`、模块/任务/轮次相关的表和代码、`ui/composer.rs` 的派生逻辑、演示工程、命令 `open`、`init`、`graph`、`module`、`task`、`move`、`link`、`unlink`、`adopt`、`context`、`diff`、`run`、`test`、`show`，以及 `Route` 和 ChatGPT 登录检查 | 卡 5 |
+| Claude Code 执行器 | 卡 1 |
 
 ## 2. 外部参考
 
@@ -116,8 +119,10 @@ workflows/pinode-dev/
 - **边从 `reads` 得出**，不另写连线，两处就不会互相矛盾。去掉回边后不能成环。
 - **内置产出**：`run.requirement` 是本次需求；`writes: true` 的节点自带 `changes`（相对起点的代码差异）；命令节点自带 `log`；人工节点自带 `comment`。
 - **通过条件**：命令看退出码；agent 看产出是否齐全，以及可选的 `pass` 字段；人工看选择。`writes` 不为 `true` 的节点如果改动了产品文件，引擎直接判不通过。
+- **agent 的权限只有三项**，不写任何执行器的工具名或参数名：都能读和搜索产品目录；`writes: true` 才能改文件；`commands` 列出它能按名字运行的命令。命令统一定义在顶层 `commands`，命令节点和 agent 引用同一份。
+- **换执行器不用改节点**：`agent` 里只有执行器名、模型（`提供方/模型`）和强度，怎么落实由引擎负责。节点也可以单独写 `agent` 覆盖默认值。
 - **不通过**：按 `on_fail` 回到指定节点，并带上 `send` 列出的产出作反馈。次数用完或没写 `on_fail`，就停下等人。
-- **中断不算不通过**：断网、登录失效、超时会停下等人，不消耗回边次数。
+- **中断不算不通过**：断网、登录失效、超时、开始使用额外用量，都会停下等人，不消耗回边次数。
 - **回边保留现有代码继续修**；用户主动“从某节点重跑”则把代码还原到该节点开始之前。
 
 ### 完整示例：PiNode 自身开发
@@ -128,8 +133,14 @@ workflows/pinode-dev/
 {
   "format": 1,
   "name": "PiNode 开发",
-  "agent": { "executor": "claude", "model": "claude-opus-5-5", "effort": "medium" },
+  "agent": { "executor": "pi", "model": "anthropic/claude-opus-5-5", "effort": "medium" },
   "env": { "CARGO_TARGET_DIR": "{cache}/target" },
+  "commands": {
+    "build": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1"],
+    "test": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1", "-Test"],
+    "stage": ["git", "add", "-A"],
+    "commit": ["git", "commit", "-F", "{implement.commit_message}"]
+  },
   "requires": [
     {
       "name": "Git 提交身份",
@@ -149,7 +160,6 @@ workflows/pinode-dev/
       "kind": "agent",
       "reads": ["run.requirement"],
       "files": ["AGENTS.md", "docs/architecture.md"],
-      "tools": ["Read", "Grep", "Glob"],
       "gives": { "plan": "方案正文，含调研结论、改动范围和验收标准" }
     },
     {
@@ -166,8 +176,7 @@ workflows/pinode-dev/
       "reads": ["run.requirement", "plan.plan", "approve.comment"],
       "files": ["AGENTS.md", "docs/architecture.md"],
       "writes": true,
-      "tools": ["Read", "Grep", "Glob", "Edit", "Write", "Bash"],
-      "allow": ["Bash(powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 *)", "Bash(git status *)", "Bash(git diff *)"],
+      "commands": ["build", "test"],
       "timeout_minutes": 90,
       "gives": {
         "summary": "改了什么、没做什么",
@@ -179,10 +188,7 @@ workflows/pinode-dev/
       "title": "构建和测试",
       "kind": "command",
       "reads": ["implement.changes"],
-      "run": [
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1"],
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1", "-Test"]
-      ],
+      "run": ["build", "test"],
       "on_fail": { "goto": "implement", "max": 3, "send": ["check.log"] }
     },
     {
@@ -191,7 +197,6 @@ workflows/pinode-dev/
       "kind": "agent",
       "reads": ["run.requirement", "plan.plan", "implement.changes", "check.log"],
       "files": ["AGENTS.md"],
-      "tools": ["Read", "Grep", "Glob"],
       "gives": {
         "verdict": { "choices": ["pass", "fail"], "about": "是否通过" },
         "report": "问题、依据、验了什么、没验到什么"
@@ -204,10 +209,7 @@ workflows/pinode-dev/
       "title": "提交",
       "kind": "command",
       "reads": ["implement.changes", "implement.commit_message", "review.report"],
-      "run": [
-        ["git", "add", "-A"],
-        ["git", "commit", "-F", "{implement.commit_message}"]
-      ]
+      "run": ["stage", "commit"]
     }
   ]
 }
@@ -215,7 +217,7 @@ workflows/pinode-dev/
 
 本机 PowerShell 默认禁止运行脚本文件，所以构建命令带 `-ExecutionPolicy Bypass`，只对这一个进程生效。
 
-`{cache}` 是引擎为“工作流 + 产品”保留的缓存目录，多次运行共用，避免每次从头编译。它与主仓库的 `target` 分开，否则会去覆盖正在运行引擎的 `pinode-cli.exe`。`{节点.产出}` 在命令里替换成该产出的文件路径。命令按参数数组执行，不拼接成一行。
+`{cache}` 是引擎为“工作流 + 产品”保留的缓存目录，多次运行共用，避免每次从头编译。它与主仓库的 `target` 分开，否则会去覆盖正在运行引擎的 `pinode-cli.exe`。`{节点.产出}` 在命令里替换成该产出的文件路径。命令按参数数组执行，不拼接成一行。引用了节点产出的命令（如 `commit`）只能由命令节点使用，不能授权给 agent。
 
 `nodes/plan.md`：
 
@@ -245,7 +247,8 @@ workflows/pinode-dev/
 
 - 只改方案范围内的内容；同一件事只保留一处实现，改实现时直接替换旧的。
 - 不留调试代码、注释掉的旧代码和未使用的内容。
-- 不提交、不推送、不启动桌面程序。
+- 交付前先运行 build 和 test，自己修到通过。
+- 需要的命令没有提供时，不要绕过，在 summary 里写明缺什么。
 - 收到构建日志或验收报告时，在现有改动上修正；不得删除或放宽测试来通过。
 - 方案行不通时停止修改，在 summary 里写明原因。
 ```
@@ -295,12 +298,12 @@ workflows/pinode-dev/
 | 表 | 主要字段 |
 |---|---|
 | `runs` | 编号、工作流路径、产品路径、需求、起点提交、分支、类型（正式/试跑）、状态、等待原因、是否请求停止、时间 |
-| `steps` | 运行、节点、第几次、触发方式（前进/回边/重跑/试跑）、状态、定义指纹、前后代码快照、最近动态、失败原因、被拒命令、时间 |
+| `steps` | 运行、节点、第几次、触发方式（前进/回边/重跑/试跑）、状态、定义指纹、前后代码快照、最近动态、失败原因、被拦的调用、用量和费用、时间 |
 | `outputs` | 步、名字、文件、内容指纹 |
 | `inputs` | 步、读取的产出来自哪一步、内容指纹 |
 | `messages` | 工作流、节点、所属对话、角色、正文、修改提案、提案状态 |
 
-- “等我处理”不单独建表，就是查询状态为“等待”的运行，原因分为：确认、回边用完、不通过且无回边、中断、缺前置条件。
+- “等我处理”不单独建表，就是查询状态为“等待”的运行，原因分为：确认、回边用完、不通过且无回边、中断、额外用量。缺前置条件时不开跑，不产生运行。
 - **过期**也不存字段，现算：某节点最近一步的输入指纹或定义指纹与现在不一致，它就过期，读它的下游随之过期。
 - 崩溃恢复沿用现有做法：执行进程持有文件锁，锁已释放但状态仍是“运行中”就改为“中断”，不自动重做。
 - 旧表（`nodes`、`links`、`release_plan` 等）在各仓库的 `.git/pinode-v1/` 里，新代码不再读写。不迁移数据，也不删除旧文件。
@@ -316,7 +319,9 @@ flow list                                 所有运行及状态
 flow show RUN [NODE]                      各节点状态；指定节点时给出输入、产出、日志
 flow todo                                 所有等你处理的事项
 flow decide RUN pass|reject [--note TEXT] 处理人工确认，然后继续
-flow resume RUN [--more N]                中断后继续；--more 追加回边次数
+flow resume RUN [--more N] [--allow-extra-usage]
+                                          中断后继续；--more 追加回边次数；
+                                          --allow-extra-usage 允许本次运行使用额外用量
 flow stop RUN
 flow rerun RUN NODE [--latest]            从该节点重跑；--latest 改用最新的工作流定义
 flow try WORKFLOW NODE --from RUN         用某次运行的产出单独试跑，不影响那次运行
@@ -342,7 +347,7 @@ flow apply PROPOSAL --to workflow|run     确认提案
 
 - **定义**：做什么、读什么、交出什么、通过条件、失败去向。人工确认也在这里处理。
 - **对话**：只显示与这个节点的当前讨论，底部是输入框。
-- **运行记录**：每次执行的输入、产出、日志、被拒命令，以及“试跑”“从这里重跑”。
+- **运行记录**：每次执行的输入、产出、日志、被拦的调用和费用，以及“试跑”“从这里重跑”。
 
 ### 怎么生效
 
@@ -359,7 +364,7 @@ flow apply PROPOSAL --to workflow|run     确认提案
 
 包含：所有节点的名字和交接关系、本节点的完整定义、上下游交接说明、本节点最近一次运行的输入、产出和失败原因、当前这段讨论。
 
-不包含：其他节点的对话、已结束的讨论、全局规则。对话 agent 只有读权限，只能提出提案，由引擎写入。
+不包含：其他节点的对话、已结束的讨论、全局规则。对话 agent 用同一个 Pi 扩展，只有读权限，“交付”的内容就是回复和提案，由引擎写入。
 
 ## 6. 第一条工作流
 
@@ -386,37 +391,48 @@ flowchart TD
 
 ## 7. 分卡和顺序
 
-前置：提交一次当前工作区；清理子对话完成甲类（它与卡 1 都改 `runner.rs`，不能同时进行）。
+前置的清理已在 `graph-engine` 分支完成，各卡都在这条分支上做。
 
 | 卡 | 内容 | 完成标准 |
 |---|---|---|
-| **1 最小引擎** | 定义读取与校验、`flow.sqlite`、工作副本与快照、agent 节点、命令节点、具名产出；命令 `check`（只查定义）、`start`、`list`、`show` | 在一个临时仓库里，真实 Claude 节点改一个文件，命令节点检查通过，`show` 能看到两步的输入和产出；确认节点没有读到全局规则 |
+| **1 最小引擎** | 定义读取与校验、`flow.sqlite`、工作副本与快照、Pi 执行器和 `assets/pi-node.mjs`、命令节点、具名产出；命令 `check`（只查定义）、`start`、`list`、`show`；响应头的额外用量检查；删除 Claude Code 执行器 | ① 在临时仓库里，真实 Pi 节点改一个文件并交出产出，命令节点检查通过，`show` 能看到两步的输入、产出和费用。② 自动测试覆盖：用户目录、上级目录和项目里放标记规则，节点的系统提示里都没有；读写越界被拦并有记录；缺字段不算交付；模型报错记为中断；扩展没加载就不发任务 |
 | **2 循环和等人** | 人工节点、回边和上限、前置条件、`todo`、`decide`、`resume`、`stop`、崩溃恢复 | 自动测试覆盖：回边带上反馈、用完次数停下、杀掉进程后显示中断并可继续、缺两项前置条件时一次列全 |
 | **3 PiNode 开发流程** | 加入 `workflows/pinode-dev/`；删除版本计划整套旧实现；更新 README、AGENTS.md、架构文档 | 用命令行真实完成一次 PiNode 小改动，得到提交；仓库里不再有 `cycle`。**从此用它开发后面的卡** |
 | **4 重跑和试跑** | `rerun`、`try`、过期标记 | 从“实现”重跑时代码还原、方案不重做；改了方案后下游显示过期；试跑不改变原运行 |
-| **5 画布** | 画布、左栏、右栏的定义和运行记录页；桌面发起运行和确认；按决定点 1 删除旧工程图；`view`、`focus` 适配 | 打开窗口能看到整条流程和实时状态，能在“等我处理”里确认方案；关闭窗口后运行继续 |
+| **5 画布** | 画布、左栏、右栏的定义和运行记录页；桌面发起运行和确认；删除旧工程图；`view`、`focus` 适配 | 打开窗口能看到整条流程和实时状态，能在“等我处理”里确认方案；关闭窗口后运行继续 |
 | **6 节点对话** | 对话页、提案、差异、两级生效；`chat`、`apply` | 在桌面与“验收”节点讨论并改定义，下一次运行用上新定义；“只改本次”不动工作流文件 |
 
 卡 6 合入后，用桌面从需求到提交真实跑完一次 PiNode 改动，第一版即完成。中途发现的流程问题直接改节点定义，不另开卡。
 
-## 8. 风险和决定点
+## 8. 已定的事和风险
 
-### 需要决定
+### 已定
 
-1. **旧工程图（模块/任务/轮次和代码扫描）是否删除？** 建议删，在卡 5 换画布时一起删。保留就要维护两种画布、两套执行和两个数据库。代价是失去“自动生成架构图”和“从某轮对话分叉”。需要用户确认。
-2. **“提交”做到哪一步？** 建议只提交到本次运行的分支 `pinode/run-<编号>`，由用户合并。自动合入 `main` 会动到用户正在用的工作目录。代价是下次运行前要先合并，否则新运行不含上次成果。
-3. **版本计划的排队能力不保留。** 现在能排多个目标并自动接着做下一个；新方案一次运行只处理一份需求。建议第一版接受。
-4. **第一版只接 Claude Code。** 本机 Pi 未登录，结构化产出也只在 Claude Code 上验证过。Pi、Gemini、Antigravity 建议删，以后按新接口重接；若想留 Pi，需要用户先登录，并另做验证。
-5. **需求是入口，不是执行节点。** 简报把“需求”列为一步，本方案让需求文件直接进入“方案”，澄清由方案节点提出、人工节点回答。
-6. **当前改动先提交。** 这是开工前提，需要用户同意提交范围。
+- 主执行器是 Pi，用 Claude 订阅直连 `anthropic`，不装中间的桥接扩展。
+- Claude Code 执行器在卡 1 删除，只留 Pi 一处实现。需要时从 Git 历史重接。
+- 旧工程图（模块/任务/轮次和代码扫描）在卡 5 一并删除。
+- “提交”只到本次运行的分支 `pinode/run-<编号>`，由用户合并。下次运行前要先合并，否则新运行不含上次成果。
+- 不保留版本计划的排队能力，一次运行只处理一份需求。
+- 需求是入口，不是执行节点。
+
+### 费用
+
+- **现在走套餐额度。** Pi 内置的提示说第三方工具按 token 另外计费，但 Anthropic 的[帮助文章](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)（2026-10-30）写明这项变更已暂停，第三方应用目前仍用订阅额度。两次 Haiku 直连的响应头也显示计入 5 小时窗口。
+- **可能变成额外用量。** 一是套餐额度用完；二是 Anthropic 会检查系统提示，Pi 1.4 的默认提示就触发过额外用量（[记录](https://github.com/elidickinson/pi-claude-bridge/blob/main/diag/EXTRA-USAGE-400.md)）。本账号开着额外用量，触发后不会报错，会直接扣费。
+- **引擎的做法。** 扩展检查每次模型请求的响应头。出现额外用量标记就中止这一步，运行停下，原因写“额外用量”。你可以等额度恢复后继续，也可以用 `--allow-extra-usage` 放行。发现时那一次请求已经计费，所以账号侧仍应在[用量设置](https://claude.ai/settings/usage)里设上限。
+
+**备查：Claude Code 2.1.332 的测试结论。** 隔离规则用 `--safe-mode`（`--setting-sources project` 仍会读到全局规则）；命令要用 `--allowedTools` 放行；产出用 `--json-schema`；被拒的调用在结果的 `permission_denials` 里。
 
 ### 风险
 
 | 风险 | 应对 |
 |---|---|
-| `--safe-mode` 官方说明是用于排查配置问题，行为可能随版本变化 | 客户端版本保持固定；`flow check` 核对版本，升级时重跑隔离测试 |
-| 命令白名单写窄了，agent 反复被拒 | 记录被拒命令并提示可补充的规则；构建和测试由命令节点执行，不依赖 agent 的权限 |
-| 工作副本不是沙箱，被允许的命令仍可能影响外部文件 | 白名单默认为空，只跑自己写的工作流；`files` 和产出路径限制在各自目录内 |
+| 自动循环的费用失控 | 出现额外用量就停下；每步记录用量和费用（按 API 价折算，不等于实际扣费），`flow show` 显示合计；回边有上限。各节点可单独换便宜的模型 |
+| 订阅登录是为官方应用设计的，Anthropic 可能随时限制第三方工具 | 换成其他模型账号只改 `model` 一处，但要重新验证 |
+| 隔离和限权依赖 Pi 的参数和扩展接口，升级可能改变行为 | 固定 Pi 版本，`flow check` 核对；卡 1 的隔离和越界测试在升级时必跑 |
+| 扩展的限制不是沙箱。agent 能改代码和测试，再通过 `build`、`test` 执行它们 | 不给通用终端；命令默认为空；只跑自己写的工作流和需求。真正的隔离要靠容器，第一版不做 |
+| 没有通用终端，agent 可能缺命令而做不完 | 要求它在说明里写明缺什么；用户在节点对话里把命令加进定义 |
+| 用户目录的 Pi 设置（如命令前缀、重试次数）仍会读取 | 模型、工具、提示都在启动时明确指定；现在这份设置里没有影响执行的内容 |
 | 验收由模型判断，可能误判或层层加码 | 先过构建和测试；验收节点写明不得新增要求；回边最多 2 次 |
 | 每次运行都全量构建和测试，耗时未测 | 共用编译缓存；卡 3 实测后再决定是否拆分 |
 | 重跑无法撤回已发生的外部影响 | 第一条工作流只在本机提交；以后含推送、发布的节点前应放人工确认 |
@@ -424,4 +440,6 @@ flowchart TD
 
 ### 尚未验证
 
-实现节点在无人值守下调用 `build.ps1` 的白名单写法（只验证过 `git init *`）、`build.ps1` 在独立副本加独立缓存下的表现和耗时。分别在卡 1 和卡 3 验证。
+- 真的触发额外用量时的响应头。标记名来自上面的公开记录，本机只见过正常情况，自动测试用模拟的响应头。
+- 正式模型 Opus 5.5 在 Pi 里的长任务表现，以及自动压缩上下文后是否仍会正常交付。测试只用了 Haiku 的短任务。卡 3 验证。
+- agent 通过具名命令运行 `build.ps1` 这类几分钟长的命令，包括超长输出怎么截取；`build.ps1` 在独立副本加独立缓存下的表现和耗时。卡 3 验证。
