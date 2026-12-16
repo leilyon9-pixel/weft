@@ -24,8 +24,6 @@ pub const GPT_MODEL: &str = "openai/gpt-6.2-sol";
 pub enum Route {
     #[default]
     PiChatGpt,
-    Codex,
-    CodexAcp,
     Antigravity,
     Pi,
     Claude,
@@ -37,10 +35,8 @@ pub enum Route {
     Manual,
 }
 impl Route {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 10] = [
         Self::PiChatGpt,
-        Self::Codex,
-        Self::CodexAcp,
         Self::Antigravity,
         Self::Pi,
         Self::Claude,
@@ -52,9 +48,7 @@ impl Route {
         Self::Manual,
     ];
     pub fn selectable() -> impl Iterator<Item = Self> {
-        Self::ALL
-            .into_iter()
-            .filter(|r| !matches!(r, Self::Codex | Self::CodexAcp))
+        Self::ALL.into_iter()
     }
     pub fn is_external(self) -> bool {
         matches!(self, Self::WebRead | Self::Mcp | Self::Blender)
@@ -62,8 +56,6 @@ impl Route {
     pub fn name(self) -> &'static str {
         match self {
             Self::PiChatGpt => "Pi · GPT 订阅（本地会话）",
-            Self::Codex => "Codex · ChatGPT 订阅",
-            Self::CodexAcp => "GPT · Codex ACP",
             Self::Antigravity => "Antigravity · Google 账号",
             Self::Pi => "Pi · 自选模型",
             Self::Claude => "Claude Code · Claude 订阅",
@@ -114,10 +106,9 @@ mod subscription_tests {
     use super::*;
 
     #[test]
-    fn gpt_defaults_to_pi_and_new_turns_cannot_select_a_codex_thread() {
+    fn gpt_defaults_to_pi() {
         assert!(Route::default() == Route::PiChatGpt);
         assert!(Route::selectable().next() == Some(Route::PiChatGpt));
-        assert!(!Route::selectable().any(|r| matches!(r, Route::Codex | Route::CodexAcp)));
     }
 
     #[test]
@@ -156,15 +147,6 @@ pub fn packaged(name: &str) -> Result<Command> {
         Ok(command(name))
     }
 }
-fn codex_command() -> Command {
-    // Desktop-launched processes may not inherit the Codex app's private PATH.
-    let configured = data_dir()
-        .ok()
-        .and_then(|d| fs::read_to_string(d.join("codex-path.txt")).ok())
-        .map(|s| PathBuf::from(s.trim()))
-        .filter(|p| p.is_file());
-    command(configured.unwrap_or_else(|| PathBuf::from("codex")))
-}
 fn claude_command() -> Command {
     let exe = data_dir()
         .ok()
@@ -188,11 +170,6 @@ fn login_command(route: Route) -> Result<Command> {
         Route::Antigravity => {
             let mut c = acp::google_command()?;
             c.arg("--login");
-            c
-        }
-        Route::Codex | Route::CodexAcp => {
-            let mut c = codex_command();
-            c.arg("login");
             c
         }
         _ => bail!("此执行器无需浏览器登录"),
@@ -315,97 +292,6 @@ impl Pipe {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => bail!("执行器提前退出。{}", self.diagnostic.lock().unwrap().trim()),
             }
-        }
-    }
-    fn request(&mut self, id: i64, method: &str, params: Value) -> Result<Value> {
-        self.send(json!({"id":id,"method":method,"params":params}))?;
-        loop {
-            let v = self.next()?;
-            if v["id"] == id && v.get("method").is_none() {
-                if let Some(e) = v.get("error") {
-                    bail!("{method}: {e}")
-                }
-                return Ok(v["result"].clone());
-            }
-            self.decline(&v)?;
-        }
-    }
-    fn decline(&mut self, v: &Value) -> Result<()> {
-        if v.get("id").is_some() && v.get("method").is_some() {
-            self.send(json!({"id":v["id"],"error":{"code":-32601,"message":"PiNode does not handle this interactive request"}}))?;
-        }
-        Ok(())
-    }
-}
-fn codex(
-    dir: &Path,
-    prompt: &str,
-    cancel: Arc<AtomicBool>,
-    live: &Sender<String>,
-) -> Result<String> {
-    let mut cmd = codex_command();
-    cmd.args(["app-server", "-c", "model_provider=\"openai\""]);
-    let mut io = Pipe::open(cmd, dir, cancel)?;
-    io.request(1,"initialize",json!({"clientInfo":{"name":"pinode","title":"PiNode","version":"0.1.0"},"capabilities":{"experimentalApi":true}}))?;
-    io.send(json!({"method":"initialized"}))?;
-    let account = io.request(2, "account/read", json!({}))?;
-    ensure!(
-        account["account"]["type"] == "chatgpt",
-        "请先在官方 Codex 中用 ChatGPT 登录"
-    );
-    let t=io.request(3,"thread/start",json!({"cwd":dir,"sandbox":"workspace-write","approvalPolicy":"never","modelProvider":"openai","dynamicTools":[crate::files::spec()],"developerInstructions":"Use pinode_files for all ordinary project file access. If a shell is unavailable, keep using pinode_files for file operations."}))?;
-    let tid = t["thread"]["id"].as_str().context("缺少 Codex thread ID")?;
-    let _ = live.send(format!("Codex thread · {tid}"));
-    // Notifications may precede the turn/start acknowledgement; consume both in the same loop.
-    io.send(json!({"id":4,"method":"turn/start","params":{"threadId":tid,"input":[{"type":"text","text":prompt,"text_elements":[]}]}}))?;
-    let mut reply = String::new();
-    loop {
-        let v = io.next()?;
-        if v["id"] == 4 && v.get("error").is_some() {
-            bail!("Codex: {}", v["error"])
-        }
-        match v["method"].as_str() {
-            Some("item/tool/call") if v["params"]["tool"] == "pinode_files" => {
-                let args = &v["params"]["arguments"];
-                let result = crate::files::run(dir, args);
-                let ok = result.is_ok();
-                let body = result.unwrap_or_else(|e| format!("{e:#}"));
-                let _ = live.send(format!(
-                    "文件 · {} {} · {}",
-                    args["action"],
-                    args["path"],
-                    if ok { "完成" } else { "失败" }
-                ));
-                io.send(json!({"id":v["id"],"result":{"success":ok,"contentItems":[{"type":"inputText","text":body}]}}))?;
-            }
-            Some("item/completed") => {
-                let item = &v["params"]["item"];
-                if item["type"] == "agentMessage" {
-                    if let Some(s) = item["text"].as_str() {
-                        reply = s.to_owned();
-                    }
-                } else if let Some(t) = item["type"].as_str() {
-                    let detail = item["aggregatedOutput"]
-                        .as_str()
-                        .or_else(|| item["command"].as_str())
-                        .unwrap_or("");
-                    let _ = live.send(format!(
-                        "Codex · {t} {}",
-                        detail.chars().take(2000).collect::<String>()
-                    ));
-                }
-            }
-            Some("turn/completed") => {
-                let t = &v["params"]["turn"];
-                ensure!(
-                    t["status"] == "completed",
-                    "Codex {}: {}",
-                    t["status"],
-                    t["error"]
-                );
-                return Ok(reply);
-            }
-            _ => io.decline(&v)?,
         }
     }
 }
@@ -548,8 +434,7 @@ pub fn execute(
     ui: &Sender<acp::Event>,
 ) -> Result<String> {
     match route {
-        Route::Codex => codex(dir, prompt, cancel, live),
-        Route::Antigravity | Route::CodexAcp => acp::run(route, dir, prompt, cancel, live, ui),
+        Route::Antigravity => acp::run(route, dir, prompt, cancel, live, ui),
         Route::PiChatGpt => pi(dir, prompt, GPT_MODEL, true, cancel, live, None),
         Route::Pi => pi(dir, prompt, model, false, cancel, live, None),
         Route::Claude => claude(dir, prompt, cancel, live),

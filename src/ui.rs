@@ -132,13 +132,6 @@ impl App {
         #[cfg(windows)]
         chrome::round_window(cc);
         let font = load_setting(FONT_SETTING)
-            .map(|f| {
-                if f == "Maple Mono" {
-                    "Maple Mono NF CN".into()
-                } else {
-                    f
-                }
-            })
             .filter(|f| CODE_FONTS.contains(&f.as_str()))
             .unwrap_or_else(|| CODE_FONTS[0].into());
         install_fonts(&cc.egui_ctx, &font);

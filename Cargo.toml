@@ -34,6 +34,3 @@ path = "runtime"
 
 [target.'cfg(windows)'.dependencies.libloading]
 version = "0.8"
-
-[target.'cfg(windows)'.dependencies.tempfile]
-version = "3"

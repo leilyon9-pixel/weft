@@ -49,27 +49,7 @@ pub(super) fn run(
     log: &Sender<String>,
     ui: &Sender<Event>,
 ) -> Result<String> {
-    let cmd = if route == Route::Antigravity {
-        google_command()?
-    } else {
-        let path =
-            data_dir()?.join("runtime/node_modules/@agentclientprotocol/codex-acp/dist/index.js");
-        let mut cmd = if path.is_file() {
-            let mut node = command("node");
-            node.arg(path);
-            node
-        } else {
-            command("codex-acp")
-        };
-        let codex = super::codex_command();
-        if Path::new(codex.get_program()).is_absolute() {
-            cmd.env("CODEX_PATH", codex.get_program());
-        }
-        cmd.env("MODEL_PROVIDER", "openai")
-            .env_remove("CODEX_API_KEY")
-            .env_remove("OPENAI_API_KEY");
-        cmd
-    };
+    let cmd = google_command()?;
     session(cmd, dir, prompt, cancel, log, ui).with_context(|| route.name())
 }
 
