@@ -247,9 +247,9 @@ pub(super) fn install_fonts(ctx: &egui::Context, code_font: &str) {
 
 pub(super) fn status_color(t: &Theme, status: &str) -> Color32 {
     match status {
-        "已完成" => t.ok,
-        "运行中" => t.run,
-        "失败" => t.fail,
+        "已完成" | "已交付" => t.ok,
+        "运行中" | "待体验" => t.run,
+        "失败" | "待修改" | "未能验证" => t.fail,
         _ => t.fg3,
     }
 }
@@ -665,10 +665,13 @@ pub(super) fn wire(
         stroke,
     );
     if dashed {
+        // egui 0.31 derives the default tolerance from the horizontal span.
+        // A vertical dependency would get zero and subdivide without bound.
+        let dash = (3. * zoom).max(from.distance(to) / 2048.);
         p.extend(egui::Shape::dashed_line(
-            &curve.flatten(None),
+            &curve.flatten(Some(0.35)),
             stroke,
-            3. * zoom,
+            dash,
             4. * zoom,
         ));
     } else {
@@ -724,7 +727,8 @@ pub(super) fn draw_connections(
     p: &Painter,
     cards: &[Rect],
     links: &[(usize, usize)],
-    color: Color32,
+    selected: Option<usize>,
+    theme: &Theme,
     zoom: f32,
 ) {
     use std::collections::HashMap;
@@ -759,7 +763,26 @@ pub(super) fn draw_connections(
         }
     }
     for (&[from, to], &(src, dst)) in ends.iter().zip(links) {
+        let color = match selected {
+            Some(id) if id == src => theme.accent,
+            Some(id) if id != dst => theme.branch.gamma_multiply(0.44),
+            _ => theme.branch,
+        };
         let horizontal = matches!(facing(cards[src], cards[dst]), Side::Left | Side::Right);
         wire(p, from, to, horizontal, color, zoom, true);
+        let direction = match facing(cards[dst], cards[src]) {
+            Side::Left => Vec2::RIGHT,
+            Side::Right => Vec2::LEFT,
+            Side::Top => Vec2::DOWN,
+            Side::Bottom => Vec2::UP,
+        };
+        let tip = to - direction * zoom;
+        let base = tip - direction * (8. * zoom);
+        let wing = direction.rot90() * (4. * zoom);
+        p.add(egui::Shape::convex_polygon(
+            vec![tip, base + wing, base - wing],
+            color,
+            Stroke::NONE,
+        ));
     }
 }

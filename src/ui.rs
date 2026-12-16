@@ -4,6 +4,7 @@ mod chrome;
 mod composer;
 mod design;
 mod inspector;
+mod releases;
 mod sidebar;
 mod title_bar;
 mod tool_settings;
@@ -17,6 +18,7 @@ use anyhow::{Context, Result, ensure};
 use canvas::Canvas;
 use design::*;
 use eframe::egui::{self, Pos2, Rect, RichText, Stroke, vec2};
+use pinode::bootstrap;
 use rusqlite::params;
 use std::{
     path::{Path, PathBuf},
@@ -52,6 +54,7 @@ fn save_setting(name: &str, value: &str) -> Result<()> {
 /// Right sidebar pages.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
+    Board,
     Detail,
     Process,
     Context,
@@ -70,10 +73,15 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 pub struct App {
+    releases: releases::Panel,
+    scan: Option<(bool, Receiver<Result<bootstrap::Graph>>)>,
+    sources: std::collections::HashMap<i64, bootstrap::Module>,
     project: Option<Project>,
     view_control: Option<pinode::view_control::Server>,
     data_version: i64,
     next_project_refresh: Instant,
+    #[cfg(windows)]
+    next_runtime_refresh: Instant,
     nodes: Vec<Node>,
     links: Vec<(i64, i64)>,
     canvas: Canvas,
@@ -82,6 +90,8 @@ pub struct App {
     tools: tool_settings::ToolSettings,
     pi_tool: Option<Route>,
     selected: Option<i64>,
+    focused_issue: Option<i64>,
+    scroll_to_issue: bool,
     path: String,
     font: String,
     opening: bool,
@@ -110,6 +120,7 @@ pub struct App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        self.releases.cancel();
         self.view_control = None;
         if let Some(j) = &self.job {
             j.cancel.store(true, Ordering::Relaxed)
@@ -136,10 +147,15 @@ impl App {
             find_theme(&load_setting(THEME_SETTING).unwrap_or_default()),
         );
         let mut s = Self {
+            releases: Default::default(),
+            scan: None,
+            sources: Default::default(),
             project: None,
             view_control: None,
             data_version: 0,
             next_project_refresh: Instant::now(),
+            #[cfg(windows)]
+            next_runtime_refresh: Instant::now(),
             nodes: vec![],
             links: vec![],
             canvas: Canvas::default(),
@@ -148,6 +164,8 @@ impl App {
             tools: Default::default(),
             pi_tool: None,
             selected: None,
+            focused_issue: None,
+            scroll_to_issue: false,
             path: String::new(),
             font,
             opening: false,
@@ -198,13 +216,18 @@ impl App {
         self.project.as_ref().context("请先打开工程")
     }
     fn open(&mut self, path: &Path) -> Result<()> {
-        ensure!(self.job.is_none(), "请等待本轮结束");
+        ensure!(
+            self.job.is_none() && !self.releases.busy(),
+            "请等待本轮结束"
+        );
         if self.project.as_ref().is_none_or(|p| p.root != path) {
             let p = Project::open(path)?;
             self.path = p.root.to_string_lossy().to_string();
             std::fs::write(project::data_dir()?.join("last-project.txt"), &self.path)?;
             self.view_control = pinode::view_control::Server::start(&p.root).ok();
             self.project = Some(p);
+            self.scan = None;
+            self.releases = Default::default();
             self.canvas = Canvas::default();
             self.pinned_parent = None;
             self.pi_tool = None;
@@ -212,6 +235,8 @@ impl App {
             self.title.clear();
             self.prompt.clear();
             self.selected = None;
+            self.tab = Tab::Detail;
+            self.focused_issue = None;
             self.creating_module = false;
             self.decision.clear();
             self.decision_scope = DecisionScope::Task;
@@ -225,6 +250,45 @@ impl App {
         self.last_error = None;
         self.opening = false;
         self.status.clear();
+        if self.nodes.is_empty() && self.scan.is_none() {
+            self.scan_project(false);
+        }
+        Ok(())
+    }
+    fn scan_project(&mut self, extend: bool) {
+        if self.scan.is_some() {
+            return;
+        }
+        let Some(p) = &self.project else { return };
+        let root = p.root.clone();
+        let (tx, rx) = mpsc::channel();
+        self.scan = Some((extend, rx));
+        self.status = "正在读取设计文档和代码，生成工程图…".into();
+        thread::spawn(move || {
+            let _ = tx.send(bootstrap::scan(&root));
+        });
+    }
+    fn poll_scan(&mut self, ctx: &egui::Context) -> Result<()> {
+        let Some((extend, rx)) = &self.scan else {
+            return Ok(());
+        };
+        let extend = *extend;
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return Ok(());
+            }
+            Err(_) => Err(anyhow::anyhow!("扫描已中断，可在工程导航中重试")),
+        };
+        self.scan = None;
+        let graph = result?;
+        let added = bootstrap::apply(self.p()?, &graph, extend)?;
+        self.reload()?;
+        if added.modules > 0 {
+            self.canvas.fit();
+        }
+        self.status = graph.description(&added);
         Ok(())
     }
     fn reload(&mut self) -> Result<()> {
@@ -232,6 +296,8 @@ impl App {
         let version = project.data_version()?;
         let transaction = project.db.unchecked_transaction()?;
         let nodes = project.nodes()?;
+        let sources = bootstrap::reports(project)?;
+        let plan = pinode::cycle::Plan::load(project)?;
         let links = transaction
             .prepare("SELECT src,dst FROM links")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -241,6 +307,9 @@ impl App {
             self.decision == node.decision && self.decision_scope == node.decision_scope
         });
         self.nodes = nodes;
+        self.sources = sources;
+        self.canvas.boards = plan.issue_boards();
+        self.releases.plan = plan;
         self.links = links;
         self.data_version = version;
         self.events = None;
@@ -278,10 +347,17 @@ impl App {
     }
     fn choose(&mut self, id: Option<i64>) {
         self.creating_module = false;
+        self.show_right = id.is_some();
+        self.focused_issue = None;
+        self.scroll_to_issue = false;
+        if self.node(id).is_some_and(|n| n.kind == "Module") {
+            self.tab = Tab::Board;
+        } else if self.tab == Tab::Board {
+            self.tab = Tab::Detail;
+        }
         if self.selected == id {
             return;
         }
-        self.show_right = id.is_some();
         self.selected = id;
         self.decision_scope = self
             .node(id)
@@ -293,13 +369,19 @@ impl App {
         self.detail = None;
         self.link_to = None;
     }
-    fn show_node(&mut self, id: i64) {
+    fn show_node(&mut self, requested: i64) {
+        let owner = self.canvas.boards.owner(requested);
+        let id = owner.unwrap_or(requested);
         let mut parent = self.node(Some(id)).and_then(|n| n.parent);
         while let Some(ancestor) = parent {
             self.canvas.expand(ancestor);
             parent = self.node(parent).and_then(|n| n.parent);
         }
         self.choose(Some(id));
+        if owner.is_some() {
+            self.focused_issue = Some(requested);
+            self.scroll_to_issue = true;
+        }
         self.canvas.reveal(id);
     }
     /// Opens the right sidebar on a turn's execution timeline.
@@ -591,21 +673,45 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            let now = Instant::now();
+            if now >= self.next_runtime_refresh {
+                self.next_runtime_refresh = now + PROJECT_REFRESH_INTERVAL;
+                match pinode::runtime::refresh() {
+                    Ok(true) => self.canvas.relayout(&self.nodes),
+                    Ok(false) => {}
+                    Err(error) => self.last_error = Some(format!("{error:#}")),
+                }
+            }
+            ctx.request_repaint_after(self.next_runtime_refresh.saturating_duration_since(now));
+        }
         let poll = self.poll();
         self.report(poll);
+        let scan = self.poll_scan(ctx);
+        self.report(scan);
+        if self.releases.poll() {
+            let result = self.reload();
+            self.report(result);
+        }
         let refresh = self.refresh_project(ctx);
         self.report(refresh);
         if ctx.input(|i| i.viewport().close_requested()) {
+            if self.releases.busy() {
+                self.closing = true;
+                self.releases.cancel();
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
             if let Some(j) = &self.job {
                 self.closing = true;
                 j.cancel.store(true, Ordering::Relaxed);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
-        if self.closing && self.job.is_none() {
+        if self.closing && self.job.is_none() && !self.releases.busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.job.is_some() {
+        if self.job.is_some() || self.releases.busy() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         #[cfg(windows)]
@@ -636,6 +742,10 @@ impl eframe::App for App {
                 });
         }
         let view_command = self.receive_view_command(ctx);
+        if workspace && self.releases.open {
+            self.release_workspace(ctx);
+            return;
+        }
         if !workspace {
             self.welcome(ctx);
             return;

@@ -23,6 +23,7 @@ fn branches_restore_content_and_only_inherit_selected_history() -> Result<()> {
     repo(dir.path())?;
     let project = Project::open(dir.path())?;
     assert!(Project::open(dir.path()).is_err());
+    project.add(None, "test module")?;
     let module = project.nodes()?.remove(0);
     let task_id = project.add(Some(&module), "Heavy attack")?;
     let task = project
@@ -110,6 +111,7 @@ fn gpt_acp_live() -> Result<()> {
     let sandbox = tempdir()?;
     repo(repo_dir.path())?;
     let project = Project::open(repo_dir.path())?;
+    project.add(None, "test module")?;
     let module = project.nodes()?.remove(0);
     let task_id = project.add(Some(&module), "命中停顿换算")?;
     let task = project

@@ -1,11 +1,9 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Vec2, pos2};
+use pinode::cycle::IssueBoards;
 use pinode::view_control::ViewState;
 use std::collections::{HashMap, HashSet};
 
-const GUTTER: f32 = 36.;
-const ROW_STEP: f32 = CARD.y + 12.;
-const COLUMN_STEP: f32 = CARD.x + GUTTER;
 const MIN_ZOOM: f32 = 0.16;
 const READABLE_ZOOM: f32 = 0.60;
 const MAX_ZOOM: f32 = 1.90;
@@ -17,13 +15,20 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(nodes: &[Node]) -> Self {
+    fn new(nodes: &[Node], boards: &IssueBoards) -> Self {
+        let rules = pinode::runtime::rules(false, 0);
+        let column_step = CARD.x + rules.column_gap;
+        let row_step = CARD.y + rules.row_gap;
         let mut layout = Self {
             children: HashMap::new(),
             rects: vec![Rect::NOTHING; nodes.len()],
         };
         for (index, node) in nodes.iter().enumerate() {
-            layout.children.entry(node.parent).or_default().push(index);
+            if boards.owner(node.id).is_none() {
+                // Older CLI-created branches under an Issue still need a visible parent.
+                let parent = node.parent.map(|id| boards.owner(id).unwrap_or(id));
+                layout.children.entry(parent).or_default().push(index);
+            }
         }
         let roots = layout.children.get(&None).map_or(&[][..], Vec::as_slice);
         let mut occupied = Vec::with_capacity(nodes.len());
@@ -54,15 +59,15 @@ impl Layout {
             push_children(&mut pending, root, 1);
             while let Some((index, depth, new_lane)) = pending.pop() {
                 if new_lane {
-                    next_y += ROW_STEP;
+                    next_y += row_step;
                 }
-                let x = origin.x + COLUMN_STEP * depth as f32;
+                let x = origin.x + column_step * depth as f32;
                 let mut rect = Rect::from_min_size(pos2(x, next_y), CARD);
                 while let Some(block) = occupied
                     .iter()
-                    .find(|block| block.expand(10.).intersects(rect))
+                    .find(|block| block.expand(rules.clearance).intersects(rect))
                 {
-                    next_y = block.bottom() + ROW_STEP - CARD.y;
+                    next_y = block.bottom() + row_step - CARD.y;
                     rect = Rect::from_min_size(pos2(x, next_y), CARD);
                 }
                 layout.rects[index] = rect;
@@ -103,6 +108,7 @@ impl Layout {
 }
 
 pub(super) struct Canvas {
+    pub(super) boards: IssueBoards,
     layout: Layout,
     collapsed: HashSet<i64>,
     viewport: Option<Rect>,
@@ -119,6 +125,7 @@ pub(super) struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Self {
+            boards: IssueBoards::default(),
             layout: Layout::default(),
             collapsed: HashSet::new(),
             viewport: None,
@@ -141,7 +148,9 @@ enum Action {
 
 impl Canvas {
     pub(super) fn relayout(&mut self, nodes: &[Node]) {
-        self.layout = Layout::new(nodes);
+        self.layout = Layout::new(nodes, &self.boards);
+        self.collapsed
+            .retain(|id| self.layout.children.contains_key(&Some(*id)));
     }
 
     pub(super) fn is_dragging_module(&self) -> bool {
@@ -181,12 +190,28 @@ impl Canvas {
         let mut collapsed_ids: Vec<_> = self.collapsed.iter().copied().collect();
         collapsed_ids.sort_unstable();
         ViewState {
+            page: "graph".into(),
+            cards: visible
+                .iter()
+                .filter_map(|&i| {
+                    let area = viewport?;
+                    let r = self
+                        .screen_rect(area.min, self.layout.rects[i])
+                        .translate(-area.min.to_vec2());
+                    Some(pinode::view_control::Card {
+                        id: nodes[i].id,
+                        title: nodes[i].title.clone(),
+                        bounds: [r.left(), r.top(), r.right(), r.bottom()],
+                    })
+                })
+                .collect(),
             selected_id,
             visible_ids: visible.into_iter().map(|index| nodes[index].id).collect(),
             collapsed_ids,
             on_screen_ids,
             zoom: self.zoom,
             pan: self.pan.into(),
+            ..Default::default()
         }
     }
 
@@ -210,6 +235,7 @@ impl Canvas {
         nodes: &mut [Node],
         links: &[(i64, i64)],
         selected: Option<i64>,
+        sources: &HashMap<i64, pinode::bootstrap::Module>,
     ) -> Option<Action> {
         let (viewport, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if self.viewport.is_some_and(|previous| previous != viewport) && self.target.is_none() {
@@ -307,7 +333,8 @@ impl Canvas {
         // and its parent's subtree recedes slightly without looking disabled.
         let focus = selected.and_then(|id| index.get(&id)).map(|&i| {
             let mut set = ancestry.clone();
-            let mut pending = vec![nodes[i].parent.unwrap_or(nodes[i].id)];
+            let parent = nodes[i].parent.unwrap_or(nodes[i].id);
+            let mut pending = vec![self.boards.owner(parent).unwrap_or(parent)];
             while let Some(id) = pending.pop() {
                 set.insert(id);
                 if let Some(children) = self.layout.children.get(&Some(id)) {
@@ -328,10 +355,16 @@ impl Canvas {
             .iter()
             .filter_map(|(from, to)| Some((*index.get(from)?, *index.get(to)?)))
             .collect();
-        draw_connections(&paint, &screen, &dependencies, t.branch, self.zoom);
+        let module = selected
+            .and_then(|id| index.get(&id).copied())
+            .filter(|&i| nodes[i].kind == "Module");
+        draw_connections(&paint, &screen, &dependencies, module, t, self.zoom);
         let mut edges = Vec::new();
         for &i in &visible {
-            if let Some(parent) = nodes[i].parent.and_then(|id| index.get(&id).copied()) {
+            if let Some(parent) = nodes[i]
+                .parent
+                .and_then(|id| index.get(&self.boards.owner(id).unwrap_or(id)).copied())
+            {
                 let a = screen[parent].right_center();
                 let b = screen[i].left_center();
                 if viewport.intersects(Rect::from_two_pos(a, b).expand(4.)) {
@@ -407,11 +440,23 @@ impl Canvas {
                 .iter()
                 .filter(|&&c| nodes[c].kind == "Task")
                 .count();
-            let mut summary = match node.kind.as_str() {
-                "Module" => format!("{count} 个任务"),
-                "Task" if tasks > 0 => format!("{tasks} 个子任务"),
-                _ => format!("{count} 轮"),
-            };
+            let progress = self.boards.progress(node.id);
+            let mut summary = card_summary(node, count, tasks, progress);
+            if count == 0
+                && progress.1 == 0
+                && let Some(source) = sources.get(&node.id)
+            {
+                summary = if source.file_count == 0 {
+                    "来自设计文档".to_string()
+                } else {
+                    let doc = if source.document.is_some() {
+                        "文档 · "
+                    } else {
+                        ""
+                    };
+                    format!("{doc}{} 个源码文件", source.file_count)
+                };
+            }
             if is_collapsed {
                 summary.push_str("，已折叠");
             }
@@ -483,7 +528,11 @@ impl Canvas {
                     kind_name(&node.kind),
                     node.id,
                     node.title,
-                    node.status
+                    if node.kind == "Module" {
+                        &summary
+                    } else {
+                        &node.status
+                    }
                 ));
             }
         }
@@ -570,7 +619,7 @@ impl Canvas {
     fn collapse_branches(&mut self, nodes: &[Node]) {
         self.collapsed = nodes
             .iter()
-            .filter(|n| n.parent.is_none())
+            .filter(|n| n.parent.is_none() && self.layout.children.contains_key(&Some(n.id)))
             .map(|n| n.id)
             .collect();
     }
@@ -689,8 +738,14 @@ impl App {
             |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(title(t, "分支画布", 12.)).on_hover_ui(|ui| {
-                        let [modules, tasks, turns] = ["Module", "Task", "Turn"]
-                            .map(|kind| self.nodes.iter().filter(|n| n.kind == kind).count());
+                        let [modules, tasks, turns] = ["Module", "Task", "Turn"].map(|kind| {
+                            self.nodes
+                                .iter()
+                                .filter(|n| {
+                                    n.kind == kind && self.canvas.boards.owner(n.id).is_none()
+                                })
+                                .count()
+                        });
                         ui.label(format!("{modules} 模块 · {tasks} 任务 · {turns} 轮"));
                         ui.label("双击节点聚焦 · 拖动空白平移 · 滚轮缩放");
                     });
@@ -721,8 +776,13 @@ impl App {
         );
         let action = ui
             .scope_builder(egui::UiBuilder::new().max_rect(graph), |ui| {
-                self.canvas
-                    .draw(ui, &mut self.nodes, &self.links, self.selected)
+                self.canvas.draw(
+                    ui,
+                    &mut self.nodes,
+                    &self.links,
+                    self.selected,
+                    &self.sources,
+                )
             })
             .inner;
         match action {
@@ -805,9 +865,73 @@ impl App {
     }
 }
 
+fn card_summary(node: &Node, count: usize, tasks: usize, (done, total): (usize, usize)) -> String {
+    match node.kind.as_str() {
+        "Module" if total > 0 => format!("Issue · 已交付 {done}/{total}"),
+        "Module" => format!("{count} 个任务"),
+        "Task" if tasks > 0 => format!("{tasks} 个子任务"),
+        _ => format!("{count} 轮"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_card_shows_release_state() {
+        use pinode::cycle::{Plan, Spec, State, Version};
+        let nodes = [
+            node(1, None, 0., 0.),
+            node(2, Some(1), 0., 0.),
+            node(3, Some(1), 0., 0.),
+            node(4, Some(2), 0., 0.),
+        ];
+        let mut plan = Plan {
+            versions: vec![Version {
+                id: 7,
+                node: 1,
+                issue: Some(2),
+                state: State::Reviewing,
+                spec: Spec {
+                    module: "Node 1".into(),
+                    goal: "Node 2".into(),
+                    test: "test".into(),
+                    review: true,
+                },
+                history: vec![],
+                note: String::new(),
+                evidence: String::new(),
+            }],
+        };
+        let mut canvas = Canvas {
+            boards: plan.issue_boards(),
+            ..Default::default()
+        };
+        canvas.relayout(&nodes);
+        assert_eq!(canvas.view_state(&nodes, Some(1)).visible_ids, [1, 3, 4]);
+        assert_eq!(canvas.layout.rects[2].top(), canvas.layout.rects[0].top());
+        assert_eq!(canvas.boards.groups(1)[0].state.label(), "待体验");
+        assert_eq!(
+            card_summary(&nodes[0], 2, 2, canvas.boards.progress(1)),
+            "Issue · 已交付 0/1"
+        );
+        assert_eq!(card_summary(&nodes[2], 2, 0, (0, 0)), "2 轮");
+        canvas.collapse(1);
+        assert_eq!(canvas.view_state(&nodes, None).visible_ids, [1]);
+        canvas.expand(1);
+        plan.versions[0].state = State::Delivered;
+        canvas.boards = plan.issue_boards();
+        canvas.relayout(&nodes);
+        assert_eq!(
+            card_summary(&nodes[0], 2, 2, canvas.boards.progress(1)),
+            "Issue · 已交付 1/1"
+        );
+        assert_eq!(canvas.view_state(&nodes, None).visible_ids, [1, 3, 4]);
+        canvas.relayout(&nodes[..2]);
+        canvas.collapse(1);
+        assert!(canvas.collapsed.is_empty());
+    }
 
     fn node(id: i64, parent: Option<i64>, x: f32, y: f32) -> Node {
         Node {
@@ -839,7 +963,7 @@ mod tests {
             node(7, Some(4), 32., 56.),
             node(8, Some(2), 32., 56.),
         ];
-        let layout = Layout::new(&nodes);
+        let layout = Layout::new(&nodes, &IssueBoards::default());
         assert_eq!(layout.rects[0].min, pos2(32., 56.));
         assert_eq!(layout.rects[1].min, pos2(248., 56.));
         for (i, a) in layout.rects.iter().enumerate() {
@@ -855,6 +979,26 @@ mod tests {
             layout.visible(&nodes, &HashSet::new()),
             [0, 2, 4, 5, 3, 6, 1, 7]
         );
+    }
+
+    #[test]
+    fn vertical_dependencies_render_with_bounded_geometry() {
+        let ctx = egui::Context::default();
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            let cards = [
+                Rect::from_min_size(pos2(32., 56.), CARD),
+                Rect::from_min_size(pos2(32., 164.), CARD),
+            ];
+            draw_connections(
+                &ctx.debug_painter(),
+                &cards,
+                &[(0, 1)],
+                Some(0),
+                theme(ctx),
+                1.,
+            );
+        });
+        assert!((2..32).contains(&frame.shapes.len()));
     }
 
     #[test]
@@ -879,7 +1023,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        canvas.draw(ui, &mut nodes, &[], selected);
+                        canvas.draw(ui, &mut nodes, &[], selected, &HashMap::new());
                     });
                 },
             );
@@ -889,6 +1033,16 @@ mod tests {
         canvas.collapse(1);
         let before = render(&mut canvas, None);
         assert_eq!(before.visible_ids, [1, 3]);
+        assert_eq!(
+            before.cards.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert!(
+            before
+                .cards
+                .iter()
+                .all(|c| c.bounds[2] > c.bounds[0] && c.bounds[3] > c.bounds[1])
+        );
         assert_eq!(before.on_screen_ids, [1]);
         assert_eq!(before.collapsed_ids, [1]);
 
@@ -937,7 +1091,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        canvas.draw(ui, &mut nodes, &[], Some(1));
+                        canvas.draw(ui, &mut nodes, &[], Some(1), &HashMap::new());
                     });
                 },
             );

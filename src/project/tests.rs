@@ -22,6 +22,8 @@ fn gui_and_cli_share_graph_and_recover_only_inactive_owners() -> Result<()> {
     let dir = tempdir()?;
     let head = repo(dir.path())?;
     let gui = Project::open(dir.path())?;
+    assert!(gui.nodes()?.is_empty());
+    gui.add(None, "test module")?;
     let module = gui.nodes()?.remove(0);
     let task = node(&gui, gui.add(Some(&module), "shared task")?)?;
     let (gui_turn, _, _) = gui.start(&task, "gui", "test")?;
@@ -81,6 +83,7 @@ fn recovers_killed_cli_process_while_gui_stays_open() -> Result<()> {
     let dir = tempdir()?;
     repo(dir.path())?;
     let gui = Project::open(dir.path())?;
+    gui.add(None, "test module")?;
     let module = gui.nodes()?.remove(0);
     gui.add(Some(&module), "task")?;
     let mut child = super::command(env::current_exe()?)
@@ -147,6 +150,7 @@ fn concurrent_subtask_and_turn_cannot_both_use_the_same_leaf() -> Result<()> {
     repo(dir.path())?;
     let gui = Project::open(dir.path())?;
     let cli = Project::open_cli(dir.path())?;
+    gui.add(None, "test module")?;
     let module = gui.nodes()?.remove(0);
     let task = node(&gui, gui.add(Some(&module), "shared leaf")?)?;
     let barrier = Barrier::new(2);
@@ -178,6 +182,7 @@ fn captures_exact_context_and_explicit_decisions_by_scope() -> Result<()> {
     let dir = tempdir()?;
     let base = repo(dir.path())?;
     let project = Project::open(dir.path())?;
+    project.add(None, "test module")?;
     let module = project.nodes()?.remove(0);
     let other_module = node(&project, project.add(None, "separate module")?)?;
     let task = node(&project, project.add(Some(&module), "combat")?)?;
@@ -323,6 +328,7 @@ fn failed_provenance_write_leaves_no_turn() -> Result<()> {
     let dir = tempdir()?;
     repo(dir.path())?;
     let project = Project::open(dir.path())?;
+    project.add(None, "test module")?;
     let module = project.nodes()?.remove(0);
     let task = node(&project, project.add(Some(&module), "combat")?)?;
     project.db.execute_batch(
@@ -339,6 +345,7 @@ fn long_branch_keeps_recent_turns_and_adopted_sources_within_context_budget() ->
     let dir = tempdir()?;
     let head = repo(dir.path())?;
     let project = Project::open(dir.path())?;
+    project.add(None, "test module")?;
     let module = project.nodes()?.remove(0);
     project.save_decision(module.id, "module-wide rule", DecisionScope::Module)?;
     let task = node(&project, project.add(Some(&module), "combat")?)?;

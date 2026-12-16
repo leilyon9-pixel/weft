@@ -234,7 +234,10 @@ impl Project {
               turn_id INTEGER NOT NULL REFERENCES nodes(id), source_order INTEGER NOT NULL,
               kind TEXT NOT NULL, node_id INTEGER NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
               PRIMARY KEY(turn_id,source_order));
-            CREATE TABLE IF NOT EXISTS events(node INTEGER REFERENCES nodes(id),body TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS events(node INTEGER REFERENCES nodes(id),body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS module_sources(
+                node INTEGER PRIMARY KEY REFERENCES nodes(id), origin TEXT NOT NULL UNIQUE, report TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS release_plan(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);")?;
         for (column, migration) in [
             (
                 "decision_scope",
@@ -261,10 +264,13 @@ impl Project {
         )?;
         let count: i64 = transaction.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
         let demo = root == data.join("demo-game");
-        if count == 0 {
+        #[cfg(windows)]
+        let _ = crate::runtime::refresh();
+        let rules = crate::runtime::rules(demo, count);
+        if rules.create_module != 0 {
             Self::insert(&transaction, None, "Module", "核心玩法", head, "", "")?;
         }
-        if demo && count <= 1 {
+        if rules.seed_demo_task != 0 {
             let module: i64 = transaction.query_row(
                 "SELECT id FROM nodes WHERE kind='Module' AND parent IS NULL",
                 [],
@@ -377,7 +383,7 @@ impl Project {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
-    fn insert(
+    pub(crate) fn insert(
         db: &Connection,
         parent: Option<i64>,
         kind: &str,
@@ -387,14 +393,35 @@ impl Project {
         context: &str,
     ) -> Result<i64> {
         ensure!(!title.trim().is_empty(), "请填写节点内容");
-        let n: i64 = db.query_row(
-            "SELECT count(*) FROM nodes WHERE parent IS ?1",
-            [parent],
-            |r| r.get(0),
-        )?;
+        let (x, y) = if kind == "Module" {
+            // Use the same free slots for imported and hand-created modules.
+            let mut stmt = db.prepare("SELECT x,y FROM nodes WHERE kind='Module'")?;
+            let occupied = stmt
+                .query_map([], |r| Ok((r.get::<_, f32>(0)?, r.get::<_, f32>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut slot = 0;
+            loop {
+                let x = 32. + (slot % 3) as f32 * 276.;
+                let y = 56. + (slot / 3) as f32 * 108.;
+                slot += 1;
+                if occupied
+                    .iter()
+                    .all(|&(a, b)| (a - x).abs() >= 208. || (b - y).abs() >= 68.)
+                {
+                    break (x, y);
+                }
+            }
+        } else {
+            let n: i64 = db.query_row(
+                "SELECT count(*) FROM nodes WHERE parent IS ?1",
+                [parent],
+                |r| r.get(0),
+            )?;
+            ((32 + (n % 3) * 208) as f32, (56 + (n / 3) * 112) as f32)
+        };
         let status = if kind == "Turn" { "运行中" } else { "" };
         db.execute("INSERT INTO nodes(parent,kind,title,x,y,base,route,status,context) VALUES(?,?,?,?,?,?,?,?,?)",
-            params![parent,kind,title.trim(),32+(n%3)*208,56+(n/3)*112,base,route,status,context])?;
+            params![parent,kind,title.trim(),x,y,base,route,status,context])?;
         Ok(db.last_insert_rowid())
     }
     pub fn add(&self, parent: Option<&Node>, title: &str) -> Result<i64> {
@@ -714,9 +741,32 @@ impl Project {
         Ok((id, base.clone(), input))
     }
     pub fn position(&self, id: i64, x: f32, y: f32) -> Result<()> {
-        self.db
-            .execute("UPDATE nodes SET x=?,y=? WHERE id=?", params![x, y, id])?;
+        // Keep subpixel precision for the f32 layout and wire tessellation.
+        ensure!(
+            x.abs() <= 1_000_000. && y.abs() <= 1_000_000.,
+            "坐标必须在 ±1,000,000 以内"
+        );
+        let count = self.db.execute(
+            "UPDATE nodes SET x=?,y=? WHERE id=? AND kind='Module'",
+            params![x, y, id],
+        )?;
+        ensure!(count == 1, "找不到模块 #{id}");
         Ok(())
+    }
+    pub fn set_dependency(&self, src: i64, dst: i64, linked: bool) -> Result<bool> {
+        ensure!(src != dst, "模块不能依赖自身");
+        let count: usize = self.db.query_row(
+            "SELECT count(*) FROM nodes WHERE id IN (?,?) AND kind='Module'",
+            params![src, dst],
+            |row| row.get(0),
+        )?;
+        ensure!(count == 2, "依赖两端都必须是已有模块");
+        let sql = if linked {
+            "INSERT OR IGNORE INTO links(src,dst) VALUES(?,?)"
+        } else {
+            "DELETE FROM links WHERE src=? AND dst=?"
+        };
+        Ok(self.db.execute(sql, params![src, dst])? != 0)
     }
     pub fn finish(&self, id: i64, result: Result<(String, String)>) -> Result<()> {
         self.finish_ref(id, &result)

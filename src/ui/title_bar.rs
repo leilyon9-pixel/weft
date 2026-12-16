@@ -18,15 +18,33 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.;
                     if workspace
+                        && !self.releases.open
                         && icon_button(ui, icon::SIDEBAR_SIMPLE, "切换工程导航 · Ctrl+B").clicked()
                     {
                         self.toggle_sidebar();
+                    }
+                    if workspace {
+                        let label = if self.releases.open {
+                            "返回工程图"
+                        } else {
+                            "版本计划"
+                        };
+                        if ui
+                            .add_enabled_ui(self.job.is_none() && !self.releases.busy(), |ui| {
+                                button(ui, label, Kind::Secondary)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.releases.open = !self.releases.open;
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         #[cfg(windows)]
                         chrome::controls(ui);
                         ui.add_space(2.);
                         if workspace
+                            && !self.releases.open
                             && icon_button_with(
                                 ui,
                                 icon::SIDEBAR_SIMPLE,
@@ -108,6 +126,7 @@ impl App {
             .on_hover_text(format!("{path}\n点击打开其他工程"))
             .clicked()
             && self.job.is_none()
+            && !self.releases.busy()
         {
             self.opening = true;
         }

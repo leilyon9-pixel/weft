@@ -30,6 +30,32 @@ impl App {
     }
 
     fn sidebar_rows(&mut self, ui: &mut Ui) {
+        let scan_label = if self.scan.is_some() {
+            "读取文档和代码…"
+        } else if self.nodes.is_empty() {
+            "生成初始图"
+        } else {
+            "扫描补全工程图"
+        };
+        if ui
+            .add_enabled_ui(self.scan.is_none() && self.job.is_none(), |ui| {
+                row(
+                    ui,
+                    false,
+                    Lead::Icon(icon::TREE_STRUCTURE),
+                    scan_label,
+                    None,
+                    &[],
+                )
+            })
+            .inner
+            .on_hover_text(
+                "扫描本地设计文档和源码，添加缺少的模块和依赖。保留已有节点、布局和人工约束。",
+            )
+            .clicked()
+        {
+            self.scan_project(true);
+        }
         if row(
             ui,
             false,

@@ -10,6 +10,86 @@ struct Fixture {
     project: Project,
 }
 
+#[test]
+fn preview_is_read_only_and_first_open_initializes_once() -> Result<()> {
+    let fixture = Fixture::new(false)?;
+    let root = fixture.repo.path();
+    fs::write(
+        root.join("design.md"),
+        "| 模块 | 文件 | 用途 |\n| --- | --- | --- |\n| 登录 | `login.ts` | 校验账号 |\n",
+    )?;
+    fs::write(root.join("login.ts"), "import { read } from './store';")?;
+    fs::write(root.join("store.ts"), "export const read = () => 1;")?;
+    let preview = fixture.invoke(&["init", "--preview"], true)?;
+    assert_eq!(preview["graph"]["sources"], 2);
+    assert!(fixture.project.nodes()?.is_empty());
+    assert_eq!(
+        fixture.invoke(&["graph"], true)?["nodes"],
+        serde_json::json!([])
+    );
+    let first = fixture.invoke(&["open"], true)?;
+    assert_eq!(first["added"]["modules"], 2);
+    assert_eq!(first["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(first["links"].as_array().unwrap().len(), 1);
+    assert!(
+        first["sources"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|m| m["title"] == "登录"
+                && m["summary"] == "校验账号"
+                && m["document"] == "design.md:3")
+    );
+    fs::write(root.join("extra.ts"), "export const x = 1;")?;
+    let reopened = fixture.invoke(&["open"], true)?;
+    assert_eq!(reopened["added"]["modules"], 0);
+    assert_eq!(first["nodes"], reopened["nodes"]);
+    assert_eq!(
+        first["sources"],
+        fixture.invoke(&["graph"], true)?["sources"]
+    );
+    let scan = fixture.invoke(&["init"], true)?;
+    assert_eq!(scan["added"]["modules"], 1);
+    assert_eq!(scan["added"]["links"], 0);
+    Ok(())
+}
+
+#[test]
+fn agents_edit_module_layout_and_links_without_a_window() -> Result<()> {
+    let f = Fixture::new(false)?;
+    let a = id(&f.invoke(&["module", "商店"], true)?)?;
+    let b = id(&f.invoke(&["module", "背包"], true)?)?;
+    let child = id(&f.invoke(&["task", &a, "结算"], true)?)?;
+    assert_eq!(
+        f.invoke(&["board", &a], true)?["groups"],
+        serde_json::json!([])
+    );
+    assert!(f.invoke(&["board", &child], false)?["error"].is_string());
+    assert_eq!(f.invoke(&["link", &a, &b], true)?["changed"], true);
+    assert_eq!(f.invoke(&["link", &a, &b], true)?["changed"], false);
+    assert_eq!(
+        f.invoke(&["graph"], true)?["links"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    f.invoke(&["move", &a, "-40.5", "230"], true)?;
+    assert_eq!(f.invoke(&["show", &a], true)?["x"], -40.5);
+    for args in [
+        vec!["link", &a, &a],
+        vec!["link", &a, &child],
+        vec!["move", &child, "3", "4"],
+        vec!["move", &b, "NaN", "4"],
+    ] {
+        assert!(f.invoke(&args, false)?["error"].is_string());
+    }
+    assert_eq!(f.invoke(&["unlink", &a, &b], true)?["changed"], true);
+    assert_eq!(f.invoke(&["unlink", &a, &b], true)?["changed"], false);
+    assert_eq!(f.invoke(&["graph"], true)?["links"], serde_json::json!([]));
+    Ok(())
+}
+
 impl Fixture {
     fn new(rust: bool) -> Result<Self> {
         let repo = tempfile::tempdir()?;

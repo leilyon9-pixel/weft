@@ -18,8 +18,24 @@ const HELP: &str = "PiNode 命令行
 
 用法  pinode-cli [--project PATH] [--json] COMMAND
 
+版本计划 · 使用当前工作目录
+  loop status                      查看版本、Issue 及验收进度
+  loop add MODULE GOAL TEST [review]  按顺序添加一个可验收目标
+  loop check                       检查当前目标，通过后继续
+  loop patch ID FILE               应用此 Issue 的本地补丁并复验
+  loop pi ID                       用 Pi 修改当前工程并复验
+  loop confirm ID                  体验通过并继续
+  loop correct ID TEST             更正未建单版本的测试名
+  loop defer ID REASON             后移当前版本并记录原因
+
 工程图
-  graph                          查看节点及模块连接
+  open                           无窗口打开工程，仅在空图时初始化，返回工程图
+  init [--preview]               从设计文档和源码补全工程图，--preview 只预览
+  graph                          读取现有节点、依赖和建图依据
+  board ID                       按状态查看模块的 Issue 看板
+  move ID X Y                    设置模块在画布中的坐标
+  link SRC DST                   添加依赖，SRC 使用 DST
+  unlink SRC DST                 移除依赖
   show ID                        查看节点、执行记录和产物
   context ID                     查看该轮实际收到的上下文和来源
   diff FROM TO                   比较两节点对应的 Git 版本
@@ -38,7 +54,7 @@ const HELP: &str = "PiNode 命令行
 
 已打开的桌面窗口
   view                           查看窗口选择及画布状态
-  focus ID                       定位节点
+  focus ID                       定位节点，Issue 在所属模块看板中高亮
   fit                            将可见节点调整至画布中
   expand ID                      展开节点
   collapse ID                    折叠节点
@@ -212,12 +228,15 @@ fn node_label(node: &Node) -> String {
 }
 
 fn graph(project: &Project) -> Result<Output> {
+    let tx = project.db.unchecked_transaction()?;
     let nodes = project.nodes()?;
+    let sources = pinode::bootstrap::reports(project)?;
     let links: Vec<(i64, i64)> = project
         .db
         .prepare("SELECT src,dst FROM links ORDER BY src,dst")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    tx.commit()?;
     let mut text = format!("{}\n", project.root.display());
     for node in &nodes {
         text.push_str(&node_label(node));
@@ -229,6 +248,7 @@ fn graph(project: &Project) -> Result<Output> {
     Ok(Output::new(
         json!({
             "project": project.root, "nodes": nodes.iter().map(node_data).collect::<Vec<_>>(),
+            "sources": sources,
             "links": links.iter().map(|(src, dst)| json!({"src":src,"dst":dst})).collect::<Vec<_>>(),
         }),
         text,
@@ -246,6 +266,17 @@ fn turn_events(project: &Project, id: i64) -> Result<Vec<String>> {
 fn show(project: &Project, node: &Node) -> Result<Output> {
     let mut data = node_data(node);
     let mut lines = vec![node_label(node), format!("基准 {}", node.base)];
+    if let Some(m) = pinode::bootstrap::reports(project)?.get(&node.id) {
+        data["source"] = json!(m);
+        lines.push(m.summary.clone());
+        lines.extend(m.document.iter().cloned());
+        lines.extend(m.files.iter().cloned());
+        lines.extend(
+            m.dependencies
+                .iter()
+                .map(|(title, e)| format!("引用 {title} · {e}")),
+        );
+    }
     if !node.snapshot.is_empty() {
         lines.push(format!("快照 {}", node.snapshot));
     }
@@ -497,6 +528,64 @@ fn run_turn(
     Ok(output)
 }
 
+fn release_command(p: &Project, args: &[OsString], json_mode: bool) -> Result<Output> {
+    use pinode::cycle::{Action, Plan, Spec, State, dispatch};
+    let fields = args.iter().map(|s| utf8(s)).collect::<Result<Vec<_>>>()?;
+    let action = match fields.as_slice() {
+        [] | ["status"] => None,
+        ["add", module, goal, test] | ["add", module, goal, test, "review"] => {
+            Some(Action::Add(Spec {
+                module: module.to_string(),
+                goal: goal.to_string(),
+                test: test.to_string(),
+                review: fields.len() == 5,
+            }))
+        }
+        ["check"] => Some(Action::Check),
+        ["pi", id] => Some(Action::Pi(id.parse()?)),
+        ["patch", id, file] => Some(Action::Patch(id.parse()?, PathBuf::from(file))),
+        ["confirm", id] => Some(Action::Confirm(id.parse()?)),
+        ["correct", id, test] => Some(Action::Correct(id.parse()?, test.to_string())),
+        ["defer", id, reason] => Some(Action::Defer(id.parse()?, reason.to_string())),
+        _ => bail!("请查看 pinode-cli --help 中的 loop 用法"),
+    };
+    let checking = matches!(
+        action,
+        Some(Action::Check | Action::Pi(_) | Action::Patch(..) | Action::Confirm(_))
+    );
+    let plan = if let Some(a) = action {
+        let (tx, rx) = mpsc::channel::<String>();
+        let logger = std::thread::spawn(move || {
+            for msg in rx {
+                if !json_mode {
+                    eprintln!("{msg}");
+                }
+            }
+        });
+        let result = dispatch(p, a, Arc::new(AtomicBool::new(false)), &tx);
+        drop(tx);
+        let _ = logger.join();
+        result?
+    } else {
+        Plan::load(p)?
+    };
+    let mut out = Output::new(json!(&plan), plan.summary());
+    if let Some(v) = plan.current() {
+        if let Some(r) = v.history.last() {
+            out.text.push_str(&format!("\n{}\n{}", r.event, r.body));
+        }
+        if checking
+            && matches!(
+                v.state,
+                State::Blocked | State::NeedsChange | State::Interrupted
+            )
+        {
+            out.success = false;
+        }
+    }
+    Ok(out)
+}
+
 fn execute(args: &Args) -> Result<Output> {
     let Some((name, command_args)) = args.command.split_first() else {
         return Ok(Output::new(json!({"help": HELP}), HELP.into()));
@@ -515,6 +604,43 @@ fn execute(args: &Args) -> Result<Output> {
     let name = utf8(name)?;
     let explicit = args.project.as_deref();
     match name {
+        "init" => {
+            use pinode::bootstrap;
+            let preview = command_args == [OsStr::new("--preview")];
+            ensure!(preview || command_args.is_empty(), "用法：init [--preview]");
+            let dir = project_dir(explicit)?;
+            let root = PathBuf::from(project::git(&dir, &["rev-parse", "--show-toplevel"])?);
+            let scan = bootstrap::scan(&root)?;
+            let mut text = String::new();
+            let mut result = json!({"preview":preview,"graph":scan});
+            if !preview {
+                let added = bootstrap::apply(&Project::open_cli(&root)?, &scan, true)?;
+                text.push_str(&scan.description(&added));
+                text.push('\n');
+                result["added"] = json!(added);
+            } else {
+                text.push_str(&format!(
+                    "预览 · {} 份文档 · {} 个源码文件 · {} 个模块\n",
+                    scan.documents,
+                    scan.sources,
+                    scan.modules.len()
+                ));
+            }
+            for m in &scan.modules {
+                text.push_str(&format!("{} · {}\n", m.title, m.summary));
+                for (title, e) in &m.dependencies {
+                    text.push_str(&format!("  → {title} · {e}\n"));
+                }
+            }
+            return Ok(Output::new(result, text));
+        }
+        "loop" => {
+            return release_command(
+                &Project::open_cli(&project_dir(explicit)?)?,
+                command_args,
+                args.json,
+            );
+        }
         "status" | "login" => {
             let (positional, [route]) = parse_command_args(command_args, ["--route"])?;
             let [] = exact(positional, &format!("{name} [--route ROUTE]"))?;
@@ -552,7 +678,9 @@ fn execute(args: &Args) -> Result<Output> {
             let state = view_control::request(&project_dir(explicit)?, command)?;
             let data = serde_json::to_value(&state)?;
             let text = format!(
-                "选中 {}\n可见 {:?}\n在屏幕内 {:?}\n已折叠 {:?}\n缩放 {:.0}%\n平移 {:?}",
+                "页面 {} · {}\n选中 {}\n可见 {:?}\n在屏幕内 {:?}\n已折叠 {:?}\n缩放 {:.0}%\n平移 {:?}",
+                state.page,
+                state.status,
                 state
                     .selected_id
                     .map_or_else(|| "无".into(), |id| format!("#{id}")),
@@ -564,16 +692,73 @@ fn execute(args: &Args) -> Result<Output> {
             );
             return Ok(Output::new(data, text));
         }
-        "graph" | "show" | "context" | "diff" | "module" | "task" | "adopt" | "run" | "test"
-        | "web" | "mcp" | "blender" => {}
+        "open" | "graph" | "board" | "link" | "unlink" | "move" | "show" | "context" | "diff"
+        | "module" | "task" | "adopt" | "run" | "test" | "web" | "mcp" | "blender" => {}
         _ => bail!("未知命令 {name}，请查阅 pinode-cli --help"),
     }
 
     let project = Project::open_cli(&project_dir(explicit)?)?;
     match name {
-        "graph" => {
-            let [] = positionals(command_args, "graph")?;
-            graph(&project)
+        "board" => {
+            let [id] = positionals(command_args, "board ID")?;
+            let module = find_node(&project, node_id(id)?)?;
+            ensure!(module.kind == "Module", "请指定模块 ID");
+            let boards = pinode::cycle::Plan::load(&project)?.issue_boards();
+            let groups = boards.groups(module.id);
+            let (delivered, total) = boards.progress(module.id);
+            let mut text = format!("{} · Issue 已交付 {delivered}/{total}", module.title);
+            for group in groups {
+                text.push_str(&format!(
+                    "\n{} · {}",
+                    group.state.label(),
+                    group.issues.len()
+                ));
+                for issue in &group.issues {
+                    text.push_str(&format!(
+                        "\n  #{}  V{}  {}",
+                        issue.id, issue.version, issue.title
+                    ));
+                }
+            }
+            Ok(Output::new(
+                json!({
+                    "module_id": module.id, "title": module.title, "delivered": delivered,
+                    "total": total, "groups": groups,
+                }),
+                text,
+            ))
+        }
+        "open" | "graph" => {
+            let [] = positionals(command_args, name)?;
+            if name == "graph" {
+                return graph(&project);
+            }
+            let added = pinode::bootstrap::initialize(&project)?;
+            let mut output = graph(&project)?;
+            output.json["added"] = json!(added);
+            Ok(output)
+        }
+        "link" | "unlink" => {
+            let [src, dst] = positionals(command_args, &format!("{name} SRC DST"))?;
+            let (src, dst) = (node_id(src)?, node_id(dst)?);
+            let linked = name == "link";
+            let changed = project.set_dependency(src, dst, linked)?;
+            let action = if linked { "依赖" } else { "不依赖" };
+            Ok(Output::new(
+                json!({"src":src,"dst":dst,"linked":linked,"changed":changed}),
+                format!("#{src} {action} #{dst}"),
+            ))
+        }
+        "move" => {
+            let [id, x, y] = positionals(command_args, "move ID X Y")?;
+            let id = node_id(id)?;
+            let x = utf8(x)?.parse().context("无效的 X 坐标")?;
+            let y = utf8(y)?.parse().context("无效的 Y 坐标")?;
+            project.position(id, x, y)?;
+            Ok(Output::new(
+                json!({"id":id,"x":x,"y":y}),
+                format!("#{id} → ({x}, {y})"),
+            ))
         }
         "show" | "context" => {
             let [id] = positionals(command_args, &format!("{name} ID"))?;

@@ -27,8 +27,25 @@ pub enum Command {
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub id: i64,
+    pub title: String,
+    /// Screen-space bounds in logical points, relative to the canvas viewport.
+    pub bounds: [f32; 4],
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ViewState {
+    pub page: String,
+    pub scanning: bool,
+    pub status: String,
+    pub cards: Vec<Card>,
+    pub links: Vec<(i64, i64)>,
+    pub selected_source: Option<crate::bootstrap::Module>,
     pub selected_id: Option<i64>,
+    pub issue_board: Option<Vec<crate::cycle::IssueGroup>>,
+    pub focused_issue: Option<i64>,
     pub visible_ids: Vec<i64>,
     pub collapsed_ids: Vec<i64>,
     pub on_screen_ids: Vec<i64>,
@@ -242,8 +259,10 @@ mod tests {
                 visible_ids: vec![1, 12],
                 collapsed_ids: vec![],
                 on_screen_ids: vec![12],
+                page: "graph".into(),
                 zoom: 0.67,
                 pan: [10., -40.],
+                ..Default::default()
             };
             let expected = serde_json::to_value(&state).unwrap();
             pending.reply(Ok(state));

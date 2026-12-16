@@ -24,3 +24,16 @@ rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+
+[workspace]
+members = ["runtime"]
+default-members = [".", "runtime"]
+
+[dependencies.pinode-runtime]
+path = "runtime"
+
+[target.'cfg(windows)'.dependencies.libloading]
+version = "0.8"
+
+[target.'cfg(windows)'.dependencies.tempfile]
+version = "3"
