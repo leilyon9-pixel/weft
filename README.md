@@ -67,7 +67,6 @@ $cli = './target/release/pinode-cli.exe'
 
 ## 每轮工具
 
-- 「网页读取 · HTTP」保存正文和页面来源。
 - 「MCP 工具 · 本地 stdio」使用指定的服务程序。填写工具名称和 JSON 参数即可调用，留空工具名称可查看服务提供的工具。
 - 「Blender · 导出 GLB」读取本轮工作副本内的 `.blend`，导出 `.glb`，并在执行轮次中显示生成的预览和产物。
 
@@ -150,6 +149,6 @@ $cli = 'target/release/pinode-cli.exe'
 
 示例里的编号以各条命令返回的实际节点 ID 为准。`run` 从叶子任务或已完成轮次派生，默认使用 Pi 的 ChatGPT 订阅。其他执行器使用 `--route pi|claude|gemini|antigravity`，其中自选 Pi 模型还需传 `--model PROVIDER/MODEL`。`adopt` 支持 `task` 和 `module` 两种范围。`show` 会列出本轮的工作副本、执行事件及工具产物。
 
-直接执行工具可用 `web PARENT URL`、`mcp PARENT PROGRAM [--args JSON] [--tool NAME] [--input JSON]` 或 `blender PARENT SOURCE OUTPUT [--program PATH]`。MCP 的启动参数是 JSON 字符串数组，工具参数是 JSON 对象，省略工具名则列出可用工具。Blender 的源文件和导出文件使用相对工作副本的路径。
+直接执行工具可用 `mcp PARENT PROGRAM [--args JSON] [--tool NAME] [--input JSON]` 或 `blender PARENT SOURCE OUTPUT [--program PATH]`。MCP 的启动参数是 JSON 字符串数组，工具参数是 JSON 对象，省略工具名则列出可用工具。Blender 的源文件和导出文件使用相对工作副本的路径。
 
 桌面已打开同一工程时，`view` 查看画布状态，`focus ID` 选中并定位节点，`expand ID` 和 `collapse ID` 控制子节点显示，`fit` 把可见节点调整至画布中。

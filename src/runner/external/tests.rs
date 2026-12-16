@@ -1,10 +1,6 @@
 use super::*;
-use std::{
-    io::{BufRead, BufReader},
-    net::{TcpListener, TcpStream},
-    sync::mpsc,
-    thread,
-};
+use crate::project::command;
+use std::{sync::mpsc, time::Duration};
 
 fn new_turn() -> Result<(tempfile::TempDir, PathBuf)> {
     let root = tempfile::tempdir()?;
@@ -15,72 +11,6 @@ fn new_turn() -> Result<(tempfile::TempDir, PathBuf)> {
 
 fn empty_cancel() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
-}
-
-fn http_request(listener: &TcpListener) -> Result<TcpStream> {
-    listener.set_nonblocking(true)?;
-    let started = std::time::Instant::now();
-    loop {
-        match listener.accept() {
-            Ok((socket, _)) => {
-                socket.set_nonblocking(false)?;
-                socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-                let mut request = BufReader::new(&socket);
-                loop {
-                    let mut line = String::new();
-                    if request.read_line(&mut line)? == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                return Ok(socket);
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    && started.elapsed() < Duration::from_secs(5) =>
-            {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-#[test]
-fn web_turn_records_redirect_and_readable_text() -> Result<()> {
-    let (_root, worktree) = new_turn()?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let origin = format!("http://{}", listener.local_addr()?);
-    let server = thread::spawn(move || -> Result<()> {
-        http_request(&listener)?.write_all(b"HTTP/1.1 302 Found\r\nLocation: /article\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
-        let html = "<html><head><script>bad_content()</script></head><body><h1>Drop &amp; roll</h1><p>6 frames</p></body></html>";
-        write!(
-            http_request(&listener)?,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-            html.len()
-        )?;
-        Ok(())
-    });
-    assert!(Invocation::web("file:///C:/secret.txt").is_err());
-    assert!(Invocation::web("https://user:secret@example.com/").is_err());
-    let (live, _) = mpsc::channel();
-    let reply = Invocation::web(&format!("{origin}/start"))?.run(&worktree, empty_cancel(), &live);
-    server.join().unwrap()?;
-    assert!(reply?.contains("6 frames"));
-    let records = records(&worktree)?;
-    assert_eq!(records.len(), 1);
-    let (dir, result) = &records[0];
-    assert!(result.ok);
-    assert!(
-        result
-            .provenance
-            .iter()
-            .any(|(label, value)| label == "实际网址" && value == &format!("{origin}/article"))
-    );
-    let text = fs::read_to_string(result.files[0].resolve(&worktree, dir)?)?;
-    assert!(text.contains("Drop & roll"), "{text}");
-    assert!(!text.contains("bad_content"), "{text}");
-    assert_eq!(fs::read_dir(&worktree)?.count(), 0);
-    Ok(())
 }
 
 #[test]

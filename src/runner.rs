@@ -27,20 +27,18 @@ pub enum Route {
     Pi,
     Claude,
     Gemini,
-    WebRead,
     Mcp,
     Blender,
     RustTests,
     Manual,
 }
 impl Route {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 9] = [
         Self::PiChatGpt,
         Self::Antigravity,
         Self::Pi,
         Self::Claude,
         Self::Gemini,
-        Self::WebRead,
         Self::Mcp,
         Self::Blender,
         Self::RustTests,
@@ -50,7 +48,7 @@ impl Route {
         Self::ALL.into_iter()
     }
     pub fn is_external(self) -> bool {
-        matches!(self, Self::WebRead | Self::Mcp | Self::Blender)
+        matches!(self, Self::Mcp | Self::Blender)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -59,7 +57,6 @@ impl Route {
             Self::Pi => "Pi · 自选模型",
             Self::Claude => "Claude Code · Claude 订阅",
             Self::Gemini => "Gemini CLI · API key",
-            Self::WebRead => "网页读取 · HTTP",
             Self::Mcp => "MCP 工具 · 本地 stdio",
             Self::Blender => "Blender · 导出 GLB",
             Self::RustTests => "运行 Rust 测试 · 本地",
@@ -429,7 +426,7 @@ pub fn execute(
         Route::Gemini => gemini(dir, prompt, cancel, live),
         Route::RustTests => rust_tests(dir, cancel),
         Route::Manual => Err(anyhow!("手动编辑须从工作副本保存")),
-        Route::WebRead | Route::Mcp | Route::Blender => Err(anyhow!("请先填写外部工具参数")),
+        Route::Mcp | Route::Blender => Err(anyhow!("请先填写外部工具参数")),
     }
 }
 

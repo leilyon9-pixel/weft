@@ -46,7 +46,6 @@ const HELP: &str = "PiNode 命令行
 执行
   run PARENT PROMPT [--route ROUTE] [--model PROVIDER/MODEL]
   test PARENT                    在独立工作副本中运行 cargo test
-  web PARENT URL                 读取网页
   mcp PARENT PROGRAM [--args JSON] [--tool NAME] [--input JSON]
   blender PARENT SOURCE OUTPUT [--program PATH]
   status [--route ROUTE]          查看执行器连接状态
@@ -693,7 +692,7 @@ fn execute(args: &Args) -> Result<Output> {
             return Ok(Output::new(data, text));
         }
         "open" | "graph" | "board" | "link" | "unlink" | "move" | "show" | "context" | "diff"
-        | "module" | "task" | "adopt" | "run" | "test" | "web" | "mcp" | "blender" => {}
+        | "module" | "task" | "adopt" | "run" | "test" | "mcp" | "blender" => {}
         _ => bail!("未知命令 {name}，请查阅 pinode-cli --help"),
     }
 
@@ -860,7 +859,7 @@ fn execute(args: &Args) -> Result<Output> {
                 args.json,
             )
         }
-        "web" | "mcp" | "blender" => {
+        "mcp" | "blender" => {
             let (parent, route, tool) = tool_invocation(name, command_args)?;
             run_turn(
                 &project,
@@ -878,14 +877,6 @@ fn execute(args: &Args) -> Result<Output> {
 
 fn tool_invocation(name: &str, args: &[OsString]) -> Result<(i64, Route, Invocation)> {
     match name {
-        "web" => {
-            let [parent, url] = positionals(args, "web PARENT URL")?;
-            Ok((
-                node_id(parent)?,
-                Route::WebRead,
-                Invocation::web(utf8(url)?)?,
-            ))
-        }
         "mcp" => {
             let (positional, [args, name, input]) =
                 parse_command_args(args, ["--args", "--tool", "--input"])?;

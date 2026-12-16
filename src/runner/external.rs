@@ -4,25 +4,19 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-use crate::project::command;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool, mpsc::Sender},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
-use url::Url;
 
 const DATA_LIMIT: usize = 1024 * 1024;
 
 pub enum Invocation {
-    WebRead {
-        url: Url,
-    },
     Mcp {
         program: String,
         args: Vec<String>,
@@ -161,15 +155,8 @@ fn verify_directory(path: &Path) -> Result<()> {
 }
 
 impl Invocation {
-    pub fn web(url: &str) -> Result<Self> {
-        let url = Url::parse(url.trim()).context("请填写完整的网页地址")?;
-        validate_url(&url)?;
-        Ok(Self::WebRead { url })
-    }
-
     pub fn title(&self) -> String {
         match self {
-            Self::WebRead { url } => format!("读取网页 {}", short(url.as_str(), 220)),
             Self::Mcp {
                 name: Some(name), ..
             } => format!("调用 MCP 工具 {name}"),
@@ -210,7 +197,6 @@ impl Invocation {
         };
         let _ = live.send(title);
         let result = match self {
-            Self::WebRead { url } => web_read(worktree, results, &url, &cancel, &mut record),
             Self::Mcp {
                 program,
                 args,
@@ -260,103 +246,6 @@ fn short(text: &str, size: usize) -> String {
     } else {
         excerpt
     }
-}
-
-fn validate_url(url: &Url) -> Result<()> {
-    ensure!(
-        matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
-        "仅支持 HTTP 和 HTTPS 网页"
-    );
-    ensure!(
-        url.username().is_empty() && url.password().is_none(),
-        "地址中不能包含登录凭据"
-    );
-    ensure!(url.as_str().len() <= 4096, "网页地址过长");
-    Ok(())
-}
-
-fn web_read(
-    worktree: &Path,
-    results: &Path,
-    url: &Url,
-    cancel: &AtomicBool,
-    record: &mut Record,
-) -> Result<String> {
-    validate_url(url)?;
-    record.source("请求网址", url.as_str());
-    let body = tempfile::NamedTempFile::new_in(results)?.into_temp_path();
-    let mut curl = command(if cfg!(windows) { "curl.exe" } else { "curl" });
-    curl.args([
-        "-q",
-        "--silent",
-        "--show-error",
-        "--fail",
-        "--globoff",
-        "--location",
-        "--max-redirs",
-        "5",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--connect-timeout",
-        "12",
-        "--max-time",
-        "25",
-        "--max-filesize",
-        "1048576",
-        "--write-out",
-        "%{http_code}\n%{url_effective}\n%{content_type}",
-        "--output",
-    ])
-    .arg(body.as_os_str())
-    .arg("--url")
-    .arg(url.as_str());
-    let metadata = process::run(curl, worktree, cancel, Duration::from_secs(30))?;
-    let metadata = String::from_utf8(metadata)?;
-    let mut fields = metadata.lines();
-    let status = fields.next().unwrap_or_default();
-    let location = fields.next().unwrap_or_default();
-    let kind = fields.next().unwrap_or_default();
-    let effective_url = Url::parse(location).context("网页读取未返回实际地址")?;
-    validate_url(&effective_url)?;
-    record.source("实际网址", effective_url.as_str());
-    record.source("HTTP 状态", status);
-    if !kind.is_empty() {
-        record.source("内容类型", kind);
-    }
-    let bytes = process::read_limit(fs::File::open(&body)?, DATA_LIMIT)?;
-    let mime = kind
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let text = match mime.as_str() {
-        "text/html" | "application/xhtml+xml" => {
-            html2text::from_read(bytes.as_slice(), 100).context("提取网页正文失败")?
-        }
-        "" | "application/json" | "application/xml" | "application/javascript" => {
-            String::from_utf8(bytes).context("页面未使用 UTF-8 文本编码")?
-        }
-        _ if mime.starts_with("text/") || mime.ends_with("+json") || mime.ends_with("+xml") => {
-            String::from_utf8(bytes).context("页面未使用 UTF-8 文本编码")?
-        }
-        _ => bail!("此网址返回 {kind}，网页读取支持文本页面"),
-    };
-    let text = if text.len() > DATA_LIMIT {
-        short(&text, DATA_LIMIT / 4)
-    } else {
-        text
-    };
-    let mut file = tempfile::NamedTempFile::new_in(results)?;
-    file.write_all(text.as_bytes())?;
-    file.persist_noclobber(results.join("web.txt"))?;
-    record.add_file("网页正文", "web.txt", false);
-    Ok(format!(
-        "HTTP {status} · {effective_url}\n\n网页正文摘录\n{}",
-        short(&text, 1400)
-    ))
 }
 
 fn save_json(results: &Path, name: &str, body: &Value) -> Result<()> {

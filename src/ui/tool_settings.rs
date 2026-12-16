@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 pub(super) struct ToolSettings {
-    web_url: String,
     mcp_program: String,
     mcp_args: String,
     mcp_tool: String,
@@ -24,7 +23,6 @@ pub(super) struct ToolSettings {
 impl Default for ToolSettings {
     fn default() -> Self {
         Self {
-            web_url: String::new(),
             mcp_program: String::new(),
             mcp_args: "[]".into(),
             mcp_tool: String::new(),
@@ -39,10 +37,6 @@ impl Default for ToolSettings {
 impl ToolSettings {
     pub(super) fn draw(&mut self, ui: &mut Ui, route: Route) {
         match route {
-            Route::WebRead => {
-                field(ui, "网页地址", &mut self.web_url, "https://example.com/");
-                ui.small("读取网页正文并保存来源。");
-            }
             Route::Mcp => {
                 field(
                     ui,
@@ -96,7 +90,6 @@ impl ToolSettings {
 
     pub(super) fn invocation(&self, route: Route) -> Result<Invocation> {
         match route {
-            Route::WebRead => Invocation::web(&self.web_url),
             Route::Mcp => {
                 let program = self.mcp_program.trim();
                 ensure!(!program.is_empty(), "请填写 MCP 服务程序");
