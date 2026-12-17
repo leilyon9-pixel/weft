@@ -141,12 +141,12 @@ impl Lab {
     }
 
     /// Starts a run in the background and returns once its first node is busy.
-    fn start_slow(&self, run: &str) -> Result<Child> {
+    fn start_slow(&self, run: &str, activity: &str) -> Result<Child> {
         let child = self.command(&START).stdout(Stdio::null()).spawn()?;
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(20) {
             if let Ok(shown) = self.invoke(&["show", run], 0)
-                && shown["nodes"][0]["latest"]["activity"] == "slow"
+                && shown["nodes"][0]["latest"]["activity"] == activity
             {
                 return Ok(child);
             }
@@ -634,7 +634,7 @@ fn killed_and_stopped_runs_end_their_processes_and_can_continue() -> Result<()> 
     ]))?;
     let late = lab.path("late.txt");
 
-    let mut child = lab.start_slow("1")?;
+    let mut child = lab.start_slow("1", "slow")?;
     lab.invoke(&START, 1)?;
     child.kill()?;
     child.wait()?;
@@ -642,7 +642,7 @@ fn killed_and_stopped_runs_end_their_processes_and_can_continue() -> Result<()> 
     assert_eq!(runs["runs"][0]["status"], "等待");
     assert_eq!(runs["runs"][0]["wait"], "中断");
 
-    let mut child = lab.start_slow("2")?;
+    let mut child = lab.start_slow("2", "slow")?;
     lab.invoke(&["stop", "2"], 0)?;
     assert_eq!(child.wait()?.code(), Some(1));
     assert_eq!(lab.invoke(&["show", "2"], 0)?["run"]["status"], "已停止");
@@ -655,6 +655,24 @@ fn killed_and_stopped_runs_end_their_processes_and_can_continue() -> Result<()> 
         assert_eq!(run["nodes"][1]["latest"]["attempt"], 1);
     }
     assert!(late.exists());
+    Ok(())
+}
+
+#[test]
+fn stopping_a_run_ends_the_command_its_worker_is_running() -> Result<()> {
+    let mut node = supervised();
+    node["commands"] = json!(["slow"]);
+    let lab = Lab::new(json!([node]))?;
+    lab.script([
+        Reply::Call("dispatch", json!({"task": "慢慢做", "commands": ["slow"]})),
+        Reply::Call("run_command", json!({"name": "slow"})),
+    ]);
+    let mut child = lab.start_slow("1", "工人 1 · run_command slow")?;
+    lab.invoke(&["stop", "1"], 0)?;
+    assert_eq!(child.wait()?.code(), Some(1));
+    assert_eq!(lab.invoke(&["show", "1"], 0)?["run"]["status"], "已停止");
+    thread::sleep(Duration::from_secs(4));
+    assert!(!lab.path("late.txt").exists(), "工人的命令还在运行");
     Ok(())
 }
 
