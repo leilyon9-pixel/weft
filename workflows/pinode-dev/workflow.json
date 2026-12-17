@@ -41,6 +41,7 @@
       "id": "implement",
       "title": "实现",
       "kind": "agent",
+      "agent": { "executor": "pi", "model": "anthropic/claude-sonnet-5-5", "effort": "medium" },
       "reads": ["run.requirement", "plan.plan", "approve.comment"],
       "files": ["AGENTS.md", "docs/architecture.md"],
       "writes": true,
