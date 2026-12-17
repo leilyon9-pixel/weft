@@ -100,23 +100,37 @@ pub fn run(args: &[OsString]) -> Result<Output> {
         }
         Some("list") => {
             let [] = positionals(rest, "flow list")?;
-            let runs = Flow::open()?.runs()?;
+            let flow = Flow::open()?;
             let mut text = String::new();
-            for run in &runs {
+            let mut items = Vec::new();
+            for run in flow.runs()? {
+                let total = flow::total(&flow.steps(run.id)?);
                 let _ = writeln!(
                     text,
-                    "#{} {} · {} · {} · {}",
+                    "#{} {} · {} · {} · {} · 用量 {} · 费用 ${:.4}",
                     run.id,
-                    state(run),
+                    state(&run),
                     run.name,
                     run.requirement,
-                    run.updated
+                    run.updated,
+                    grouped(total.tokens()),
+                    total.cost
                 );
+                let mut item = serde_json::to_value(&run)?;
+                item["usage"] = json!({
+                    "input": total.input,
+                    "output": total.output,
+                    "cache_read": total.cache_read,
+                    "cache_write": total.cache_write,
+                    "total": total.tokens(),
+                });
+                item["cost"] = json!(total.cost);
+                items.push(item);
             }
-            if runs.is_empty() {
+            if items.is_empty() {
                 text.push_str("还没有运行");
             }
-            Ok(Output::new(json!({"runs": runs}), text))
+            Ok(Output::new(json!({"runs": items}), text))
         }
         Some("show") => {
             let flow = Flow::open()?;
@@ -193,6 +207,19 @@ fn state(run: &flow::Run) -> String {
         Some(wait) => format!("{}（{}）", run.status.as_str(), wait.as_str()),
         None => run.status.as_str().into(),
     }
+}
+
+/// A count with thousands separators, such as `1,234,567`.
+fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
 }
 
 fn show(flow: &Flow, id: i64) -> Result<Output> {

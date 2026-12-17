@@ -778,7 +778,36 @@ pub fn progress<'a>(
         .collect()
 }
 
+/// Usage summed over steps. Steps without a figure count as zero.
+#[derive(Default, serde::Serialize)]
+pub struct Total {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// What the steps would have cost at API list prices.
+    pub cost: f64,
+}
+
+impl Total {
+    pub fn tokens(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
+}
+
+pub fn total(steps: &[Step]) -> Total {
+    let mut total = Total::default();
+    for usage in steps.iter().map(|s| &s.usage) {
+        total.input += usage["input"].as_u64().unwrap_or(0);
+        total.output += usage["output"].as_u64().unwrap_or(0);
+        total.cache_read += usage["cache_read"].as_u64().unwrap_or(0);
+        total.cache_write += usage["cache_write"].as_u64().unwrap_or(0);
+        total.cost += usage["cost"].as_f64().unwrap_or(0.);
+    }
+    total
+}
+
 /// What the recorded steps would have cost at API list prices.
 pub fn cost(steps: &[Step]) -> f64 {
-    steps.iter().filter_map(|s| s.usage["cost"].as_f64()).sum()
+    total(steps).cost
 }

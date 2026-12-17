@@ -26,7 +26,7 @@ const HELP: &str = "PiNode 命令行
   flow check WORKFLOW [--product PATH]  检查定义和前置条件，一次列出全部问题
   flow start WORKFLOW --product PATH --requirement FILE
                                  为产品仓库开始一次运行
-  flow list                        所有运行及状态
+  flow list                        所有运行及状态、累计用量和费用
   flow show RUN [NODE]             各节点状态，或某个节点的输入、产出和记录
   flow todo                        所有等你处理的事
   flow decide RUN pass|reject [--note TEXT]

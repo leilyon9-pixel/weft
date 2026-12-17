@@ -1,4 +1,4 @@
-use super::{Workflow, agent};
+use super::{Step, StepStatus, Trigger, Workflow, agent, total};
 use crate::runner::Limit;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -78,6 +78,45 @@ fn order_follows_reads_and_cycles_are_rejected() -> Result<()> {
     .context("环应被拒绝")?;
     assert!(error.to_string().contains("互相依赖：b、a"));
     Ok(())
+}
+
+fn step(usage: Value) -> Step {
+    Step {
+        id: 1,
+        node: "make".into(),
+        attempt: 1,
+        trigger: Trigger::Forward,
+        cause: None,
+        status: StepStatus::Passed,
+        before: String::new(),
+        after: String::new(),
+        more: 0,
+        reason: String::new(),
+        activity: String::new(),
+        denied: json!([]),
+        usage,
+        started: String::new(),
+        finished: None,
+    }
+}
+
+#[test]
+fn totals_add_every_step_and_count_missing_figures_as_zero() {
+    let empty = total(&[step(json!({})), step(json!({}))]);
+    assert_eq!((empty.tokens(), empty.cost), (0, 0.));
+
+    let steps = [
+        step(json!({"input":100,"output":10,"cache_read":5,"cache_write":1,"cost":0.5})),
+        step(json!({})),
+        step(json!({"input":20,"cost":0.25})),
+    ];
+    let sum = total(&steps);
+    assert_eq!(
+        (sum.input, sum.output, sum.cache_read, sum.cache_write),
+        (120, 10, 5, 1)
+    );
+    assert_eq!(sum.tokens(), 136);
+    assert_eq!(sum.cost, 0.75);
 }
 
 #[test]

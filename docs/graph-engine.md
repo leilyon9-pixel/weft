@@ -173,7 +173,7 @@ workflows/pinode-dev/
 ```text
 flow check WORKFLOW [--product PATH]      检查定义和前置条件，一次列出全部问题
 flow start WORKFLOW --product PATH --requirement FILE
-flow list                                 所有运行及状态
+flow list                                 所有运行及状态、累计用量和费用
 flow show RUN [NODE]                      各节点状态；指定节点时给出输入、产出、日志
 flow todo                                 所有等你处理的事项
 flow decide RUN pass|reject [--note TEXT] 处理人工确认，然后继续

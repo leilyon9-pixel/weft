@@ -102,8 +102,12 @@ impl Lab {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        self.command_with(["--json", "flow"], args)
+    }
+
+    fn command_with(&self, front: [&str; 2], args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pinode-cli"));
-        cmd.args(["--json", "flow"])
+        cmd.args(front)
             .args(args)
             .current_dir(self.root.path())
             .env("PINODE_FLOW_HOME", self.path("home"))
@@ -123,6 +127,13 @@ impl Lab {
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(serde_json::from_slice(&output.stdout)?)
+    }
+
+    /// What the command prints without `--json`.
+    fn text(&self, args: &[&str]) -> Result<String> {
+        let output = self.command_with(["flow", args[0]], &args[1..]).output()?;
+        ensure!(output.status.success(), "{args:?} → {}", output.status);
+        Ok(String::from_utf8(output.stdout)?)
     }
 
     fn start(&self, code: i32) -> Result<Value> {
@@ -305,6 +316,67 @@ fn agent_changes_the_copy_within_its_limits_and_a_command_checks_it() -> Result<
         &["rev-list", "--count", "HEAD..pinode/run-1"],
     )?;
     assert_eq!(range, "0");
+    Ok(())
+}
+
+#[test]
+fn list_shows_each_run_with_its_total_usage_and_cost() -> Result<()> {
+    let lab = Lab::new(json!([
+        implement(),
+        {"id":"check","title":"检查","kind":"command","reads":["implement.changes"],"run":["version"]},
+    ]))?;
+    assert_eq!(lab.text(&["list"])?.trim(), "还没有运行");
+    lab.script([
+        Reply::Call(
+            "write",
+            json!({"path": "greeting.txt", "content": "hello\n"}),
+        ),
+        deliver(),
+    ]);
+    let shown = lab.start(0)?;
+    let listed = lab.invoke(&["list"], 0)?;
+    let run = &listed["runs"][0];
+    assert_eq!(run["id"], 1);
+    assert_eq!(run["status"], "完成");
+    assert_eq!(run["cost"], shown["cost"]);
+    assert!(run["cost"].as_f64().unwrap() > 0.);
+
+    let steps = lab.invoke(&["show", "1", "implement"], 0)?;
+    let steps = steps["steps"].as_array().unwrap();
+    let sum = |key: &str| steps.iter().map(|s| s["usage"][key].as_u64().unwrap_or(0)).sum::<u64>();
+    let usage = &run["usage"];
+    assert_eq!(usage["input"], 2000);
+    assert_eq!(usage["input"], sum("input"));
+    assert_eq!(usage["output"], sum("output"));
+    assert_eq!(usage["cache_read"], sum("cache_read"));
+    assert_eq!(usage["cache_write"], sum("cache_write"));
+    let total: u64 = ["input", "output", "cache_read", "cache_write"]
+        .iter()
+        .map(|key| usage[key].as_u64().unwrap())
+        .sum();
+    assert_eq!(usage["total"], total);
+
+    let text = lab.text(&["list"])?;
+    assert!(text.contains("用量 2,0"), "{text}");
+    assert!(text.contains("费用 $"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn list_shows_zero_usage_for_runs_without_agents() -> Result<()> {
+    let lab = Lab::new(json!([
+        {"id":"check","title":"检查","kind":"command","run":["version"]},
+    ]))?;
+    lab.start(0)?;
+    let listed = lab.invoke(&["list"], 0)?;
+    let run = &listed["runs"][0];
+    assert_eq!(run["cost"], 0.);
+    assert_eq!(
+        run["usage"],
+        json!({"input":0,"output":0,"cache_read":0,"cache_write":0,"total":0})
+    );
+    let text = lab.text(&["list"])?;
+    assert!(text.contains("用量 0 · 费用 $0.0000"), "{text}");
     Ok(())
 }
 
