@@ -1,7 +1,12 @@
 {
   "format": 1,
   "name": "PiNode 开发",
-  "agent": { "executor": "pi", "model": "anthropic/claude-opus-5-5", "effort": "medium" },
+  "agent": {
+    "executor": "pi",
+    "model": "anthropic/claude-opus-5-5",
+    "effort": "medium",
+    "worker": { "model": "anthropic/claude-sonnet-5-5", "effort": "medium" }
+  },
   "env": { "CARGO_TARGET_DIR": "{cache}/target" },
   "commands": {
     "build": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1"],
@@ -41,7 +46,6 @@
       "id": "implement",
       "title": "实现",
       "kind": "agent",
-      "agent": { "executor": "pi", "model": "anthropic/claude-sonnet-5-5", "effort": "medium" },
       "reads": ["run.requirement", "plan.plan", "approve.comment"],
       "files": ["AGENTS.md", "docs/architecture.md"],
       "writes": true,

@@ -8,7 +8,7 @@ use crate::{
     runner::{Limit, bind_children, run_logged},
 };
 use anyhow::{Context as _, Result, bail};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -515,7 +515,7 @@ impl Flow {
                 after: &after,
                 denied: json!(agent.denied),
                 usage: match node.kind {
-                    Kind::Agent => json!(agent.usage),
+                    Kind::Agent => agent.usage_json(),
                     _ => json!({}),
                 },
             },
@@ -545,13 +545,17 @@ impl Flow {
             .iter()
             .map(|name| Ok((name.as_str(), session.argv(name, inputs)?)))
             .collect::<Result<_>>()?;
+        let setup = session.workflow.agent(node)?;
         agent::run(
             &agent::Job {
-                node,
-                agent: session.workflow.agent(node)?,
+                model: &setup.model,
+                effort: &setup.effort,
+                worker: setup.worker.as_ref(),
+                writes: node.writes,
+                schema: agent::schema(node),
                 product: &session.product,
                 dir: &dir,
-                system: &prompt::system(node),
+                system: &prompt::system(node, setup.worker.is_some()),
                 prompt,
                 commands,
                 env: &session.env()?,
@@ -560,7 +564,7 @@ impl Flow {
                 limit: session.limit(node),
             },
             agent,
-            |text| {
+            &mut |text| {
                 report(&format!("{} · {text}", node.title));
                 // Progress is only for display, so failing to save it must
                 // not end the step.
@@ -793,18 +797,55 @@ impl Total {
     pub fn tokens(&self) -> u64 {
         self.input + self.output + self.cache_read + self.cache_write
     }
+
+    /// The figures stored for one step, zero where they are missing.
+    fn of(usage: &Value) -> Self {
+        Self {
+            input: usage["input"].as_u64().unwrap_or(0),
+            output: usage["output"].as_u64().unwrap_or(0),
+            cache_read: usage["cache_read"].as_u64().unwrap_or(0),
+            cache_write: usage["cache_write"].as_u64().unwrap_or(0),
+            cost: usage["cost"].as_f64().unwrap_or(0.),
+        }
+    }
 }
 
 pub fn total(steps: &[Step]) -> Total {
     let mut total = Total::default();
-    for usage in steps.iter().map(|s| &s.usage) {
-        total.input += usage["input"].as_u64().unwrap_or(0);
-        total.output += usage["output"].as_u64().unwrap_or(0);
-        total.cache_read += usage["cache_read"].as_u64().unwrap_or(0);
-        total.cache_write += usage["cache_write"].as_u64().unwrap_or(0);
-        total.cost += usage["cost"].as_f64().unwrap_or(0.);
+    for step in steps {
+        let usage = Total::of(&step.usage);
+        total.input += usage.input;
+        total.output += usage.output;
+        total.cache_read += usage.cache_read;
+        total.cache_write += usage.cache_write;
+        total.cost += usage.cost;
     }
     total
+}
+
+/// A step's figures split into what its agent used itself and what each of
+/// its workers used. The stored figures are the sum of both.
+pub fn split(usage: &Value) -> (Total, Vec<(String, Total)>) {
+    let workers: Vec<_> = usage["workers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|w| {
+            (
+                w["model"].as_str().unwrap_or_default().to_owned(),
+                Total::of(w),
+            )
+        })
+        .collect();
+    let mut own = Total::of(usage);
+    for (_, w) in &workers {
+        own.input = own.input.saturating_sub(w.input);
+        own.output = own.output.saturating_sub(w.output);
+        own.cache_read = own.cache_read.saturating_sub(w.cache_read);
+        own.cache_write = own.cache_write.saturating_sub(w.cache_write);
+        own.cost -= w.cost;
+    }
+    (own, workers)
 }
 
 /// What the recorded steps would have cost at API list prices.

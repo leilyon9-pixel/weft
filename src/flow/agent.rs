@@ -1,7 +1,10 @@
 //! The only place that knows how Pi is started and limited. The rest of the
 //! engine speaks in terms of a node's permissions and outputs.
 
-use super::definition::{Agent, Give, Kind, Node, Workflow};
+use super::{
+    definition::{Give, Kind, Node, Worker, Workflow},
+    prompt,
+};
 use crate::runner::{Limit, Pipe, packaged, pi_turn};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -10,9 +13,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
 };
 
 const EXTENSION: &str = include_str!("../../assets/pi-node.mjs");
+/// The title of the dialog the extension opens to hand a job to a worker.
+const DISPATCH: &str = "pinode-dispatch";
+/// The longest a worker may take for one job.
+const WORKER_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// Isolation and limits rest on this version's options and extension events.
 /// Run tests/flow.rs before moving to another one.
 const PI_VERSION: &str = "1.6.1";
@@ -21,7 +30,14 @@ const PI_VERSION: &str = "1.6.1";
 pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
     let mut providers = BTreeSet::new();
     for node in workflow.nodes.iter().filter(|n| n.kind == Kind::Agent) {
-        providers.extend(workflow.agent(node)?.model.split('/').next());
+        let agent = workflow.agent(node)?;
+        providers.extend(agent.model.split('/').next());
+        providers.extend(
+            agent
+                .worker
+                .iter()
+                .filter_map(|w| w.model.split('/').next()),
+        );
     }
     if providers.is_empty() {
         return Ok(vec![]);
@@ -58,8 +74,14 @@ pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
 }
 
 pub(super) struct Job<'a> {
-    pub node: &'a Node,
-    pub agent: &'a Agent,
+    pub model: &'a str,
+    pub effort: &'a str,
+    /// Who takes the jobs this agent hands out. `None` means it has no
+    /// `dispatch` tool.
+    pub worker: Option<&'a Worker>,
+    pub writes: bool,
+    /// What `deliver` takes.
+    pub schema: Value,
     /// The product copy the agent works in.
     pub product: &'a Path,
     /// Where this step keeps its files.
@@ -85,17 +107,54 @@ pub(super) struct Usage {
     pub cost: f64,
 }
 
+impl Usage {
+    fn add(&mut self, other: &Usage) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.cost += other.cost;
+    }
+}
+
+#[derive(Serialize)]
+struct WorkerUsage {
+    model: String,
+    #[serde(flatten)]
+    usage: Usage,
+}
+
 #[derive(Default)]
 pub(super) struct Report {
     pub outputs: Option<Map<String, Value>>,
     pub denied: Vec<String>,
+    /// What the agent itself used, not its workers.
     pub usage: Usage,
+    workers: Vec<WorkerUsage>,
     pub extra_usage: bool,
+}
+
+impl Report {
+    /// The figures stored for the step: the sum over the agent and all its
+    /// workers, and what each worker used on its own.
+    pub fn usage_json(&self) -> Value {
+        let mut total = Usage::default();
+        total.add(&self.usage);
+        for worker in &self.workers {
+            total.add(&worker.usage);
+        }
+        let mut usage = json!(total);
+        if !self.workers.is_empty() {
+            usage["workers"] = json!(self.workers);
+        }
+        usage
+    }
 }
 
 /// Runs the node once. `report` is filled in even when this returns an error,
 /// which means the node was cut short rather than that it did poor work.
-pub(super) fn run(job: &Job, report: &mut Report, mut activity: impl FnMut(&str)) -> Result<()> {
+pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)) -> Result<()> {
+    let started = Instant::now();
     let tools = tools(job);
     let mut io = start(job, &tools, EXTENSION)?;
     pi_turn(&mut io, job.prompt, |event| {
@@ -103,6 +162,12 @@ pub(super) fn run(job: &Job, report: &mut Report, mut activity: impl FnMut(&str)
             Some("extension_ui_request") if status(event) == Some("extra_usage") => {
                 report.extra_usage = true;
                 bail!("开始使用额外用量，已中止这一步");
+            }
+            Some("extension_ui_request")
+                if event["method"] == "editor" && event["title"] == DISPATCH =>
+            {
+                let request = event["prefill"].as_str().unwrap_or_default();
+                return hand_over(job, report, request, started, activity).map(Some);
             }
             Some("tool_execution_start") => {
                 let args = &event["args"];
@@ -134,27 +199,122 @@ pub(super) fn run(job: &Job, report: &mut Report, mut activity: impl FnMut(&str)
             Some("message_end") => {
                 let usage = &event["message"]["usage"];
                 let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-                let total = &mut report.usage;
-                total.input += count("input");
-                total.output += count("output");
-                total.cache_read += count("cacheRead");
-                total.cache_write += count("cacheWrite");
-                total.cost += usage["cost"]["total"].as_f64().unwrap_or(0.);
+                report.usage.add(&Usage {
+                    input: count("input"),
+                    output: count("output"),
+                    cache_read: count("cacheRead"),
+                    cache_write: count("cacheWrite"),
+                    cost: usage["cost"]["total"].as_f64().unwrap_or(0.),
+                });
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     })?;
     Ok(())
 }
 
+/// Runs one worker for a job the agent handed out and returns what goes back
+/// to the agent: `{"ok": bool, "text": ...}`. A worker that fails only fails
+/// its job, so the agent hears why. Running into extra usage or a stop from the
+/// user ends the whole step instead.
+fn hand_over(
+    job: &Job,
+    report: &mut Report,
+    request: &str,
+    started: Instant,
+    activity: &mut dyn FnMut(&str),
+) -> Result<String> {
+    let answer = |ok: bool, text: &str| Ok(json!({"ok": ok, "text": text}).to_string());
+    let Some(worker) = job.worker else {
+        return answer(false, "这个节点没有工人");
+    };
+    let request: Value = serde_json::from_str(request).unwrap_or_default();
+    let task = request["task"].as_str().unwrap_or_default().trim();
+    if task.is_empty() {
+        return answer(false, "task 不能为空");
+    }
+    let writes = request["writes"].as_bool().unwrap_or(false);
+    if writes && !job.writes {
+        return answer(false, "这个节点不能修改文件，工人也不能");
+    }
+    let mut commands = BTreeMap::new();
+    for name in request["commands"].as_array().into_iter().flatten() {
+        let name = name.as_str().unwrap_or_default();
+        let Some((name, argv)) = job.commands.get_key_value(name) else {
+            return answer(false, &format!("命令 {name} 不在这个节点的授权里"));
+        };
+        commands.insert(*name, argv.clone());
+    }
+    let remaining = job.limit.timeout.saturating_sub(started.elapsed());
+    ensure!(!remaining.is_zero(), "节点已超时，没有派活");
+
+    let number = report.workers.len() + 1;
+    let dir = job.dir.join("workers").join(number.to_string());
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("task.md"), task)?;
+    let system = prompt::worker_system(writes, commands.keys().copied());
+    let mut inner = Report::default();
+    let outcome = run(
+        &Job {
+            model: &worker.model,
+            effort: &worker.effort,
+            worker: None,
+            writes,
+            schema: json!({
+                "type": "object",
+                "properties": {"result": {"type": "string", "description": "做了什么、结果如何，以及需要主管知道的问题"}},
+                "required": ["result"],
+                "additionalProperties": false,
+            }),
+            product: job.product,
+            dir: &dir,
+            system: &system,
+            prompt: task,
+            commands,
+            env: job.env,
+            readable: job.readable.clone(),
+            allow_extra_usage: job.allow_extra_usage,
+            limit: Limit {
+                cancel: job.limit.cancel.clone(),
+                timeout: remaining.min(WORKER_TIMEOUT),
+            },
+        },
+        &mut inner,
+        &mut |text| activity(&format!("工人 {number} · {text}")),
+    );
+    report.workers.push(WorkerUsage {
+        model: worker.model.clone(),
+        usage: inner.usage,
+    });
+    report
+        .denied
+        .extend(inner.denied.iter().map(|d| format!("工人 {number}：{d}")));
+    if inner.extra_usage {
+        report.extra_usage = true;
+        bail!("工人开始使用额外用量，已中止这一步");
+    }
+    if let Err(error) = outcome {
+        ensure!(!job.limit.cancel.load(Ordering::Relaxed), "用户已停止任务");
+        return answer(false, &format!("工人没有完成：{error:#}"));
+    }
+    let Some(result) = inner.outputs.as_ref().and_then(|o| o["result"].as_str()) else {
+        return answer(false, "工人没有交出结果");
+    };
+    fs::write(dir.join("result.md"), result)?;
+    answer(true, result)
+}
+
 fn tools(job: &Job) -> Vec<&'static str> {
     let mut tools = vec!["read", "grep", "find", "ls", "deliver"];
-    if job.node.writes {
+    if job.writes {
         tools.extend(["edit", "write"]);
     }
     if !job.commands.is_empty() {
         tools.push("run_command");
+    }
+    if job.worker.is_some() {
+        tools.push("dispatch");
     }
     tools
 }
@@ -178,7 +338,8 @@ pub(super) fn start(job: &Job, tools: &[&str], extension_code: &str) -> Result<P
             "readable": readable,
             "commands": job.commands,
             "logs": logs,
-            "schema": schema(job.node),
+            "schema": job.schema,
+            "dispatch": job.worker.is_some(),
             "allow_extra_usage": job.allow_extra_usage,
         }))?,
     )?;
@@ -187,8 +348,8 @@ pub(super) fn start(job: &Job, tools: &[&str], extension_code: &str) -> Result<P
     cmd.envs(job.env)
         .env("PINODE_NODE_CONFIG", &config)
         .args(["--mode", "rpc", "--no-session"])
-        .args(["--model", &job.agent.model])
-        .args(["--thinking", &job.agent.effort])
+        .args(["--model", job.model])
+        .args(["--thinking", job.effort])
         // Nothing from the user's home, parent directories or the product may
         // reach the agent. The system prompt options also replace the
         // SYSTEM.md and APPEND_SYSTEM.md that --no-context-files leaves in.
@@ -223,7 +384,8 @@ fn status(event: &Value) -> Option<&str> {
         .flatten()
 }
 
-fn schema(node: &Node) -> Value {
+/// What `deliver` takes for this node.
+pub(super) fn schema(node: &Node) -> Value {
     let properties: Map<_, _> = node
         .gives
         .iter()

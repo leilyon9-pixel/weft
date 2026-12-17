@@ -36,6 +36,31 @@ pub struct Agent {
     executor: String,
     pub model: String,
     pub effort: String,
+    /// Takes the concrete jobs the node's agent hands out. Without one the
+    /// agent does everything itself.
+    pub worker: Option<Worker>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    pub model: String,
+    pub effort: String,
+}
+
+/// What is wrong with a model and its effort, if anything.
+fn model_problems(model: &str, effort: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !model
+        .split_once('/')
+        .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+    {
+        problems.push("模型需要写成 提供方/模型".into());
+    }
+    if !EFFORTS.contains(&effort) {
+        problems.push(format!("强度只能是 {}", EFFORTS.join("、")));
+    }
+    problems
 }
 
 #[derive(Deserialize)]
@@ -318,15 +343,13 @@ impl Workflow {
                         if agent.executor != "pi" {
                             report(format!("不支持执行器 {}", agent.executor));
                         }
-                        if !agent
-                            .model
-                            .split_once('/')
-                            .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
-                        {
-                            report("模型需要写成 提供方/模型".into());
+                        for problem in model_problems(&agent.model, &agent.effort) {
+                            report(problem);
                         }
-                        if !EFFORTS.contains(&agent.effort.as_str()) {
-                            report(format!("强度只能是 {}", EFFORTS.join("、")));
+                        if let Some(worker) = &agent.worker {
+                            for problem in model_problems(&worker.model, &worker.effort) {
+                                report(format!("工人：{problem}"));
+                            }
                         }
                     }
                     Err(e) => report(format!("{e:#}")),

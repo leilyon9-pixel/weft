@@ -343,7 +343,12 @@ fn list_shows_each_run_with_its_total_usage_and_cost() -> Result<()> {
 
     let steps = lab.invoke(&["show", "1", "implement"], 0)?;
     let steps = steps["steps"].as_array().unwrap();
-    let sum = |key: &str| steps.iter().map(|s| s["usage"][key].as_u64().unwrap_or(0)).sum::<u64>();
+    let sum = |key: &str| {
+        steps
+            .iter()
+            .map(|s| s["usage"][key].as_u64().unwrap_or(0))
+            .sum::<u64>()
+    };
     let usage = &run["usage"];
     assert_eq!(usage["input"], 2000);
     assert_eq!(usage["input"], sum("input"));
@@ -377,6 +382,159 @@ fn list_shows_zero_usage_for_runs_without_agents() -> Result<()> {
     );
     let text = lab.text(&["list"])?;
     assert!(text.contains("用量 0 · 费用 $0.0000"), "{text}");
+    Ok(())
+}
+
+/// An implement node whose agent hands concrete jobs to a worker.
+fn supervised() -> Value {
+    let mut node = implement();
+    node["agent"] = json!({
+        "executor": "pi", "model": "local/scripted", "effort": "off",
+        "worker": {"model": "local/scripted", "effort": "off"},
+    });
+    node
+}
+
+fn tool_names(request: &Value) -> Vec<&str> {
+    request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect()
+}
+
+#[test]
+fn the_agent_hands_a_job_to_a_worker_and_both_are_counted() -> Result<()> {
+    let lab = Lab::new(json!([supervised()]))?;
+    lab.script([
+        Reply::Call(
+            "dispatch",
+            json!({"task": "把 greeting.txt 改成 hello", "writes": true, "commands": ["version"]}),
+        ),
+        // The worker's turn.
+        Reply::Call(
+            "write",
+            json!({"path": "greeting.txt", "content": "hello\n"}),
+        ),
+        Reply::Call("deliver", json!({"result": "改好了"})),
+        deliver(),
+    ]);
+    let run = lab.start(0)?;
+    let worktree = PathBuf::from(run["worktree"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(worktree.join("greeting.txt"))?,
+        "hello\n"
+    );
+
+    let requests = lab.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(tool_names(&requests[0]).contains(&"dispatch"));
+    // The worker gets the job, its limits and nothing else, and cannot hand on.
+    let worker = requests[1].to_string();
+    assert!(worker.contains("把 greeting.txt 改成 hello"));
+    assert!(worker.contains("你是工人"));
+    assert!(!worker.contains("按需求做"));
+    let names = tool_names(&requests[1]);
+    for expected in ["write", "run_command", "deliver"] {
+        assert!(names.contains(&expected), "{names:?}");
+    }
+    assert!(!names.contains(&"dispatch"));
+    // The agent hears what the worker made of it.
+    assert!(requests[3].to_string().contains("改好了"));
+    drop(requests);
+
+    let step = &lab.invoke(&["show", "1", "implement"], 0)?["steps"][0];
+    let usage = &step["usage"];
+    assert_eq!(usage["input"], 4000);
+    assert_eq!(usage["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(usage["workers"][0]["model"], "local/scripted");
+    assert_eq!(usage["workers"][0]["input"], 2000);
+    assert!(usage["cost"].as_f64().unwrap() > usage["workers"][0]["cost"].as_f64().unwrap());
+    let dir = PathBuf::from(step["dir"].as_str().unwrap()).join("workers/1");
+    assert_eq!(
+        fs::read_to_string(dir.join("task.md"))?,
+        "把 greeting.txt 改成 hello"
+    );
+    assert_eq!(fs::read_to_string(dir.join("result.md"))?, "改好了");
+
+    // The run's total counts the worker too, and the text lists it apart.
+    assert_eq!(lab.invoke(&["list"], 0)?["runs"][0]["usage"]["input"], 4000);
+    let text = lab.text(&["show", "1", "implement"])?;
+    assert!(text.contains("  工人 1 · local/scripted · 2,0"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_worker_gets_no_more_than_its_node_allows() -> Result<()> {
+    // The node cannot write and may only run `version`.
+    let mut node = supervised();
+    node["writes"] = json!(false);
+    let lab = Lab::new(json!([node]))?;
+    lab.script([
+        Reply::Call("dispatch", json!({"task": "改文件", "writes": true})),
+        Reply::Call(
+            "dispatch",
+            json!({"task": "跑命令", "commands": ["has-hello"]}),
+        ),
+        deliver(),
+    ]);
+    lab.start(0)?;
+    let requests = lab.requests.lock().unwrap();
+    // Neither job reached a worker: only the agent asked the model.
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].to_string().contains("不能修改文件"));
+    // A command outside the node's list is already refused by the tool's own
+    // argument check.
+    assert!(
+        requests[2]
+            .to_string()
+            .contains("expected one of [\\\"version\\\"]")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_worker_tells_the_agent_why_and_extra_usage_ends_the_step() -> Result<()> {
+    let lab = Lab::new(json!([supervised()]))?;
+    lab.script([
+        Reply::Call("dispatch", json!({"task": "改问候"})),
+        Reply::Refuse,
+        deliver(),
+    ]);
+    let run = lab.start(0)?;
+    assert_eq!(run["run"]["status"], "完成");
+    {
+        let requests = lab.requests.lock().unwrap();
+        let answer = requests[2].to_string();
+        assert!(
+            answer.contains("工人没有完成") && answer.contains("scripted refusal"),
+            "{answer}"
+        );
+    }
+    let usage = &lab.invoke(&["show", "1", "implement"], 0)?["steps"][0]["usage"];
+    assert_eq!(usage["workers"].as_array().unwrap().len(), 1);
+
+    lab.script([
+        Reply::Call("dispatch", json!({"task": "改问候"})),
+        Reply::Extra(
+            "write",
+            json!({"path": "greeting.txt", "content": "hello\n"}),
+        ),
+    ]);
+    let run = lab.start(3)?;
+    assert_eq!(run["run"]["wait"], "额外用量");
+    Ok(())
+}
+
+#[test]
+fn without_a_worker_the_agent_has_no_dispatch() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    lab.script([deliver()]);
+    lab.start(0)?;
+    let requests = lab.requests.lock().unwrap();
+    assert!(!tool_names(&requests[0]).contains(&"dispatch"));
+    assert!(!requests[0].to_string().contains("dispatch"));
     Ok(())
 }
 

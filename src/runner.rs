@@ -354,7 +354,7 @@ fn pi(
         if v["type"] == "tool_execution_start" {
             let _ = live.send(format!("Pi · {}", v["toolName"]));
         }
-        Ok(())
+        Ok(None)
     })?;
     ensure!(!answer.is_empty(), "Pi 未返回完成结果");
     Ok(answer)
@@ -363,22 +363,25 @@ fn pi(
 /// Sends one prompt over Pi's rpc protocol and returns the final reply once Pi
 /// has settled. Model errors only appear in the event stream, so they are
 /// turned into an error here. `observe` sees every event and can end the turn.
+/// When the event is a dialog request from an extension, the text it returns is
+/// the answer; without one the dialog is cancelled.
 pub(crate) fn pi_turn(
     io: &mut Pipe,
     prompt: &str,
-    mut observe: impl FnMut(&Value) -> Result<()>,
+    mut observe: impl FnMut(&Value) -> Result<Option<String>>,
 ) -> Result<String> {
     io.send(json!({"type":"prompt","message":prompt,"id":"turn"}))?;
     let mut answer = String::new();
     let mut failure = None;
     loop {
         let v = io.next()?;
-        observe(&v)?;
+        let answer_to_dialog = observe(&v)?;
         match v["type"].as_str() {
             Some("response") if v["success"] == false => bail!("Pi: {}", v["error"]),
-            Some("extension_ui_request") => {
-                io.send(json!({"type":"extension_ui_response","id":v["id"],"cancelled":true}))?;
-            }
+            Some("extension_ui_request") => io.send(match answer_to_dialog {
+                Some(value) => json!({"type":"extension_ui_response","id":v["id"],"value":value}),
+                None => json!({"type":"extension_ui_response","id":v["id"],"cancelled":true}),
+            })?,
             Some("message_end") if v["message"]["role"] == "assistant" => {
                 let m = &v["message"];
                 failure = match m["stopReason"].as_str() {

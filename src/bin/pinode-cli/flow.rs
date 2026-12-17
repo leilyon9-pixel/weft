@@ -209,6 +209,10 @@ fn state(run: &flow::Run) -> String {
     }
 }
 
+fn usage_line(total: &flow::Total) -> String {
+    format!("{} 个 token · ${:.4}", grouped(total.tokens()), total.cost)
+}
+
 /// A count with thousands separators, such as `1,234,567`.
 fn grouped(count: u64) -> String {
     let digits = count.to_string();
@@ -293,7 +297,16 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
             dir.display()
         );
         if step.usage["cost"].is_number() {
-            let _ = writeln!(text, "用量 {}", step.usage);
+            let (own, workers) = flow::split(&step.usage);
+            let _ = writeln!(text, "用量 {}", usage_line(&own));
+            for (number, (model, worker)) in workers.iter().enumerate() {
+                let _ = writeln!(
+                    text,
+                    "  工人 {} · {model} · {}",
+                    number + 1,
+                    usage_line(worker)
+                );
+            }
         }
         for call in step.denied.as_array().into_iter().flatten() {
             let _ = writeln!(text, "被拦 {}", call.as_str().unwrap_or_default());

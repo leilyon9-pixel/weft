@@ -29,6 +29,8 @@ $cli = './target/release/pinode-cli.exe'
 
 PiNode 用 [workflows/pinode-dev](workflows/pinode-dev/workflow.json) 开发自身：写方案 → 你确认 → 实现 → 构建和测试 → 验收 → 提交。agent 由 Pi 用 Claude 订阅执行，首次使用先运行 `pi auth login anthropic`。
 
+每个 agent 节点由一位“主管”负责，默认 Opus 5.5。需要思考的事它自己做，定好具体要写的代码、要查的资料后，用 `dispatch` 交给“工人”（默认 Sonnet 5.5）。`workflow.json` 的 `agent` 里用 `worker` 写工人的模型和强度；节点自己写 `agent` 时整组覆盖，不写 `worker` 就是单一模型，也没有 `dispatch`。工人一次只做一件事，权限不超过节点：不能改文件的节点，工人也不能改；命令只能是节点授权过的。工人的用量计入这一步，`flow show RUN NODE` 把主管和每个工人分开列出，工人的任务、结果和日志在该步目录的 `workers/` 下。工人出错或超时，主管会收到原因；工人用到额外用量则整步中断。
+
 ```powershell
 $cli = './target/release/pinode-cli.exe'
 & $cli flow check workflows/pinode-dev --product .

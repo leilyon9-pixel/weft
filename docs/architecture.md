@@ -6,7 +6,7 @@
 
 读取并校验工作流定义，按读取关系执行节点，记录每步的输入、产出和费用，处理打回、等人和中断恢复。
 
-入口 `src/flow.rs` 和 `src/flow/`。agent 的权限和交付由 `assets/pi-node.mjs` 落实，PiNode 自身的开发流程在 `workflows/pinode-dev/`。
+入口 `src/flow.rs` 和 `src/flow/`。节点的主管 agent 通过 `dispatch` 把具体的活交给工人，派活和工人的启动在 `src/flow/agent.rs`。agent 的权限、交付和派活工具由 `assets/pi-node.mjs` 落实，PiNode 自身的开发流程在 `workflows/pinode-dev/`。
 
 ## 工程图
 
