@@ -332,7 +332,10 @@ mod tests {
 
     #[test]
     fn version_rejects_extra_positionals() {
-        for raw in [["--version", "extra"].as_slice(), &["--version", "--", "extra"]] {
+        for raw in [
+            ["--version", "extra"].as_slice(),
+            &["--version", "--", "extra"],
+        ] {
             let error = render_version(raw).unwrap_err();
             assert_eq!(error.to_string(), "用法  pinode-cli [--json] --version");
         }

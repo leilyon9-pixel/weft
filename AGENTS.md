@@ -1,8 +1,17 @@
 # 在 PiNode 工程中工作
 
-优先用 `./target/release/pinode-cli.exe --project . --json` 操作和验证 PiNode。缺少命令或修改了实现时，先运行 `./build.ps1`。完整命令见 `--help` 和 [README](README.md)。
+优先用 `./target/release/pinode-cli.exe --project . --json` 操作和验证 PiNode。缺少命令或修改了实现时，先运行 `./build.ps1`。完整命令见 `--help` 和 [README](README.md)，实现入口见[架构文档](docs/architecture.md)。
 
-- 工作流用 `flow` 命令操作：`flow check` 查定义和前置条件，`flow start` 开始运行，`flow show` 看进度和产出，`flow todo` 看等用户处理的事。退出码 3 表示等用户处理，不要替用户执行 `flow decide`。
-- 只读预览用 `init --preview`，无窗口打开并初始化空图用 `open`，补全已有图用 `init`。用 `graph` 检查已保存的结果，`show ID` 查看来源。ID 取自返回值。
-- 用 `module`、`task`、`move`、`link`、`unlink` 和 `adopt` 操作工程图。检查进程退出码和 JSON 结果。
-- 需要确认窗口状态时，使用 `view`、`focus ID`、`fit`、`expand ID`、`collapse ID`。功能验证优先使用 CLI 和自动化测试。缺少接口时补充共用的业务方法、CLI 命令和测试，避免通过模拟鼠标操作验证功能。
+## 工作流与运行
+
+- 用 `flow workflows` 发现仓库中的工作流，`flow view DIR` 查看定义、正文和边，`flow check DIR --product .` 检查定义与前置条件。新工作流放在 `workflows/<name>/`，保留外部目录支持。
+- `flow start DIR --product . --requirement FILE` 从产品仓库 HEAD 新建独立工作副本及 `pinode/run-<编号>` 分支。未提交的产品代码不会进入副本。只运行可信的命令和工作流。审阅分支差异后再按授权合并。
+- 运行号、步骤号、消息号和字符串节点 ID 均取自实际返回值。检查退出码和 JSON。运行命令退出码 3 表示等用户处理，先用 `flow todo` 和 `flow show RUN [NODE] --events` 查原因及材料。**不要替用户执行 `flow decide`**。不要自动放宽用量或回边限制。
+- `flow stop RUN` 请求停止，`flow resume RUN` 继续中断的运行。`flow rerun RUN NODE` 会还原本次运行的分支、暂存区与工作副本，复用此前产出并从指定节点往后执行。先核对目标运行及手动改动，重跑不会撤回外部副作用。
+- 对话使用 `flow architect` 或 `flow chat DIR NODE [--run RUN]`，均需 `--model PROVIDER/MODEL --message TEXT`。先审阅结构化提案和受影响节点，按授权使用 `flow apply MESSAGE_ID workflow|rerun|ignore`。写回源定义和只改变一次运行是不同操作。
+
+## 开发与验证
+
+- Claude、GPT、Gemini 只用订阅 OAuth。用 `auth status` 复检，交互登录由用户完成。禁止配置或回退到按量 API Key，保留子进程环境过滤与 Anthropic 额外用量熔断。普通节点默认单 Loop，只有显式配置 `agent.worker` 才能派活。
+- 功能先落在共享业务层，同步提供 CLI 和离线自动化测试。验证桌面窗口用 `view`、`focus ID`、`fit`，避免模拟鼠标。保留双主题、内嵌字体、自绘窗口、画布缩放和聚焦手感。
+- 交付前运行 `./build.ps1` 和 `./build.ps1 -Test`。用离线假模型覆盖正常和失败路径，将真实账号验证与离线测试结果分开报告。

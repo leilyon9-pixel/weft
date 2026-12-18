@@ -4,8 +4,7 @@
   "agent": {
     "executor": "pi",
     "model": "anthropic/claude-opus-5-5",
-    "effort": "medium",
-    "worker": { "model": "anthropic/claude-sonnet-5-5", "effort": "medium" }
+    "effort": "medium"
   },
   "env": { "CARGO_TARGET_DIR": "{cache}/target" },
   "commands": {

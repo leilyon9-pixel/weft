@@ -30,6 +30,24 @@ fn load(dir: &Path, nodes: Value) -> Result<Workflow> {
 }
 
 #[test]
+fn pinode_dev_uses_single_loops_and_keeps_human_approval() -> Result<()> {
+    let workflow = Workflow::load(Path::new("workflows/pinode-dev"))?;
+    for node in &workflow.nodes {
+        if node.kind == super::Kind::Agent {
+            assert!(workflow.agent(node)?.worker.is_none(), "{}", node.id);
+            assert!(!workflow.instructions(node)?.contains("dispatch"));
+        }
+    }
+    assert!(workflow.node("approve")?.kind == super::Kind::Human);
+    assert!(
+        workflow
+            .sources(workflow.node("implement")?)
+            .contains("approve")
+    );
+    Ok(())
+}
+
+#[test]
 fn every_definition_problem_is_listed_at_once() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let error = load(

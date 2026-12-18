@@ -1,57 +1,68 @@
-# PiNode 初始架构
+# PiNode 架构
 
-每节写一个模块的长期职责和入口。核心是工作流，其余模块为它服务或等待替换，计划见 `docs/graph-engine.md`。
+PiNode 把工作流定义、一次运行和对话分开保存。定义跟随目标 Git 仓库，运行固定代码起点与流程快照，对话先产生提案。桌面和命令行共用 [Rust 业务库](../src/lib.rs)。
 
-## 工作流
+## 桌面和 CLI
 
-读取并校验工作流定义，按读取关系执行节点，记录每步的输入、产出和费用，处理打回、等人和中断恢复。
+[原生入口](../src/main.rs) 启动 eframe。[App](../src/ui.rs) 装配工作台，`ui/design.rs` 管理 ONE_DARK、WARM_INK、内嵌字体及控件，`ui/chrome.rs` 管理自绘窗口。`ui/canvas.rs` 对依赖分层布局，实线表示产出依赖，虚线表示失败回边。缩放范围 0.16 到 1.90，低于 0.90 切换概览，聚焦时突出关联路径。
 
-入口 `src/flow.rs` 和 `src/flow/`。节点的主管 agent 通过 `dispatch` 把具体的活交给工人，派活和工人的启动在 `src/flow/agent.rs`。agent 的权限、交付和派活工具由 `assets/pi-node.mjs` 落实，PiNode 自身的开发流程在 `workflows/pinode-dev/`。
+- [工作区](../src/ui/workspace.rs) 管理项目、工作流、运行与所选节点。左栏显示待办、流程和历史，右栏提供对话、Loop 过程、定义与产出。
+- [后台任务](../src/flow/background.rs) 启动同目录下的 `pinode-cli`，通过临时文件句柄传递输入和记录执行结果。关闭窗口不终止运行。CLI 持有执行锁并控制模型与命令的进程树。
+- [CLI 入口](../src/bin/pinode-cli.rs) 处理全局选项、版本、认证和窗口命令。[flow 子命令](../src/bin/pinode-cli/flow.rs) 调用同一套业务方法并输出文本或 JSON。运行结束时用退出码 3 表示等待，具体原因见 `flow todo`。
+- [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\PiNode\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。
 
-## 工程图
+## 定义与调度
 
-从设计文档和源码识别功能模块及引用关系，在已有工程上补全结构，保留人工调整。
+[定义层](../src/flow/definition.rs) 发现 `<repo>/workflows/*/workflow.json`，也可以加载外部目录。`workflow.json` 声明命令、执行条件和节点，`nodes/<id>.md` 描述任务。`WorkflowView` 暴露定义、正文和推导边。保存先完整校验，在同一父目录暂存，持锁发布。编辑器检验旧版本以避免覆盖并发修改。
 
-入口 `src/bootstrap.rs` 和 `src/bootstrap/`。
+[调度器](../src/flow.rs) 从 `reads` 推导拓扑顺序。`run.requirement` 是本次需求，`节点ID.产出名` 是上游材料。Agent 用 `deliver` 提交 `gives`，有写权限时另产出代码差异。Command 执行指定参数列表并记录日志，Human 等待审批意见。失败时 `on_fail` 指定回到哪个节点、允许次数和要带回的材料。
 
-## 工程存储
+[自举流程](../workflows/pinode-dev/workflow.json) 的主路径如下。
 
-管理 Git 工程、本地 SQLite 节点、上下文、会话恢复与分支快照。
+```mermaid
+flowchart LR
+  plan[方案] --> approve{人工确认}
+  approve --> implement[实现]
+  implement --> check[构建和测试]
+  check --> review[验收]
+  review --> commit[提交到运行分支]
+  approve -. 打回 .-> plan
+  check -. 失败 .-> implement
+  review -. 失败 .-> implement
+```
 
-入口 `src/project.rs`。
+## 节点 Loop 与认证
 
-## 执行器
+[认证服务](../src/auth.rs) 负责登录、状态查询和复检。[运行时适配](../src/runtime/mod.rs) 把 Claude、GPT 分别映射到 Pi 1.6.1 的 `anthropic`、`openai-codex`。Gemini 通过 [Google OAuth 适配](../src/runtime/gemini.rs) 检查 Antigravity CLI 登录，由 [Gemini 扩展](../assets/gemini.mjs) 在临时目录请求结构化动作。Pi 负责校验和执行工具。OAuth 准备就绪并不保证请求有剩余额度。
 
-启动 Pi、命令和 Cargo 测试，收集输出，处理取消和超时，结束整棵进程树。
+[执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理 RPC、超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 启动独立 Pi 会话，等待 [Pi 扩展](../assets/pi-node.mjs) 确认实际模型与认证路径后才发送任务。扩展限制文件路径与工具，检查 Anthropic 额外用量响应头。工作流命令使用本机用户权限，运行前必须审阅命令及其输入。
 
-入口 `src/runner.rs`。
+每个 Agent 默认一个 Loop。显式配置 `agent.worker` 时才开放 `dispatch`。工人的写权限和命令权限受所在节点限制，工人的事件与用量归入同一步。节点级 `agent` 完整替代工作流默认配置。
 
-## 文件操作
+## 持久化、观测与重跑
 
-校验工程内的相对路径，拒绝越界、符号链接和系统保留名。
+[存储层](../src/flow/store.rs) 默认使用 `%LOCALAPPDATA%\PiNode\flow.sqlite`。`PINODE_FLOW_HOME` 可指定隔离的运行库目录。单库执行锁 `flow.lock` 在等待时释放，异常退出后可识别遗留的运行状态。
 
-入口 `src/files.rs`。
+| 表 | 保存内容 |
+| --- | --- |
+| `runs`、`steps` | 运行、节点尝试、状态、用量和活动 |
+| `inputs`、`outputs` | 输入来源与产出文件路径 |
+| `step_events` | 每步按序记录文本增量、思考摘要、工具活动和错误 |
+| `messages`、`chat_proposals` | 分会话保存历史及经过引擎校验的提案标识 |
+| `run_definitions`、`superseded` | 仅本次生效的定义和被重跑替代的步骤 |
 
-## 桌面工作台
+工作区轮询 SQLite `data_version`，按步骤序号增量加载事件。[时间线](../src/ui/timeline.rs) 合并连续片段。`flow show RUN NODE --events` 可独立检查同一批事件。
 
-呈现工程画布、节点详情和执行状态，接收用户的选择与修改。
+[系统工具](../src/sys.rs) 负责创建 Git worktree。每次运行从产品 HEAD 建立 `pinode/run-<编号>` 分支，`runs/<编号>/` 下保存需求、初始工作流、`product` 副本与 `steps` 文件。[代码快照](../src/flow/code.rs) 用独立 Git 索引和 `refs/pinode/` 保留树。重跑前校验分支、工作副本和复用材料，恢复目标步骤前的代码与索引，保留此前产出，重新执行后续步骤。外部系统的变更无法由 Git 撤销。
 
-入口 `src/ui.rs` 和 `src/ui/`。
+## 对话与提案
 
-## 桌面控制
+[对话面板](../src/ui/chat.rs) 与 [对话业务层](../src/flow/chat.rs) 通过项目、工作流、运行号和节点 ID 区分会话。模型只能列目录、读仓库文件、回复或提出变更。节点对话附带定义、上游材料和最近结果，建图对话附带项目顶层结构。
 
-在 CLI 与已打开的工程窗口之间传递定位、缩放和展开命令。
+- `propose_node` 只允许变更选定节点的受支持字段。界面展示差异和下游影响。应用时复查范围、版本及步骤状态，过期或忽略的提案不能执行。
+- `propose_workflow` 提交完整定义和正文，经校验后用于画布预览。确认后才新建目录，已有同名工作流不会被覆盖。
+- 写回源定义影响新运行。只应用到一次运行时，运行库记录有效定义并从该节点重跑，初始快照和源文件保持不变。
 
-入口 `src/view_control.rs`。
+## 验证入口
 
-## 命令行
-
-解析命令、选定工作目录，以文本或 JSON 输出工程图和工作流的结果。
-
-入口 `src/bin/pinode-cli.rs`，工作流命令在 `src/bin/pinode-cli/flow.rs`。
-
-## 应用入口
-
-启动原生窗口并装配项目库。
-
-入口 `src/main.rs` 和 `src/lib.rs`。
+`./build.ps1` 构建发布程序，`./build.ps1 -Test` 跑完整离线套件。[集成测试](../tests/flow.rs) 使用临时 Git 仓库、回环模型与模拟 Google 客户端。桌面测试覆盖双主题、画布布局、工作区刷新、审批和对话预览。真实 OAuth 请求另行验证，使用 `flow show` 检查节点状态、事件和产出，使用 Git 审阅运行分支。
