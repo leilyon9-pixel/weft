@@ -1,6 +1,134 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Ui, pos2};
 
+use pinode::auth::{self, AuthStatus, Connection, Provider};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+#[derive(Default)]
+pub(super) struct Connections {
+    rows: Vec<Connection>,
+    pending: Option<Receiver<(Vec<Connection>, Option<String>)>>,
+    signing_in: Option<Provider>,
+    error: Option<String>,
+}
+
+impl Connections {
+    fn start(&mut self, ctx: &egui::Context, login: Option<Provider>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        self.signing_in = login;
+        self.error = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let error = login
+                .and_then(|p| auth::launch_login(p).err())
+                .map(|e| e.to_string());
+            let _ = tx.send((auth::status_all(), error));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn poll(&mut self) {
+        let Some(rx) = &self.pending else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((rows, error)) => {
+                self.rows = rows;
+                self.error = error;
+            }
+            Err(TryRecvError::Disconnected) => self.error = Some("认证检查已中断".into()),
+            Err(TryRecvError::Empty) => return,
+        }
+        self.pending = None;
+        self.signing_in = None;
+    }
+
+    fn menu(&mut self, ui: &mut Ui) {
+        let t = theme(ui.ctx());
+        if self.rows.is_empty() && self.error.is_none() {
+            self.start(ui.ctx(), None);
+        }
+        let idle = self.pending.is_none();
+        let mut login = None;
+        ui.set_width(312.);
+        ui.horizontal(|ui| {
+            ui.label(title(t, "订阅连接", 14.));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled_ui(idle, |ui| button(ui, "刷新", Kind::Ghost))
+                    .inner
+                    .clicked()
+                {
+                    self.start(ui.ctx(), None);
+                }
+                if !idle {
+                    ui.add(egui::Spinner::new().size(12.).color(t.accent));
+                }
+            });
+        });
+        for p in Provider::ALL {
+            let state = self
+                .rows
+                .iter()
+                .find(|row| row.provider == p)
+                .map(|row| &row.state);
+            let (label, color) = if self.signing_in == Some(p) {
+                ("登录中", t.run)
+            } else {
+                match state {
+                    Some(s @ AuthStatus::Ready(_)) => (s.label(), t.ok),
+                    Some(s @ AuthStatus::NotLoggedIn) => (s.label(), t.fg3),
+                    Some(s) => (s.label(), t.fail),
+                    None => ("检查中", t.fg3),
+                }
+            };
+            ui.separator();
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(12., 16.), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, color);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.label(title(t, p.name(), 13.));
+                    ui.label(
+                        RichText::new(format!("{} · {label}", p.mode()))
+                            .size(12.)
+                            .color(t.fg2),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ready = matches!(state, Some(AuthStatus::Ready(_)));
+                    let caption = if ready { "重新登录" } else { "登录" };
+                    let kind = if ready {
+                        Kind::Secondary
+                    } else {
+                        Kind::Primary
+                    };
+                    if ui
+                        .add_enabled_ui(idle, |ui| button(ui, caption, kind))
+                        .inner
+                        .clicked()
+                    {
+                        login = Some(p);
+                    }
+                });
+            });
+            if let Some(AuthStatus::Error(reason)) = state {
+                ui.colored_label(t.fail, reason);
+            }
+        }
+        if login.is_some() {
+            self.start(ui.ctx(), login);
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(t.fail, error);
+        }
+    }
+}
+
 impl App {
     pub(super) fn title_bar(&mut self, ctx: &egui::Context, workspace: bool) {
         let t = theme(ctx);
@@ -52,18 +180,15 @@ impl App {
 
     /// Project name in the middle of the title bar; clicking switches project.
     fn command_box(&mut self, ui: &mut Ui, bar: Rect) {
-        let Some(project) = &self.project else {
-            return;
-        };
+        let project = self.project.as_deref();
         let t = theme(ui.ctx());
         let rect = Rect::from_center_size(
             bar.center(),
             vec2((bar.width() - 560.).clamp(160., 440.), 24.),
         );
         let response = ui.interact(rect, ui.id().with("command_box"), Sense::click());
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, self.job.is_none(), "切换工程")
-        });
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "切换工程"));
         let p = ui.painter();
         p.rect(
             rect,
@@ -81,11 +206,10 @@ impl App {
             false,
         );
         let name = project
-            .root
-            .file_name()
-            .unwrap_or(project.root.as_os_str())
-            .to_string_lossy()
-            .into_owned();
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy())
+            .unwrap_or("打开工程".into());
+        let name = format!("{name}  /  {}", self.work.title());
         line(
             p,
             pos2(rect.left() + 30., rect.center().y),
@@ -103,14 +227,40 @@ impl App {
             false,
         );
         focus_ring(ui, &response);
-        let path = project.root.display().to_string();
-        if response
-            .on_hover_text(format!("{path}\n点击打开其他工程"))
-            .clicked()
-            && self.job.is_none()
-        {
-            self.opening = true;
+        let path = project.map_or(String::new(), |p| format!("{}\n", p.display()));
+        let popup = ui.id().with("switch_workspace");
+        let response = response.on_hover_text(format!("{path}切换工程、工作流或运行"));
+        if response.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup));
         }
+        egui::popup_below_widget(
+            ui,
+            popup,
+            &response,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_width(rect.width().max(260.) - 16.);
+                egui::ScrollArea::vertical()
+                    .max_height(420.)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        if row(
+                            ui,
+                            false,
+                            Lead::Icon(icon::FOLDER),
+                            "打开其他工程",
+                            None,
+                            &[],
+                        )
+                        .clicked()
+                        {
+                            self.opening = true;
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        self.navigation(ui, true);
+                    });
+            },
+        );
     }
 
     fn settings_menu(&mut self, ui: &mut Ui) {
@@ -162,45 +312,7 @@ impl App {
         .corner_radius(3)
         .min_size(vec2(0., 24.));
         egui::menu::menu_custom_button(ui, trigger, |ui| {
-            ui.set_width(300.);
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            let refresh_interval = Duration::from_secs(2);
-            if self
-                .connection_status
-                .as_ref()
-                .is_none_or(|(checked, _)| checked.elapsed() >= refresh_interval)
-            {
-                self.connection_status = Some((
-                    std::time::Instant::now(),
-                    runner::require_pi_chatgpt().map_err(|e| e.to_string()),
-                ));
-            }
-            ui.ctx().request_repaint_after(refresh_interval);
-            ui.label(title(t, "Pi · ChatGPT 订阅", 14.));
-            if let Some((_, status)) = &self.connection_status {
-                match status {
-                    Ok(()) => {
-                        ui.colored_label(t.ok, "已在 Pi 中授权");
-                    }
-                    Err(message) => {
-                        ui.colored_label(t.fg2, "等待 Pi 授权")
-                            .on_hover_text(message);
-                    }
-                }
-            }
-            ui.horizontal_wrapped(|ui| {
-                if button(ui, "在 Pi 中登录 ChatGPT…", Kind::Primary).clicked() {
-                    if let Err(e) = runner::login(Route::PiChatGpt) {
-                        self.connection_status =
-                            Some((std::time::Instant::now(), Err(e.to_string())));
-                        self.status = format!("{e:#}");
-                    }
-                }
-                if button(ui, "刷新状态", Kind::Secondary).clicked() {
-                    self.connection_status = None;
-                    ui.ctx().request_repaint();
-                }
-            });
+            self.connections.menu(ui);
         });
     }
 }
@@ -254,4 +366,58 @@ fn theme_card(ui: &mut Ui, candidate: &Theme, selected: bool) -> egui::Response 
         if selected { t.strong } else { t.fg },
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_result_updates_the_connections_menu_in_both_themes() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, CODE_FONTS[0]);
+        let (tx, rx) = mpsc::channel();
+        let mut menu = Connections {
+            pending: Some(rx),
+            signing_in: Some(Provider::Gemini),
+            ..Default::default()
+        };
+        let rows = Provider::ALL
+            .into_iter()
+            .map(|provider| Connection {
+                provider,
+                state: if provider == Provider::Gemini {
+                    AuthStatus::Ready(auth::AccountSummary {
+                        mode: provider.mode(),
+                        runtime: "Antigravity CLI",
+                    })
+                } else {
+                    AuthStatus::NotLoggedIn
+                },
+            })
+            .collect();
+        tx.send((rows, None)).unwrap();
+        menu.poll();
+        assert!(menu.pending.is_none() && menu.signing_in.is_none());
+        for palette in THEMES {
+            apply_theme(&ctx, palette);
+            let frame = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| menu.menu(ui));
+            });
+            for label in [
+                "Claude",
+                "GPT",
+                "Gemini",
+                "Google OAuth · 已连接",
+                "刷新",
+                "重新登录",
+            ] {
+                assert!(
+                    frame.shapes.iter().any(|item| matches!(&item.shape,
+                    egui::Shape::Text(text) if text.galley.text() == label)),
+                    "未绘制 {label}"
+                );
+            }
+        }
+    }
 }

@@ -18,6 +18,13 @@ impl App {
                     ui.horizontal_centered(|ui| {
                         ui.add_space(8.);
                         ui.label(title(t, "工程", 12.));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, icon::ARROWS_CLOCKWISE, "重新读取工作流").clicked()
+                            {
+                                let result = self.rescan();
+                                self.report(result);
+                            }
+                        });
                     });
                 });
                 egui::ScrollArea::vertical()
@@ -30,121 +37,152 @@ impl App {
     }
 
     fn sidebar_rows(&mut self, ui: &mut Ui) {
-        let scan_label = if self.scan.is_some() {
-            "读取文档和代码…"
-        } else if self.nodes.is_empty() {
-            "生成初始图"
-        } else {
-            "扫描补全工程图"
-        };
-        if ui
-            .add_enabled_ui(self.scan.is_none() && self.job.is_none(), |ui| {
-                row(
-                    ui,
-                    false,
-                    Lead::Icon(icon::TREE_STRUCTURE),
-                    scan_label,
-                    None,
-                    &[],
-                )
-            })
-            .inner
-            .on_hover_text(
-                "扫描本地设计文档和源码，添加缺少的模块和依赖。保留已有节点、布局和人工约束。",
-            )
-            .clicked()
-        {
-            self.scan_project(true);
-        }
-        if row(
-            ui,
-            false,
-            Lead::Icon(icon::PLUS),
-            "新建模块",
-            None,
-            &["Ctrl", "N"],
-        )
-        .clicked()
-        {
-            self.new_module(ui.ctx());
-        }
-        let open = ui
-            .add_enabled_ui(self.job.is_none(), |ui| {
-                row(ui, false, Lead::Icon(icon::FOLDER), "打开工程", None, &[])
-            })
-            .inner;
-        if open.clicked() {
+        if row(ui, false, Lead::Icon(icon::FOLDER), "打开工程", None, &[]).clicked() {
             self.opening = true;
         }
-        let mut chosen = None;
-        let turns: Vec<_> = self
-            .nodes
-            .iter()
-            .rev()
-            .filter(|n| n.kind == "Turn")
-            .take(5)
-            .map(|n| (n.id, n.title.clone(), n.status.clone()))
-            .collect();
-        if !turns.is_empty() {
+        self.navigation(ui, false);
+    }
+
+    pub(super) fn navigation(&mut self, ui: &mut Ui, menu: bool) {
+        let count = self.work.runs.iter().filter(|r| r.wait.is_some()).count();
+        let mut workflow = None;
+        let mut run = None;
+        for (i, name) in ["等我处理", "工作流", "运行记录"].iter().enumerate() {
             ui.add_space(8.);
-            if group_header(ui, "最近对话", Some(self.recent_open)).clicked() {
-                self.recent_open = !self.recent_open;
+            let open = !self.work.collapsed[i];
+            let label = if i == 0 {
+                format!("{name}  {count}")
+            } else {
+                name.to_string()
+            };
+            if group_header(ui, &label, Some(open)).clicked() {
+                self.work.collapsed[i] = open;
             }
-            if self.recent_open {
-                for (id, title, status) in turns {
-                    let label = if status == "已完成" {
-                        format!("#{id}")
-                    } else {
-                        status.clone()
-                    };
-                    if row(
-                        ui,
-                        self.selected == Some(id),
-                        Lead::Status(&status),
-                        &title,
-                        Some(&label),
-                        &[],
-                    )
-                    .on_hover_text(format!("{title}\n{status} · #{id}"))
-                    .clicked()
-                    {
-                        chosen = Some(id);
-                    }
-                }
+            if !open {
+                continue;
             }
-        }
-        let modules: Vec<_> = self
-            .nodes
-            .iter()
-            .filter(|n| n.kind == "Module")
-            .map(|n| (n.id, n.title.clone()))
-            .collect();
-        if !modules.is_empty() {
-            ui.add_space(8.);
-            group_header(ui, "模块", None);
-            for (id, title) in modules {
+            if i == 1 {
                 if row(
                     ui,
-                    self.selected == Some(id),
-                    Lead::Icon(icon::CUBE),
-                    &title,
+                    false,
+                    Lead::Icon(icon::PLUS),
+                    "对话新建工作流",
                     None,
                     &[],
                 )
-                .on_hover_text(&title)
                 .clicked()
                 {
-                    chosen = Some(id);
+                    if menu {
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    self.begin_architect();
+                    return;
+                }
+                for entry in &self.work.definitions {
+                    let active =
+                        self.work.dir.as_ref() == Some(&entry.path) && self.work.run_id.is_none();
+                    let lead = if entry.error.is_some() {
+                        Lead::Status("中断")
+                    } else {
+                        Lead::Icon(icon::FLOW_ARROW)
+                    };
+                    if row(ui, active, lead, &entry.name, None, &[])
+                        .on_hover_text(
+                            entry
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| entry.path.display().to_string()),
+                        )
+                        .clicked()
+                    {
+                        workflow = Some(entry.path.clone());
+                    }
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                if row(
+                    ui,
+                    false,
+                    Lead::Icon(icon::FOLDER_OPEN),
+                    "打开共享工作流",
+                    None,
+                    &[],
+                )
+                .clicked()
+                {
+                    workflow = rfd::FileDialog::new()
+                        .set_title("选择含 workflow.json 的目录")
+                        .pick_folder();
+                }
+                continue;
+            }
+            let mut empty = true;
+            for item in self.work.runs.iter().filter(|r| i == 2 || r.wait.is_some()) {
+                empty = false;
+                let label = format!("#{}  {}", item.id, item.requirement);
+                let secs = item.elapsed_seconds;
+                let elapsed = if secs >= 3600 {
+                    format!("{}h{}m", secs / 3600, secs % 3600 / 60)
+                } else {
+                    format!("{}:{:02}", secs / 60, secs % 60)
+                };
+                let state = item.wait.map_or(item.status.as_str(), |w| w.as_str());
+                let trailing = if i == 0 {
+                    state.to_owned()
+                } else {
+                    format!("{state}  {elapsed}")
+                };
+                let dot = match item.status {
+                    pinode::flow::RunStatus::Done => "通过",
+                    pinode::flow::RunStatus::Waiting
+                        if item.wait != Some(pinode::flow::Wait::Confirm) =>
+                    {
+                        "中断"
+                    }
+                    _ => item.status.as_str(),
+                };
+                let tip = format!(
+                    "#{} · {}\n{}\n{} · {}\n{}",
+                    item.id, item.name, item.requirement, item.created, state, item.branch
+                );
+                if row(
+                    ui,
+                    self.work.run_id == Some(item.id),
+                    Lead::Status(dot),
+                    &label,
+                    Some(&trailing),
+                    &[],
+                )
+                .on_hover_text(tip)
+                .clicked()
+                {
+                    run = Some(item.id);
                 }
             }
+            if empty {
+                ui.horizontal(|ui| {
+                    ui.add_space(9.);
+                    ui.weak(if i == 0 {
+                        "暂无待办"
+                    } else {
+                        "暂无运行"
+                    });
+                });
+            }
         }
-        if let Some(id) = chosen {
-            self.show_node(id);
+        if menu && (run.is_some() || workflow.is_some()) {
+            ui.memory_mut(|m| m.close_popup());
+        }
+        if let Some(id) = run {
+            self.show_right = true;
+            let result = self.show_run(id);
+            self.report(result);
+        } else if let Some(path) = workflow {
+            let result = self.load_workflow(path, None);
+            self.report(result);
         }
     }
 }
 
-/// Section labels share a compact weight and a persistent disclosure affordance.
 fn group_header(ui: &mut Ui, text: &str, open: Option<bool>) -> egui::Response {
     let t = theme(ui.ctx());
     let sense = if open.is_some() {

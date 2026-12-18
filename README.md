@@ -25,6 +25,32 @@ $cli = './target/release/pinode-cli.exe'
 
 ## 工作流
 
+桌面端打开 Git 工程后，左侧会列出待办、工程内工作流和运行记录，也可以选择共享工作流目录。点击标题栏中间的工程名可切换工程、工作流或运行。
+
+* 在画布底部输入需求，按 Ctrl+Enter 或点击「执行」发起新运行。后台 CLI 独立执行，关闭桌面窗口后仍可继续。发布或复制程序时，请把同版本的 `pinode.exe` 和 `pinode-cli.exe` 放在一起。
+* 点击节点查看「Loop 过程」和「定义与产出」。在「等我处理」中选择待办可打开审批材料。打回时需填写意见。
+* 在工作流定义中可编辑节点正文及订阅模型。查看历史运行时显示当时的快照，「编辑源工作流」会切回原目录，改动在新运行中生效。重跑使用当次运行保存的定义。
+* 拖动画布空白处平移，滚轮围绕指针缩放。双击节点聚焦，Ctrl+0 聚焦选中节点，Ctrl+B 和 Ctrl+J 切换两侧面板。
+
+### 节点对话和对话建图
+
+点击节点默认打开「对话」。可以切换本轮对话使用的订阅模型，模型选择不会直接修改工作流。对话会参考节点定义、上游资料、运行结果和日志。运行记录中的对话可以只读查看对应工作副本。提案展示修改前后差异及下游影响，工作流修改需要确认。选择「仅应用到本次并重跑本节点」会更新该运行的有效定义，保留原始快照和源工作流。
+
+没有工作流时，右侧直接显示「对话建图」。也可点击左侧「+ 对话新建工作流」。模型只读查看项目，在画布上生成提案预览。核对命令、权限和节点正文后确认保存。已存在的同名目录不会被覆盖，保存后可在画布底部单独发起运行。
+
+以下是 CLI 示例。把运行编号和提案编号换成实际返回值，使用已登录的订阅模型。对话返回的 `id` 是助手消息编号，只有带待处理提案的回复可以应用。
+
+```powershell
+$cli = './target/release/pinode-cli.exe'
+& $cli --project . --json flow architect --model anthropic/claude-opus-5-5 --message '设计一个三步检查流程，先和我确认需求'
+& $cli --project . --json flow chat workflows/pinode-dev implement --run 1 --model openai-codex/gpt-6.2-sol --message '解释上次失败原因，提出节点修改建议'
+& $cli --project . --json flow apply 12 workflow    # 写入工作流
+& $cli --project . --json flow apply 14 rerun       # 仅用于对应运行并重跑
+& $cli --project . --json flow apply 16 ignore      # 忽略
+```
+
+### 工作流执行
+
 一条工作流是一个目录：`workflow.json` 写有哪些节点、怎么交接，`nodes/` 下每个节点一份说明。节点分三种：调用 agent、运行命令、等你确认。一次运行把一份需求交给工作流，在产品仓库的独立副本里执行，提交留在 `pinode/run-<编号>` 分支，由你决定是否合并。格式见[方案](docs/graph-engine.md)。
 
 PiNode 用 [workflows/pinode-dev](workflows/pinode-dev/workflow.json) 开发自身：写方案 → 你确认 → 实现 → 构建和测试 → 验收 → 提交。agent 由 Pi 用 Claude 订阅执行，首次使用先运行 `pi auth login anthropic`。
@@ -39,13 +65,20 @@ $cli = './target/release/pinode-cli.exe'
 & $cli flow decide 1 pass --note '补充要求'
 & $cli flow decide 1 reject --note '要改什么'
 & $cli flow show 1 implement                      # 某个节点的输入、产出、费用和被拦的调用
+& $cli flow show 1 implement --events             # 按尝试和序号查看增量、工具结果与错误
+& $cli flow rerun 1 implement                     # 从最近一次有效的实现步骤开始重跑
 & $cli flow resume 1                              # 中断或停止后继续
 ```
 
+用 `--project . --json flow view workflows/pinode-dev` 导出可编辑的 JSON。`workflow` 是定义，`bodies` 按节点 ID 存正文，`edges` 由读取关系和回边推导。编辑后用 `--project . --json flow save FILE` 校验并保存到 `workflows/<工作流名称>/`。要写回原目录或外部共享目录，显式加 `--dir PATH`。保存不会自动提交 Git。
+
+`flow messages SCOPE [--append FILE]` 读写本地对话记录。两个文件都用 UTF-8 JSON。建图会话可用 `{"scope":"architect","project":"."}`，节点会话可用 `{"scope":"node","project":".","workflow":"workflows/pinode-dev","node_id":"implement","run_id":1}`。省略运行编号时记录单独保存。消息示例为 `{"role":"user","content":"解释这次改动"}`，可选 `proposal_json` 保存提案。此命令只操作历史记录。
+
+* 重跑沿用该次运行保存的工作流和需求，复用检查点之前的产出。它还原独立副本的代码、暂存区和运行分支，再顺序执行目标及其后的步骤。旧记录仍可查看，已发生的外部操作不会撤销。工作副本或复用的输入被手动修改时重跑会停止。
 * 运行从产品仓库的最近一次提交开始，看不到未提交的改动。下一次运行前先合并上一次的成果。
 * 同一时间只执行一个运行，等你确认时不占用。执行中的命令行窗口被关掉，运行会标为中断，可用 `resume` 继续。
 * 用到套餐之外的额外用量时运行会停下。等额度恢复后 `resume`，或加 `--allow-extra-usage` 允许扣费。
-* 运行记录和副本在 `%LOCALAPPDATA%\PiNode` 的 `flow.sqlite`、`runs` 和 `cache` 中。桌面目前还看不到工作流，只能用命令行。
+* 运行记录和副本在 `%LOCALAPPDATA%\PiNode` 的 `flow.sqlite`、`runs` 和 `cache` 中。桌面和 CLI 共用这些记录。
 
 要查看新编译的桌面程序，运行 `./dev.ps1 -Build`。它打开 `target/preview` 下的副本，不占用发布文件。
 

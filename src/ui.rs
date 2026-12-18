@@ -1,40 +1,33 @@
+use pinode::flow::background;
 mod canvas;
+mod chat;
 #[cfg(windows)]
 mod chrome;
 mod composer;
+#[expect(
+    dead_code,
+    reason = "Preserve the shared design controls, including the legacy wire drawing helper"
+)]
 mod design;
 mod inspector;
 mod sidebar;
+mod timeline;
 mod title_bar;
 mod view_control;
 mod welcome;
-use crate::{
-    project::{self, DecisionScope, Node, Project, TurnContext, git},
-    runner::{self, Route},
-};
-use anyhow::{Context, Result, ensure};
+mod workspace;
+use anyhow::Result;
 use canvas::Canvas;
 use design::*;
 use eframe::egui::{self, Pos2, Rect, RichText, Stroke, vec2};
-use pinode::bootstrap;
-use rusqlite::params;
-use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
-    },
-    thread,
-    time::{Duration, Instant},
-};
+use pinode::{sys, view_control::Server};
+use std::path::{Path, PathBuf};
 
-const PROJECT_REFRESH_INTERVAL: Duration = Duration::from_millis(400);
 const FONT_SETTING: &str = "ui-font.txt";
 const THEME_SETTING: &str = "ui-theme.txt";
 
 fn load_setting(name: &str) -> Option<String> {
-    let dir = project::data_dir().ok()?;
+    let dir = sys::data_dir().ok()?;
     Some(
         std::fs::read_to_string(dir.join(name))
             .ok()?
@@ -44,7 +37,7 @@ fn load_setting(name: &str) -> Option<String> {
 }
 
 fn save_setting(name: &str, value: &str) -> Result<()> {
-    let dir = project::data_dir()?;
+    let dir = sys::data_dir()?;
     std::fs::create_dir_all(&dir)?;
     Ok(std::fs::write(dir.join(name), value)?)
 }
@@ -52,469 +45,151 @@ fn save_setting(name: &str, value: &str) -> Result<()> {
 /// Right sidebar pages.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
-    Detail,
+    Chat,
     Process,
-    Context,
+    Definition,
 }
 
-struct Job {
-    id: i64,
-    started: Instant,
-    events: Receiver<String>,
-    done: Receiver<Result<(String, String)>>,
-    pending_events: Vec<String>,
-    result: Option<Result<(String, String)>>,
-    cancel: Arc<AtomicBool>,
-}
 pub struct App {
-    scan: Option<(bool, Receiver<Result<bootstrap::Graph>>)>,
-    sources: std::collections::HashMap<i64, bootstrap::Module>,
-    project: Option<Project>,
-    view_control: Option<pinode::view_control::Server>,
-    data_version: i64,
-    next_project_refresh: Instant,
-    nodes: Vec<Node>,
-    links: Vec<(i64, i64)>,
-    canvas: Canvas,
-    pinned_parent: Option<i64>,
-    connection_status: Option<(std::time::Instant, Result<(), String>)>,
-    selected: Option<i64>,
+    project: Option<PathBuf>,
+    recent: Vec<PathBuf>,
+    db: Option<pinode::flow::Flow>,
+    #[cfg(test)]
+    _isolated: tempfile::TempDir,
+    work: workspace::Workspace,
+    chat: chat::Panel,
+    job: Option<background::Job>,
+    stop_job: Option<background::Job>,
+    view_control: Option<Server>,
     path: String,
-    font: String,
     opening: bool,
     open_error: Option<String>,
-    title: String,
-    creating_module: bool,
-    composer_height: f32,
-    prompt: String,
-    decision: String,
-    decision_scope: DecisionScope,
-    route: Route,
-    model: String,
+    font: String,
+    connections: title_bar::Connections,
+    canvas: Canvas,
+    composer: Option<composer::Composer>,
+    show_left: bool,
+    show_right: bool,
+    tab: Tab,
     status: String,
     last_error: Option<String>,
     detail: Option<(String, String)>,
-    turn_context: Option<(i64, TurnContext)>,
-    events: Option<(i64, Vec<String>)>,
-    show_left: bool,
-    show_right: bool,
-    recent_open: bool,
-    tab: Tab,
-    job: Option<Job>,
-    compare: Option<i64>,
-    closing: bool,
-    link_to: Option<i64>,
 }
-impl Drop for App {
-    fn drop(&mut self) {
-        self.view_control = None;
-        if let Some(j) = &self.job {
-            j.cancel.store(true, Ordering::Relaxed)
-        }
-    }
-}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
         #[cfg(windows)]
         chrome::round_window(cc);
+        let ctx = &cc.egui_ctx;
         let font = load_setting(FONT_SETTING)
             .filter(|f| CODE_FONTS.contains(&f.as_str()))
             .unwrap_or_else(|| CODE_FONTS[0].into());
-        install_fonts(&cc.egui_ctx, &font);
+        install_fonts(ctx, &font);
         apply_theme(
-            &cc.egui_ctx,
+            ctx,
             find_theme(&load_setting(THEME_SETTING).unwrap_or_default()),
         );
-        let mut s = Self {
-            scan: None,
-            sources: Default::default(),
+        let recent: Vec<PathBuf> = load_setting("recent.json")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        #[cfg(not(test))]
+        let db = pinode::flow::Flow::open();
+        #[cfg(test)]
+        let isolated = tempfile::tempdir().unwrap();
+        #[cfg(test)]
+        let db = pinode::flow::Flow::open_in(isolated.path().into());
+        let db_error = db.as_ref().err().map(|e| format!("{e:#}"));
+        let mut app = Self {
+            db: db.ok(),
+            #[cfg(test)]
+            _isolated: isolated,
+            recent,
+            work: Default::default(),
+            chat: Default::default(),
+            job: None,
+            stop_job: None,
             project: None,
             view_control: None,
-            data_version: 0,
-            next_project_refresh: Instant::now(),
-            nodes: vec![],
-            links: vec![],
-            canvas: Canvas::default(),
-            pinned_parent: None,
-            connection_status: None,
-            selected: None,
             path: String::new(),
-            font,
             opening: false,
             open_error: None,
-            title: String::new(),
-            creating_module: false,
-            composer_height: 170.,
-            prompt: String::new(),
-            decision: String::new(),
-            decision_scope: DecisionScope::Task,
-            route: Route::default(),
-            model: runner::GPT_MODEL.into(),
-            status: String::new(),
+            font,
+            connections: Default::default(),
+            canvas: Canvas::default(),
+            composer: None,
+            show_left: true,
+            show_right: true,
+            tab: Tab::Definition,
+            status: "未加载工作流".into(),
             last_error: None,
             detail: None,
-            turn_context: None,
-            events: None,
-            show_left: true,
-            show_right: false,
-            recent_open: true,
-            tab: Tab::Detail,
-            job: None,
-            compare: None,
-            link_to: None,
-            closing: false,
         };
-        let startup = start.map(Ok).unwrap_or_else(|| {
-            if let Ok(saved) =
-                std::fs::read_to_string(project::data_dir()?.join("last-project.txt"))
-            {
-                let p = PathBuf::from(saved);
-                if p.is_dir() {
-                    return Ok(p);
-                }
+        if let Some(path) = start {
+            if let Err(error) = app.open(&path) {
+                app.opening = true;
+                app.open_error = Some(format!("{error:#}"));
             }
-            project::demo()
-        });
-        if let Err(e) = startup.and_then(|p| {
-            s.path = p.display().to_string();
-            s.open(&p)
-        }) {
-            s.open_error = Some(e.to_string());
-            s.opening = true;
+        } else {
+            let opened = std::env::current_dir()
+                .ok()
+                .is_some_and(|path| app.open(&path).is_ok());
+            if !opened {
+                app.opening = true;
+            }
         }
-        s
+        if db_error.is_some() {
+            app.last_error = db_error;
+        }
+        app
     }
-    fn p(&self) -> Result<&Project> {
-        self.project.as_ref().context("请先打开工程")
-    }
+
     fn open(&mut self, path: &Path) -> Result<()> {
-        ensure!(self.job.is_none(), "请等待本轮结束");
-        if self.project.as_ref().is_none_or(|p| p.root != path) {
-            let p = Project::open(path)?;
-            self.path = p.root.to_string_lossy().to_string();
-            std::fs::write(project::data_dir()?.join("last-project.txt"), &self.path)?;
-            self.view_control = pinode::view_control::Server::start(&p.root).ok();
-            self.project = Some(p);
-            self.scan = None;
-            self.canvas = Canvas::default();
-            self.pinned_parent = None;
-            self.compare = None;
-            self.title.clear();
-            self.prompt.clear();
-            self.selected = None;
-            self.tab = Tab::Detail;
-            self.creating_module = false;
-            self.decision.clear();
-            self.decision_scope = DecisionScope::Task;
-            self.detail = None;
-            self.turn_context = None;
-            self.events = None;
-            self.link_to = None;
+        let root = PathBuf::from(sys::git(path, &["rev-parse", "--show-toplevel"])?);
+        let mut workspace = workspace::Workspace::default();
+        if let Some(db) = &self.db {
+            workspace.reload_runs(db, &root)?;
         }
-        self.reload()?;
+        workspace.definitions = pinode::flow::discover(&root)?;
+        if self.project.as_ref() != Some(&root) {
+            self.view_control = None;
+            self.view_control = Server::start(&root).ok();
+        }
+        self.canvas = Canvas::default();
+        self.composer = None;
+        self.work = workspace;
+        self.detail = None;
+        self.path = root.display().to_string();
+        self.project = Some(root.clone());
+        self.status = "对话建图 · 确认后保存到工程".into();
+        if self.work.definitions.iter().all(|w| w.error.is_some()) {
+            self.show_right = true;
+            self.tab = Tab::Chat;
+        }
+        let active = self
+            .work
+            .runs
+            .iter()
+            .find(|r| r.status == pinode::flow::RunStatus::Running)
+            .map(|r| r.id);
+        if let Some(id) = active {
+            self.show_run(id)?;
+        } else if let Some(w) = self.work.definitions.iter().find(|w| w.error.is_none()) {
+            self.load_workflow(w.path.clone(), None)?;
+        }
+        self.recent.retain(|p| p != &root);
+        self.recent.insert(0, root);
+        self.recent.truncate(8);
+        if !cfg!(test) {
+            save_setting("recent.json", &serde_json::to_string(&self.recent)?)?;
+        }
         self.open_error = None;
         self.last_error = None;
         self.opening = false;
-        self.status.clear();
-        if self.nodes.is_empty() && self.scan.is_none() {
-            self.scan_project(false);
-        }
         Ok(())
     }
-    fn scan_project(&mut self, extend: bool) {
-        if self.scan.is_some() {
-            return;
-        }
-        let Some(p) = &self.project else { return };
-        let root = p.root.clone();
-        let (tx, rx) = mpsc::channel();
-        self.scan = Some((extend, rx));
-        self.status = "正在读取设计文档和代码，生成工程图…".into();
-        thread::spawn(move || {
-            let _ = tx.send(bootstrap::scan(&root));
-        });
-    }
-    fn poll_scan(&mut self, ctx: &egui::Context) -> Result<()> {
-        let Some((extend, rx)) = &self.scan else {
-            return Ok(());
-        };
-        let extend = *extend;
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(100));
-                return Ok(());
-            }
-            Err(_) => Err(anyhow::anyhow!("扫描已中断，可在工程导航中重试")),
-        };
-        self.scan = None;
-        let graph = result?;
-        let added = bootstrap::apply(self.p()?, &graph, extend)?;
-        self.reload()?;
-        if added.modules > 0 {
-            self.canvas.fit();
-        }
-        self.status = graph.description(&added);
-        Ok(())
-    }
-    fn reload(&mut self) -> Result<()> {
-        let project = self.p()?;
-        let version = project.data_version()?;
-        let transaction = project.db.unchecked_transaction()?;
-        let nodes = project.nodes()?;
-        let sources = bootstrap::reports(project)?;
-        let links = transaction
-            .prepare("SELECT src,dst FROM links")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        transaction.commit()?;
-        let refresh_decision = self.node(self.selected).is_some_and(|node| {
-            self.decision == node.decision && self.decision_scope == node.decision_scope
-        });
-        self.nodes = nodes;
-        self.sources = sources;
-        self.links = links;
-        self.data_version = version;
-        self.events = None;
-        self.canvas.relayout(&self.nodes);
-        if refresh_decision
-            && let Some((scope, decision)) = self
-                .node(self.selected)
-                .map(|node| (node.decision_scope, node.decision.clone()))
-        {
-            self.decision_scope = scope;
-            self.decision = decision;
-        }
-        Ok(())
-    }
-    fn refresh_project(&mut self, ctx: &egui::Context) -> Result<()> {
-        let Some(project) = &self.project else {
-            return Ok(());
-        };
-        let now = Instant::now();
-        if now >= self.next_project_refresh {
-            self.next_project_refresh = now + PROJECT_REFRESH_INTERVAL;
-            ctx.request_repaint_after(PROJECT_REFRESH_INTERVAL);
-            if !self.canvas.is_dragging_module()
-                && (project.recover_interrupted()? || project.data_version()? != self.data_version)
-            {
-                self.reload()?;
-            }
-        } else {
-            ctx.request_repaint_after(self.next_project_refresh - now);
-        }
-        Ok(())
-    }
-    fn node(&self, id: Option<i64>) -> Option<&Node> {
-        self.nodes.iter().find(|n| Some(n.id) == id)
-    }
-    fn choose(&mut self, id: Option<i64>) {
-        self.creating_module = false;
-        self.show_right = id.is_some();
-        if self.node(id).is_some_and(|n| n.kind == "Module") {
-            self.tab = Tab::Detail;
-        }
-        if self.selected == id {
-            return;
-        }
-        self.selected = id;
-        self.decision_scope = self
-            .node(id)
-            .map_or(DecisionScope::Task, |n| n.decision_scope);
-        self.decision = self
-            .node(id)
-            .map(|n| n.decision.clone())
-            .unwrap_or_default();
-        self.detail = None;
-        self.link_to = None;
-    }
-    fn show_node(&mut self, id: i64) {
-        let mut parent = self.node(Some(id)).and_then(|n| n.parent);
-        while let Some(ancestor) = parent {
-            self.canvas.expand(ancestor);
-            parent = self.node(parent).and_then(|n| n.parent);
-        }
-        self.choose(Some(id));
-        self.canvas.reveal(id);
-    }
-    fn new_module(&mut self, ctx: &egui::Context) {
-        self.choose(None);
-        self.creating_module = true;
-        self.title.clear();
-        self.show_right = true;
-        self.tab = Tab::Detail;
-        ctx.memory_mut(|m| m.request_focus(egui::Id::new("module_name")));
-    }
+
     fn toggle_sidebar(&mut self) {
         self.show_left = !self.show_left;
-    }
-    fn add(&mut self, parent: Option<&Node>) -> Result<()> {
-        let id = self.p()?.add(parent, &self.title)?;
-        self.title.clear();
-        self.reload()?;
-        self.show_node(id);
-        Ok(())
-    }
-    fn workdir(&self, id: i64) -> Result<PathBuf> {
-        Ok(self.p()?.runs.join(id.to_string()))
-    }
-    fn open_workdir(&self, id: i64) -> Result<()> {
-        project::command(if cfg!(target_os = "macos") {
-            "open"
-        } else if cfg!(windows) {
-            "explorer.exe"
-        } else {
-            "xdg-open"
-        })
-        .arg(self.workdir(id)?)
-        .spawn()?;
-        Ok(())
-    }
-    fn begin(&mut self, n: &Node) -> Result<()> {
-        ensure!(self.job.is_none(), "已有任务运行中");
-        if self.route == Route::PiChatGpt {
-            runner::require_pi_chatgpt()?;
-        }
-        if self.route == Route::Pi {
-            ensure!(self.model.contains('/'), "请填写 provider/model");
-        }
-        let route = self.route;
-        let model = self.model.trim().to_owned();
-        let label = match route {
-            Route::PiChatGpt => format!("Pi · ChatGPT 订阅 · {}", runner::GPT_MODEL),
-            Route::Pi => format!("Pi · {model}"),
-            _ => route.name().into(),
-        };
-        let prompt = if route == Route::RustTests && self.prompt.trim().is_empty() {
-            "运行 cargo test".to_owned()
-        } else {
-            self.prompt.clone()
-        };
-        let (id, base, input) = self.p()?.start(n, &prompt, &label)?;
-        let dir = self.workdir(id)?;
-        let root = self.p()?.root.clone();
-        self.prompt.clear();
-        if route == Route::Manual {
-            match project::create_worktree(&root, &dir, &base) {
-                Ok(()) => {
-                    self.p()?.await_manual_snapshot(id)?;
-                }
-                Err(e) => self.p()?.finish(id, Err(e))?,
-            }
-        } else {
-            let (send, done) = mpsc::channel();
-            let (live, events) = mpsc::channel();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let stop = cancel.clone();
-            let session = self.p()?.keep_session_alive();
-            thread::spawn(move || {
-                let _session = session;
-                let result = (|| {
-                    project::create_worktree(&root, &dir, &base)?;
-                    let reply = runner::execute(route, &dir, &input, &model, stop, &live)?;
-                    let snapshot = project::snapshot(&dir)?;
-                    Ok((reply, snapshot))
-                })();
-                let _ = send.send(result);
-            });
-            self.job = Some(Job {
-                id,
-                started: Instant::now(),
-                done,
-                events,
-                pending_events: Vec::new(),
-                result: None,
-                cancel,
-            });
-        }
-        self.reload()?;
-        self.show_node(id);
-        Ok(())
-    }
-    fn poll(&mut self) -> Result<()> {
-        let Some(j) = &mut self.job else {
-            return Ok(());
-        };
-        // Once done is delivered, every event sent by this worker is already queued.
-        if j.result.is_none() {
-            j.result = match j.done.try_recv() {
-                Ok(r) => Some(r),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(anyhow::anyhow!("执行线程已停止")))
-                }
-            };
-        }
-        j.pending_events.extend(j.events.try_iter());
-        let id = j.id;
-        let project = self.project.as_ref().context("请先打开工程")?;
-        if let Some(last) = j.pending_events.last() {
-            let transaction = project.db.unchecked_transaction()?;
-            {
-                let mut statement = transaction.prepare("INSERT INTO events VALUES(?,?)")?;
-                for event in &j.pending_events {
-                    statement.execute(params![id, event])?;
-                }
-            }
-            transaction.commit()?;
-            self.status.clone_from(last);
-            match &mut self.events {
-                Some((cached, rows)) if *cached == id => rows.append(&mut j.pending_events),
-                _ => j.pending_events.clear(),
-            }
-        }
-        let finished = match &j.result {
-            Some(result) => {
-                project.finish_ref(id, result)?;
-                true
-            }
-            None => false,
-        };
-        if !finished {
-            return Ok(());
-        }
-        self.job = None;
-        self.reload()?;
-        self.status = format!("Turn #{id} · {}", self.node(Some(id)).unwrap().status);
-        Ok(())
-    }
-    fn diff(&mut self, n: &Node) -> Result<()> {
-        let base = self
-            .node(self.compare)
-            .map(|n| n.snapshot.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&n.base);
-        let diff = git(
-            &self.p()?.root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                base,
-                &n.snapshot,
-                "--",
-            ],
-        )?;
-        self.detail = Some((
-            "版本差异".into(),
-            if diff.is_empty() {
-                "两个版本的文件内容相同。".into()
-            } else {
-                diff
-            },
-        ));
-        Ok(())
-    }
-    fn save_decision(&mut self, id: i64, scope: DecisionScope) -> Result<()> {
-        self.p()?.save_decision(id, &self.decision, scope)?;
-        self.decision = self.decision.trim().to_owned();
-        self.reload()?;
-        self.status = if self.decision.trim().is_empty() {
-            "已清除记忆".into()
-        } else {
-            "已保存记忆".into()
-        };
-        Ok(())
     }
     fn report(&mut self, r: Result<()>) {
         if let Err(e) = r {
@@ -524,9 +199,6 @@ impl App {
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
-        if self.job.is_none() && self.status.is_empty() {
-            return;
-        }
         let t = theme(ctx);
         egui::TopBottomPanel::bottom("status")
             .exact_height(STATUS_HEIGHT)
@@ -540,24 +212,6 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.;
                     let small = |text: String| RichText::new(text).size(12.).color(t.fg);
-                    if let Some(j) = &self.job {
-                        ui.add(egui::Spinner::new().size(10.).color(t.fg));
-                        let seconds = j.started.elapsed().as_secs();
-                        ui.label(small(format!(
-                            "#{} 运行中 · {}:{:02}",
-                            j.id,
-                            seconds / 60,
-                            seconds % 60
-                        )));
-                        ui.add_space(8.);
-                        if ui
-                            .add(egui::Button::new(small("停止".into())).frame(false))
-                            .clicked()
-                        {
-                            j.cancel.store(true, Ordering::Relaxed);
-                        }
-                        ui.add_space(8.);
-                    }
                     ui.add(egui::Label::new(small(self.status.clone())).truncate())
                         .on_hover_text(&self.status);
                 });
@@ -570,29 +224,14 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let poll = self.poll();
-        self.report(poll);
-        let scan = self.poll_scan(ctx);
-        self.report(scan);
-        let refresh = self.refresh_project(ctx);
-        self.report(refresh);
-        if ctx.input(|i| i.viewport().close_requested())
-            && let Some(j) = &self.job
-        {
-            self.closing = true;
-            j.cancel.store(true, Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        if self.closing && self.job.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if self.job.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
         #[cfg(windows)]
         chrome::resize_border(ctx);
-        let workspace = self.project.is_some() && !self.opening;
-        self.title_bar(ctx, workspace);
+        self.connections.poll();
+        let result = self.chat.poll(ctx);
+        self.report(result);
+        let polled = self.poll_workspace(ctx);
+        self.report(polled);
+        self.title_bar(ctx, !self.opening);
         if let Some(message) = self.last_error.clone() {
             egui::TopBottomPanel::top("error_notice")
                 .frame(
@@ -617,49 +256,36 @@ impl eframe::App for App {
                 });
         }
         let view_command = self.receive_view_command(ctx);
-        if !workspace {
+        if self.opening {
             self.welcome(ctx);
             return;
         }
         if ctx.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(
                 egui::Modifiers::COMMAND,
-                egui::Key::N,
+                egui::Key::B,
             ))
         }) {
-            self.new_module(ctx);
+            self.toggle_sidebar();
         }
-        {
-            if ctx.input_mut(|i| {
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    egui::Key::B,
-                ))
-            }) {
-                self.toggle_sidebar();
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::J,
+            ))
+        }) {
+            self.show_right = !self.show_right;
+        }
+
+        if !ctx.wants_keyboard_input() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.canvas.selected = None;
+                self.work.follow = false;
+                self.tab = Tab::Chat;
+                self.work.inspect = Default::default();
             }
-            if ctx.input_mut(|i| {
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    egui::Key::J,
-                ))
-            }) {
-                self.show_right = !self.show_right;
-            }
-            if !ctx.wants_keyboard_input()
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                self.choose(None);
-            }
-            if ctx.input_mut(|i| {
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    egui::Key::Num0,
-                ))
-            }) {
-                if let Some(id) = self.selected {
-                    self.canvas.focus(id);
-                }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
+                self.canvas.focus_selected();
             }
         }
         self.status_bar(ctx);

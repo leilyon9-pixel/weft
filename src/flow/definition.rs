@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, bail};
+use crate::files;
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,7 +14,7 @@ pub const COMMENT: &str = "comment";
 const CACHE: &str = "cache";
 const EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workflow {
     format: u32,
@@ -27,7 +28,7 @@ pub struct Workflow {
     pub requires: Vec<Requirement>,
     pub nodes: Vec<Node>,
     #[serde(skip)]
-    dir: PathBuf,
+    pub bodies: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -63,7 +64,7 @@ fn model_problems(model: &str, effort: &str) -> Vec<String> {
     problems
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requirement {
     pub name: String,
@@ -79,7 +80,7 @@ pub enum Kind {
     Human,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub id: String,
@@ -104,14 +105,14 @@ pub struct Node {
     agent: Option<Agent>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Give {
     Text(String),
     Choice { choices: Vec<String>, about: String },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OnFail {
     pub goto: String,
@@ -157,19 +158,294 @@ fn valid_id(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// A complete, editable bundle. Edges are display data, never an input to scheduling.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowView {
+    pub workflow: Workflow,
+    pub bodies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub edges: Vec<Edge>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    pub back: bool,
+}
+
+impl WorkflowView {
+    pub fn into_workflow(mut self) -> Result<Workflow> {
+        self.workflow.bodies = self.bodies;
+        self.workflow.validate()?;
+        Ok(self.workflow)
+    }
+}
+
+// Coordinate local readers with publication across processes, including
+// readers of read-only shared directories. No lock files in the Git project.
+fn definition_lock(write: bool) -> Result<fs::File> {
+    let home = crate::sys::data_dir()?;
+    fs::create_dir_all(&home)?;
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join("definitions.lock"))?;
+    if write {
+        fs2::FileExt::lock_exclusive(&lock)?;
+    } else {
+        fs2::FileExt::lock_shared(&lock)?;
+    }
+    Ok(lock)
+}
+
+const PREVIOUS: &str = ".pinode-previous";
+
+#[derive(Serialize)]
+pub struct WorkflowEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub error: Option<String>,
+}
+
+/// A broken definition stays visible without hiding its neighbours.
+pub fn discover(project: &Path) -> Result<Vec<WorkflowEntry>> {
+    let root = project.join("workflows");
+    if !root.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        if !path.join("workflow.json").is_file() {
+            continue;
+        }
+        let (name, error) = match Workflow::load(&path) {
+            Ok(w) => (w.name, None),
+            Err(e) => (
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                Some(format!("{e:#}")),
+            ),
+        };
+        found.push(WorkflowEntry { path, name, error });
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
 impl Workflow {
+    /// Edit the source only. Preserve inherited effort and optional worker.
+    pub fn edit_node(&mut self, id: &str, body: Option<String>, model: Option<&str>) -> Result<()> {
+        let node = self.node(id)?;
+        if let Some(model) = model {
+            ensure!(node.kind == Kind::Agent, "只有 agent 节点可以更换模型");
+            let (provider, name) = model.split_once('/').context("需要 提供方/模型")?;
+            let provider = crate::runtime::provider(provider)?;
+            ensure!(
+                !name.is_empty()
+                    && !name.contains(['/', ':'])
+                    && !name.chars().any(char::is_whitespace),
+                "模型 ID 无效"
+            );
+            if provider == crate::auth::Provider::Gemini {
+                crate::runtime::validate_gemini(name)?;
+            }
+            let mut agent = self.agent(node)?.clone();
+            agent.model = model.into();
+            self.nodes.iter_mut().find(|n| n.id == id).unwrap().agent = Some(agent);
+        }
+        if let Some(text) = body {
+            self.bodies.insert(id.into(), text);
+        }
+        Ok(())
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
-        let file = dir.join("workflow.json");
+        let _guard = definition_lock(false)?;
+        Self::read_bundle(dir)
+    }
+
+    fn read_bundle(dir: &Path) -> Result<Self> {
+        // If a writer was interrupted, the old manifest and every overwritten
+        // file remain together. Unchanged files are still in the original tree.
+        let previous = files::target(dir, PREVIOUS)?;
+        let interrupted = previous.try_exists()?;
+        let file = files::target(if interrupted { &previous } else { dir }, "workflow.json")?;
         let text =
             fs::read_to_string(&file).with_context(|| format!("无法读取 {}", file.display()))?;
         let mut workflow: Self =
             serde_json::from_str(&text).with_context(|| format!("{} 格式有误", file.display()))?;
-        workflow.dir = dir.to_owned();
-        let problems = workflow.problems();
+        for node in &workflow.nodes {
+            if valid_id(&node.id) {
+                let name = format!("nodes/{}.md", node.id);
+                let source = if interrupted && previous.join(&name).try_exists()? {
+                    &previous
+                } else {
+                    dir
+                };
+                if let Ok(path) = files::target(source, &name)
+                    && let Ok(text) = fs::read_to_string(&path)
+                {
+                    workflow.bodies.insert(node.id.clone(), text);
+                }
+            }
+        }
+        workflow.validate()?;
+        Ok(workflow)
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        let problems = self.problems();
         if !problems.is_empty() {
             bail!("工作流定义有误：\n- {}", problems.join("\n- "));
         }
-        Ok(workflow)
+        Ok(())
+    }
+
+    pub fn view(&self) -> WorkflowView {
+        let mut edges = Vec::new();
+        for node in &self.nodes {
+            for source in self.sources(node) {
+                edges.push(Edge {
+                    from: source.into(),
+                    to: node.id.clone(),
+                    back: false,
+                });
+            }
+            if let Some(back) = &node.on_fail {
+                edges.push(Edge {
+                    from: node.id.clone(),
+                    to: back.goto.clone(),
+                    back: true,
+                });
+            }
+        }
+        let mut workflow = self.clone();
+        let bodies = std::mem::take(&mut workflow.bodies);
+        WorkflowView {
+            workflow,
+            bodies,
+            edges,
+        }
+    }
+
+    pub fn save_in_project(&self, project: &Path) -> Result<PathBuf> {
+        self.write_project(project, false)
+    }
+
+    pub(super) fn write_project(&self, project: &Path, create: bool) -> Result<PathBuf> {
+        self.validate()?;
+        ensure!(!self.name.contains('/'), "工作流名称只能是单个目录名");
+        let root = files::target(project, "workflows")?;
+        fs::create_dir_all(&root)?;
+        let dir = files::target(&root, &self.name)?;
+        self.publish(&dir, None, create)?;
+        Ok(dir)
+    }
+
+    /// Stage a complete bundle on the destination volume before publishing it.
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        self.save_checked(dir, None)
+    }
+
+    pub fn save_checked(&self, dir: &Path, original: Option<&Workflow>) -> Result<()> {
+        self.publish(dir, original, false)
+    }
+
+    fn publish(&self, dir: &Path, original: Option<&Workflow>, create: bool) -> Result<()> {
+        self.validate()?;
+        let dir = std::path::absolute(dir)?;
+        let parent = dir.parent().context("缺少工作流父目录")?;
+        fs::create_dir_all(parent)?;
+        let stage = tempfile::tempdir_in(parent)?;
+        let nodes = stage.path().join("nodes");
+        fs::create_dir(&nodes)?;
+        let mut names = Vec::new();
+        for node in &self.nodes {
+            let name = format!("nodes/{}.md", node.id);
+            fs::write(
+                files::target(stage.path(), &name)?,
+                self.instructions(node)?,
+            )?;
+            names.push(name);
+        }
+        fs::write(
+            stage.path().join("workflow.json"),
+            format!("{}\n", serde_json::to_string_pretty(self)?),
+        )?;
+        names.push("workflow.json".to_owned());
+        let _guard = definition_lock(true)?;
+        ensure!(
+            !create || !dir.try_exists()?,
+            "同名工作流目录已存在，请改名后重新提案"
+        );
+        if let Some(expected) = original {
+            let current = Self::read_bundle(&dir)?;
+            ensure!(
+                current.bodies == expected.bodies
+                    && serde_json::to_vec(&current)? == serde_json::to_vec(expected)?,
+                "工作流已在别处修改，请刷新后重试"
+            );
+        }
+        if !dir.try_exists()? {
+            fs::rename(stage.path(), dir)?;
+            return Ok(());
+        }
+        // Replace only managed files. Shared workflows may contain other files
+        // and even a Git repository. Keep originals for rollback, publish JSON last.
+        let nodes = files::target(&dir, "nodes")?;
+        fs::create_dir_all(&nodes)?;
+        let previous = files::target(&dir, PREVIOUS)?;
+        ensure!(
+            !previous.try_exists()?,
+            "上次保存中断，旧文件保存在 {}",
+            previous.display()
+        );
+        let backup = tempfile::tempdir_in(parent)?;
+        let originals = backup.path().join("originals");
+        fs::create_dir_all(originals.join("nodes"))?;
+        let mut changes = Vec::new();
+        for name in names {
+            let file = files::target(&dir, &name)?;
+            let exists = file.try_exists()?;
+            if exists {
+                ensure!(file.is_file(), "{} 不是普通文件", file.display());
+                fs::copy(&file, originals.join(&name))?;
+            }
+            changes.push((name, file, exists));
+        }
+        // An atomic rename switches PiNode readers to the old snapshot until
+        // every replacement has succeeded. This also covers process termination.
+        fs::rename(&originals, &previous)?;
+        let mut applied = 0;
+        let publish = (|| -> Result<()> {
+            for (name, file, _) in &changes {
+                fs::rename(stage.path().join(name), file)?;
+                applied += 1;
+            }
+            fs::rename(&previous, &originals)?;
+            Ok(())
+        })();
+        if let Err(error) = publish {
+            for (name, file, existed) in changes[..applied].iter().rev() {
+                if *existed {
+                    let copy = stage.path().join(name);
+                    fs::copy(previous.join(name), &copy)?;
+                    fs::rename(copy, file)?;
+                } else {
+                    fs::remove_file(file)?;
+                }
+            }
+            fs::rename(&previous, &originals)?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn node(&self, id: &str) -> Result<&Node> {
@@ -187,8 +463,10 @@ impl Workflow {
     }
 
     pub fn instructions(&self, node: &Node) -> Result<String> {
-        let file = self.dir.join("nodes").join(format!("{}.md", node.id));
-        fs::read_to_string(&file).with_context(|| format!("无法读取 {}", file.display()))
+        self.bodies
+            .get(&node.id)
+            .cloned()
+            .with_context(|| format!("无法读取 nodes/{}.md", node.id))
     }
 
     /// Everything that decides how a node behaves, for telling whether an
@@ -265,6 +543,9 @@ impl Workflow {
         if self.format != 1 {
             found.push(format!("不支持格式版本 {}", self.format));
         }
+        if self.name.trim().is_empty() {
+            found.push("工作流名称不能为空".into());
+        }
         if self.nodes.is_empty() {
             found.push("没有节点".into());
         }
@@ -285,7 +566,7 @@ impl Workflow {
         }
         let mut seen = BTreeSet::new();
         for node in &self.nodes {
-            if !seen.insert(&node.id) {
+            if !seen.insert(node.id.to_ascii_lowercase()) {
                 found.push(format!("节点 {} 重复", node.id));
             }
             self.node_problems(node, |text| {

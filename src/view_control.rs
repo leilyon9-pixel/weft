@@ -1,4 +1,4 @@
-use crate::project::git;
+use crate::sys::git;
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -17,36 +17,24 @@ const RESPONSE_POLL: Duration = Duration::from_millis(30);
 const NO_GUI: &str = "当前工程没有正在运行的 PiNode 窗口";
 const NO_RESPONSE: &str = "等待 PiNode 窗口确认画布命令超时";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Inspect,
-    Focus(i64),
+    Focus(String),
     Fit,
-    Expand(i64),
-    Collapse(i64),
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct Card {
-    pub id: i64,
-    pub title: String,
-    /// Screen-space bounds in logical points, relative to the canvas viewport.
-    pub bounds: [f32; 4],
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewState {
     pub page: String,
-    pub scanning: bool,
+    pub workflow: Option<PathBuf>,
+    pub run_id: Option<i64>,
+    pub node_id: Option<String>,
+    pub tab: Option<String>,
+    pub nodes: Vec<String>,
+    pub event_count: usize,
     pub status: String,
-    pub cards: Vec<Card>,
-    pub links: Vec<(i64, i64)>,
-    pub selected_source: Option<crate::bootstrap::Module>,
-    pub selected_id: Option<i64>,
-    pub visible_ids: Vec<i64>,
-    pub collapsed_ids: Vec<i64>,
-    pub on_screen_ids: Vec<i64>,
     pub zoom: f32,
     pub pan: [f32; 2],
 }
@@ -54,12 +42,13 @@ pub struct ViewState {
 type Reply = std::result::Result<ViewState, String>;
 
 fn bridge_dir(project: &Path) -> Result<PathBuf> {
-    Ok(PathBuf::from(git(
-        project,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?)
-    .join("pinode-v1")
-    .join("view-control"))
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let root = git(project, &["rev-parse", "--show-toplevel"])?;
+    let mut key = DefaultHasher::new();
+    root.hash(&mut key);
+    Ok(crate::sys::data_dir()?
+        .join("view-control")
+        .join(format!("{:016x}", key.finish())))
 }
 
 fn lock_file(path: &Path) -> io::Result<File> {
@@ -241,8 +230,13 @@ mod tests {
         let endpoint = fs::read(temp.path().join("endpoint")).unwrap();
         assert!(Server::start_in(temp.path().into()).is_err());
         thread::scope(|scope| {
-            let call =
-                scope.spawn(|| request_in(temp.path(), Command::Focus(12), RESPONSE_TIMEOUT));
+            let call = scope.spawn(|| {
+                request_in(
+                    temp.path(),
+                    Command::Focus("check".into()),
+                    RESPONSE_TIMEOUT,
+                )
+            });
             let start = Instant::now();
             let pending = loop {
                 if let Some(pending) = server.next() {
@@ -251,12 +245,8 @@ mod tests {
                 assert!(start.elapsed() < RESPONSE_TIMEOUT);
                 thread::sleep(RESPONSE_POLL);
             };
-            assert_eq!(pending.command, Command::Focus(12));
+            assert_eq!(pending.command, Command::Focus("check".into()));
             let state = ViewState {
-                selected_id: Some(12),
-                visible_ids: vec![1, 12],
-                collapsed_ids: vec![],
-                on_screen_ids: vec![12],
                 page: "graph".into(),
                 zoom: 0.67,
                 pan: [10., -40.],
@@ -284,11 +274,9 @@ mod tests {
     }
 
     #[test]
-    fn active_headless_project_is_not_a_live_view() -> Result<()> {
+    fn repository_without_a_window_is_not_a_live_view() -> Result<()> {
         let repo = tempfile::tempdir()?;
         git(repo.path(), &["init"])?;
-        crate::project::snapshot(repo.path())?;
-        let _headless = crate::project::Project::open_cli(repo.path())?;
         let error = request(repo.path(), Command::Inspect).unwrap_err();
         assert_eq!(error.to_string(), NO_GUI);
         Ok(())

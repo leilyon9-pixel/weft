@@ -1,0 +1,153 @@
+//! Only the CLI owns the run, its lock and the model process tree.
+//! Inherited file handles survive the GUI closing, including during preflight.
+use crate::sys;
+use anyhow::{Context, Result, bail};
+use std::{
+    fs::File,
+    io::{Read, Seek, Write},
+    path::{Path, PathBuf},
+    process::{Child, Stdio},
+};
+
+pub enum Action {
+    Start(PathBuf, String),
+    Chat {
+        scope: super::Conversation,
+        model: String,
+        text: String,
+    },
+    ApplyRerun(i64),
+    Decide {
+        run: i64,
+        step: i64,
+        pass: bool,
+        note: String,
+    },
+    Rerun(i64, String),
+    Resume(i64, bool),
+    Stop(i64),
+}
+
+pub struct Job {
+    child: Child,
+    output: File,
+    errors: File,
+}
+
+impl Job {
+    pub fn launch(project: &Path, action: Action) -> Result<Self> {
+        let cli = std::env::current_exe()?
+            .with_file_name(format!("pinode-cli{}", std::env::consts::EXE_SUFFIX));
+        Self::spawn(sys::command(&cli), project, action)
+    }
+
+    pub fn spawn(mut cmd: std::process::Command, project: &Path, action: Action) -> Result<Self> {
+        let cli = PathBuf::from(cmd.get_program());
+        cmd.arg("--project")
+            .arg(project)
+            .args(["--json", "flow"])
+            .stdin(Stdio::null());
+        let input = |text: String| -> Result<File> {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(text.as_bytes())?;
+            file.rewind()?;
+            Ok(file)
+        };
+        match action {
+            Action::Chat { scope, model, text } => {
+                match scope {
+                    super::Conversation::Architect { .. } => {
+                        cmd.arg("architect");
+                    }
+                    super::Conversation::Node {
+                        workflow,
+                        run_id,
+                        node_id,
+                        ..
+                    } => {
+                        cmd.arg("chat").arg(workflow).arg(node_id);
+                        if let Some(run) = run_id {
+                            cmd.arg("--run").arg(run.to_string());
+                        }
+                    }
+                }
+                cmd.arg("--model")
+                    .arg(model)
+                    .args(["--message", "-"])
+                    .stdin(input(text)?);
+            }
+            Action::ApplyRerun(message) => {
+                cmd.arg("apply").arg(message.to_string()).arg("rerun");
+            }
+            Action::Start(dir, text) => {
+                cmd.arg("start")
+                    .arg(dir)
+                    .arg("--product")
+                    .arg(project)
+                    .args(["--requirement", "-"])
+                    .stdin(input(text)?);
+            }
+            Action::Decide {
+                run,
+                step,
+                pass,
+                note,
+            } => {
+                cmd.arg("decide")
+                    .arg(run.to_string())
+                    .arg(if pass { "pass" } else { "reject" })
+                    .arg("--step")
+                    .arg(step.to_string())
+                    .arg("--note")
+                    .arg(note);
+            }
+            Action::Rerun(run, node) => {
+                cmd.arg("rerun").arg(run.to_string()).arg(node);
+            }
+            Action::Resume(run, more) => {
+                cmd.arg("resume").arg(run.to_string());
+                if more {
+                    cmd.args(["--more", "1"]);
+                }
+            }
+            Action::Stop(run) => {
+                cmd.arg("stop").arg(run.to_string());
+            }
+        }
+        let output = tempfile::tempfile()?;
+        let errors = tempfile::tempfile()?;
+        let child = cmd
+            .stdout(output.try_clone()?)
+            .stderr(errors.try_clone()?)
+            .spawn()
+            .with_context(|| format!("启动失败，请检查 {}", cli.display()))?;
+        Ok(Self {
+            child,
+            output,
+            errors,
+        })
+    }
+
+    pub fn finished(&mut self) -> Result<bool> {
+        let Some(status) = self.child.try_wait()? else {
+            return Ok(false);
+        };
+        if !matches!(status.code(), Some(0 | 3)) {
+            self.output.rewind()?;
+            let result: serde_json::Value =
+                serde_json::from_reader(&self.output).unwrap_or_default();
+            // A requested stop is also a non-zero completion.
+            if result["run"]["status"] == "已停止" {
+                return Ok(true);
+            }
+            if let Some(error) = result["error"].as_str() {
+                bail!("{error}");
+            }
+            self.errors.rewind()?;
+            let mut log = String::new();
+            self.errors.read_to_string(&mut log)?;
+            bail!("后台执行中断（{status}）\n{log}");
+        }
+        Ok(true)
+    }
+}

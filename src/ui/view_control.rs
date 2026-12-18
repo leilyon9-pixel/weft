@@ -1,61 +1,52 @@
 use super::{App, egui};
-use pinode::view_control::{Command, POLL_INTERVAL, Pending};
+use pinode::view_control::{Command, POLL_INTERVAL, Pending, ViewState};
 
 impl App {
     pub(super) fn receive_view_command(&mut self, ctx: &egui::Context) -> Option<Pending> {
         let server = self.view_control.as_ref()?;
         ctx.request_repaint_after(POLL_INTERVAL);
-        if !self.opening && (!self.canvas.has_viewport() || self.canvas.is_dragging_module()) {
-            return None;
-        }
         let request = server.next()?;
-        if request.command == Command::Inspect && self.opening {
-            request.reply(Ok(pinode::view_control::ViewState {
-                page: "open".into(),
-                scanning: self.scan.is_some(),
-                status: self.status.clone(),
-                ..Default::default()
-            }));
-            return None;
-        }
         if self.opening {
-            request.reply(Err("当前窗口仍在选择工程，画布未打开".into()));
-            return None;
-        }
-        if let Err(err) = self.sync_view_project() {
-            request.reply(Err(format!("{err:#}")));
-            return None;
-        }
-        match request.command {
-            Command::Focus(id) | Command::Expand(id) | Command::Collapse(id)
-                if self.node(Some(id)).is_none() =>
-            {
-                request.reply(Err(format!("找不到节点 #{id}")));
-                return None;
+            if request.command == Command::Inspect {
+                request.reply(Ok(ViewState {
+                    page: "open".into(),
+                    ..Default::default()
+                }));
+            } else {
+                request.reply(Err("当前窗口仍在选择工程，画布未打开".into()));
             }
-            Command::Focus(id) => self.show_node(id),
-            Command::Expand(id) => self.canvas.expand(id),
-            Command::Collapse(id) => self.canvas.collapse(id),
+            return None;
+        }
+        match &request.command {
+            Command::Focus(id) => {
+                if let Err(e) = self.choose_node(id, true) {
+                    request.reply(Err(e.to_string()));
+                    return None;
+                }
+            }
             Command::Fit => self.canvas.fit(),
             Command::Inspect => {}
         }
         Some(request)
     }
 
-    fn sync_view_project(&mut self) -> anyhow::Result<()> {
-        if self.p()?.data_version()? != self.data_version {
-            self.reload()?;
-        }
-        Ok(())
-    }
-
     pub(super) fn complete_view_command(&self, command: Option<Pending>) {
         if let Some(request) = command {
-            let mut state = self.canvas.view_state(&self.nodes, self.selected);
-            state.scanning = self.scan.is_some();
+            let mut state = self.canvas.view_state();
             state.status = self.status.clone();
-            state.links = self.links.clone();
-            state.selected_source = self.selected.and_then(|id| self.sources.get(&id).cloned());
+            state.workflow = self.work.dir.clone();
+            state.run_id = self.work.run_id;
+            state.event_count = self.work.inspect.count;
+            if self.show_right {
+                state.tab = Some(
+                    match self.tab {
+                        super::Tab::Chat => "chat",
+                        super::Tab::Process => "loop",
+                        super::Tab::Definition => "definition",
+                    }
+                    .into(),
+                );
+            }
             request.reply(Ok(state));
         }
     }

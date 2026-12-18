@@ -1,5 +1,5 @@
-use crate::project::{command, data_dir};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use crate::sys::{command, data_dir};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -9,37 +9,13 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant},
 };
 
-pub const GPT_MODEL: &str = "openai/gpt-6.2-sol";
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum Route {
-    #[default]
-    PiChatGpt,
-    Pi,
-    RustTests,
-    Manual,
-}
-impl Route {
-    const ALL: [Self; 4] = [Self::PiChatGpt, Self::Pi, Self::RustTests, Self::Manual];
-    pub fn selectable() -> impl Iterator<Item = Self> {
-        Self::ALL.into_iter()
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::PiChatGpt => "Pi · GPT 订阅（本地会话）",
-            Self::Pi => "Pi · 自选模型",
-            Self::RustTests => "运行 Rust 测试 · 本地",
-            Self::Manual => "手动修改 · 本地",
-        }
-    }
-}
-fn pi_profile() -> Result<PathBuf> {
+pub(crate) fn pi_profile() -> Result<PathBuf> {
     let dirs = directories::BaseDirs::new().context("找不到 Pi 的用户目录")?;
     let Some(value) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) else {
         return Ok(dirs.home_dir().join(".pi/agent"));
@@ -50,111 +26,86 @@ fn pi_profile() -> Result<PathBuf> {
     }
     Ok(std::path::absolute(path)?)
 }
-fn check_chatgpt_login(profile: &Path) -> Result<()> {
-    let hint = "请先点击「在 Pi 中登录 ChatGPT」，完成订阅授权后再执行。";
-    let bytes = match fs::read(profile.join("auth.json")) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!("{hint}"),
-        Err(err) => return Err(err).context("无法读取 Pi 登录状态"),
-    };
-    let auth: Value = serde_json::from_slice(&bytes).context("无法解析 Pi 登录状态")?;
-    let credential = &auth["openai"];
-    ensure!(
-        credential["type"] == "oauth"
-            && ["access", "refresh"]
-                .iter()
-                .all(|key| credential[key].as_str().is_some_and(|v| !v.is_empty()))
-            && credential["expires"].is_number(),
-        "{hint}"
-    );
-    Ok(())
-}
-pub fn require_pi_chatgpt() -> Result<()> {
-    check_chatgpt_login(&pi_profile()?)
-}
-#[cfg(test)]
-mod subscription_tests {
-    use super::*;
 
-    #[test]
-    fn gpt_defaults_to_pi() {
-        assert!(Route::default() == Route::PiChatGpt);
-        assert!(Route::selectable().next() == Some(Route::PiChatGpt));
-    }
-
-    #[test]
-    fn subscription_requires_pis_own_openai_oauth_login() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let auth = dir.path().join("auth.json");
-        assert!(check_chatgpt_login(dir.path()).is_err());
-        for invalid in [
-            json!({}),
-            json!({"openai":{"type":"api_key","key":"test"}}),
-            json!({"openai":{"type":"oauth"}}),
-        ] {
-            fs::write(&auth, invalid.to_string())?;
-            assert!(check_chatgpt_login(dir.path()).is_err());
-        }
-        fs::write(
-            &auth,
-            json!({"openai":{"type":"oauth","access":"test","refresh":"test","expires":1}})
-                .to_string(),
-        )?;
-        check_chatgpt_login(dir.path())
-    }
-}
 pub fn packaged(name: &str) -> Result<Command> {
+    packaged_with_env(name, &Default::default())
+}
+
+pub(crate) fn packaged_with_env(
+    name: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<Command> {
     let rel = match name {
         "pi" => "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
         _ => bail!("未知运行时"),
     };
     let js = data_dir()?.join("runtime/node_modules").join(rel);
-    if js.is_file() {
+    let mut cmd = if js.is_file() {
         let mut c = command("node");
         c.arg(js);
-        Ok(c)
+        c
     } else {
-        Ok(command(name))
-    }
-}
-fn login_command(route: Route) -> Result<Command> {
-    let cmd = match route {
-        Route::PiChatGpt => {
-            let mut c = packaged("pi")?;
-            c.env("PI_CODING_AGENT_DIR", pi_profile()?)
-                .args(["auth", "login", "openai"]);
-            c
-        }
-        _ => bail!("此执行器无需浏览器登录"),
+        command(name)
     };
+    // Apply workflow overrides first so they cannot restore a billing key.
+    cmd.envs(env).env("PI_CODING_AGENT_DIR", pi_profile()?);
+    subscription_env(&mut cmd);
     Ok(cmd)
 }
-pub fn login(route: Route) -> Result<()> {
-    let mut cmd = login_command(route)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x00000010);
+
+/// Always apply this after workflow overrides, including on login and preflight.
+pub(crate) fn subscription_env(cmd: &mut Command) -> &mut Command {
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_OAUTH_TOKEN",
+        "ANTHROPIC_FEDERATION_RULE_ID",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "AGY_ADC_AUTH",
+        "GOOGLE_GEMINI_BASE_URL",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+    ] {
+        cmd.env_remove(key);
     }
-    cmd.spawn()?;
-    Ok(())
+    cmd
 }
-pub fn login_console(route: Route, json: bool) -> Result<()> {
-    let mut cmd = login_command(route)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0);
+
+/// Bound probes so a stalled OAuth refresh cannot permanently lock the menu.
+pub(crate) fn probe(cmd: &mut Command) -> Result<(ExitStatus, String)> {
+    use std::io::Read;
+    let mut tree = Tree(
+        cmd.stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut stdout = tree.0.stdout.take().unwrap().take(64 * 1024);
+    let read = thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).map(|_| text)
+    });
+    let started = Instant::now();
+    loop {
+        if let Some(status) = tree.0.try_wait()? {
+            return Ok((
+                status,
+                read.join()
+                    .map_err(|_| anyhow::anyhow!("读取认证结果失败"))??,
+            ));
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(20),
+            "检查登录状态超时"
+        );
+        thread::sleep(Duration::from_millis(40));
     }
-    if json {
-        cmd.stdout(Stdio::from(std::io::stderr()));
-    }
-    let status = cmd
-        .status()
-        .with_context(|| format!("启动 {} 登录失败", route.name()))?;
-    ensure!(status.success(), "{} 登录退出状态：{status}", route.name());
-    Ok(())
 }
+
 /// Ends the whole process tree when dropped before the child has exited.
 struct Tree(Child);
 impl Drop for Tree {
@@ -213,12 +164,6 @@ pub(crate) struct Limit {
     pub timeout: Duration,
 }
 impl Limit {
-    fn hour(cancel: Arc<AtomicBool>) -> Self {
-        Self {
-            cancel,
-            timeout: Duration::from_secs(3600),
-        }
-    }
     fn check(&self, started: Instant) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "用户已停止任务");
         ensure!(
@@ -257,7 +202,7 @@ pub(crate) fn run_logged(
 
 pub(crate) struct Pipe {
     input: Option<ChildStdin>,
-    child: Tree,
+    _child: Tree,
     lines: Receiver<std::io::Result<String>>,
     diagnostic: Arc<std::sync::Mutex<String>>,
     limit: Limit,
@@ -299,7 +244,7 @@ impl Pipe {
         });
         Ok(Self {
             input: child.stdin.take(),
-            child: Tree(child),
+            _child: Tree(child),
             lines,
             diagnostic,
             limit,
@@ -329,35 +274,47 @@ impl Pipe {
         }
     }
 }
-fn pi(
-    dir: &Path,
-    prompt: &str,
-    model: &str,
-    subscription: bool,
-    cancel: Arc<AtomicBool>,
-    live: &Sender<String>,
-) -> Result<String> {
-    ensure!(
-        model.contains('/'),
-        "Pi 需要 provider/model，例如 openai/gpt-6.2-sol"
-    );
-    let mut cmd = packaged("pi")?;
-    if subscription {
-        let profile = pi_profile()?;
-        check_chatgpt_login(&profile)?;
-        cmd.env("PI_CODING_AGENT_DIR", profile)
-            .env_remove("OPENAI_API_KEY");
-    }
-    cmd.args(["--mode", "rpc", "--no-session", "--model", model]);
-    let mut io = Pipe::open(cmd, dir, Limit::hour(cancel))?;
-    let answer = pi_turn(&mut io, prompt, |v| {
-        if v["type"] == "tool_execution_start" {
-            let _ = live.send(format!("Pi · {}", v["toolName"]));
+
+/// Keep only Pi's incremental, displayable fields. RPC also includes cumulative
+/// messages, provider metadata and signatures which do not belong in the log.
+fn display_event(v: &Value) -> Option<(&'static str, Value)> {
+    match v["type"].as_str()? {
+        "message_update" => {
+            let update = &v["assistantMessageEvent"];
+            let delta = update["delta"].as_str().filter(|s| !s.is_empty())?;
+            match update["type"].as_str()? {
+                "text_delta" => Some(("text_delta", json!({"delta":delta}))),
+                "thinking_delta" => Some(("thinking_delta", json!({"delta":delta}))),
+                _ => None,
+            }
         }
-        Ok(None)
-    })?;
-    ensure!(!answer.is_empty(), "Pi 未返回完成结果");
-    Ok(answer)
+        "tool_execution_start" => Some((
+            "tool_start",
+            json!({
+                "toolCallId":v["toolCallId"],"toolName":v["toolName"],"args":v["args"]
+            }),
+        )),
+        "tool_execution_update" => Some((
+            "tool_update",
+            json!({
+                "toolCallId":v["toolCallId"], "toolName":v["toolName"], "partialResult":v["partialResult"]
+            }),
+        )),
+        "tool_execution_end" => Some((
+            "tool_end",
+            json!({
+                "toolCallId":v["toolCallId"],"toolName":v["toolName"],"isError":v["isError"],"result":v["result"]
+            }),
+        )),
+        "message_end" if v["message"]["role"] == "assistant" => {
+            let m = &v["message"];
+            Some((
+                "message_end",
+                json!({"stopReason":m["stopReason"],"error":m["errorMessage"],"usage":m["usage"]}),
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Sends one prompt over Pi's rpc protocol and returns the final reply once Pi
@@ -368,6 +325,7 @@ fn pi(
 pub(crate) fn pi_turn(
     io: &mut Pipe,
     prompt: &str,
+    emit: &dyn Fn(&str, Value) -> Result<()>,
     mut observe: impl FnMut(&Value) -> Result<Option<String>>,
 ) -> Result<String> {
     io.send(json!({"type":"prompt","message":prompt,"id":"turn"}))?;
@@ -375,6 +333,9 @@ pub(crate) fn pi_turn(
     let mut failure = None;
     loop {
         let v = io.next()?;
+        if let Some((kind, payload)) = display_event(&v) {
+            emit(kind, payload)?;
+        }
         let answer_to_dialog = observe(&v)?;
         match v["type"].as_str() {
             Some("response") if v["success"] == false => bail!("Pi: {}", v["error"]),
@@ -410,69 +371,23 @@ pub(crate) fn pi_turn(
         }
     }
 }
-pub fn execute(
-    route: Route,
-    dir: &Path,
-    prompt: &str,
-    model: &str,
-    cancel: Arc<AtomicBool>,
-    live: &Sender<String>,
-) -> Result<String> {
-    match route {
-        Route::PiChatGpt => pi(dir, prompt, GPT_MODEL, true, cancel, live),
-        Route::Pi => pi(dir, prompt, model, false, cancel, live),
-        Route::RustTests => rust_tests(dir, cancel),
-        Route::Manual => Err(anyhow!("手动编辑须从工作副本保存")),
-    }
-}
 
-fn rust_tests(dir: &Path, cancel: Arc<AtomicBool>) -> Result<String> {
-    ensure!(
-        dir.join("Cargo.toml").is_file(),
-        "此工作副本根目录缺少 Cargo.toml"
-    );
-    let compiler = data_dir()?.join("gcc/mingw64/bin");
-    let cargo_home = directories::BaseDirs::new()
-        .context("用户目录不可用")?
-        .home_dir()
-        .join(".cargo/bin");
-    let mut cmd = if cfg!(windows)
-        && compiler.join("gcc.exe").is_file()
-        && cargo_home.join("cargo.exe").is_file()
-    {
-        let mut cmd = command(cargo_home.join("cargo.exe"));
-        let mut paths = vec![compiler, cargo_home];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        cmd.env("PATH", std::env::join_paths(paths)?)
-            .arg("+stable-x86_64-pc-windows-gnu");
-        cmd
-    } else {
-        command("cargo")
-    };
-    cmd.arg("test").env("CARGO_TERM_COLOR", "never");
-    let mut io = Pipe::open(cmd, dir, Limit::hour(cancel))?;
-    io.input.take();
-    let mut log = String::new();
-    loop {
-        io.limit.check(io.started)?;
-        match io.lines.recv_timeout(Duration::from_millis(120)) {
-            Ok(line) => {
-                let line = line?;
-                if log.len() > 64000 {
-                    log.clear();
-                    log.push_str("（保留最近的测试输出）\n");
-                }
-                log.push_str(&line);
-                log.push('\n');
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_processes_remove_billing_keys_even_after_workflow_overrides() -> Result<()> {
+        let keys = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"];
+        let env = keys.map(|k| (k.to_owned(), "test".to_owned())).into();
+        for cmd in [packaged("pi")?, packaged_with_env("pi", &env)?] {
+            for key in keys {
+                assert!(
+                    cmd.get_envs()
+                        .any(|(name, value)| name == key && value.is_none())
+                );
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        Ok(())
     }
-    let status = io.child.0.wait()?;
-    log.push_str(&io.diagnostic.lock().unwrap());
-    ensure!(status.success(), "cargo test 失败\n{log}");
-    Ok(format!("cargo test 通过\n{log}"))
 }

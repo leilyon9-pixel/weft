@@ -1,4 +1,4 @@
-use super::{Output, exact, node_id, parse_command_args, positionals, utf8};
+use super::{Output, exact, parse_command_args, positionals, run_id, utf8};
 use anyhow::{Context, Result, bail};
 use pinode::flow::{self, Flow, RunStatus, Step, Wait, tail};
 use serde_json::{Value, json};
@@ -8,11 +8,168 @@ const PREVIEW_BYTES: usize = 2000;
 /// Exit code for a run that now needs the user.
 const WAITING: u8 = 3;
 
-pub fn run(args: &[OsString]) -> Result<Output> {
+pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
     let Some((name, rest)) = args.split_first() else {
         bail!("请查看 pinode-cli --help 中的 flow 用法");
     };
     match name.to_str() {
+        Some("chat" | "architect") => {
+            let (args, [run, model, message]) =
+                parse_command_args(rest, ["--run", "--model", "--message"])?;
+            let project = std::path::PathBuf::from(pinode::sys::git(
+                project,
+                &["rev-parse", "--show-toplevel"],
+            )?);
+            let scope = if name == "architect" {
+                let [] = exact(args, "flow architect --model MODEL --message TEXT")?;
+                anyhow::ensure!(run.is_none(), "建图不指定 --run");
+                flow::Conversation::Architect {
+                    project,
+                    workflow: None,
+                }
+            } else {
+                let [path, node] = exact(
+                    args,
+                    "flow chat WORKFLOW NODE [--run RUN] --model MODEL --message TEXT",
+                )?;
+                flow::Conversation::Node {
+                    project,
+                    workflow: std::path::absolute(path)?,
+                    node_id: utf8(node)?.into(),
+                    run_id: run.map(run_id).transpose()?,
+                }
+            };
+            let message = utf8(message.context("缺少 --message")?)?;
+            let text = if message == "-" {
+                std::io::read_to_string(std::io::stdin().lock())?
+            } else {
+                message.into()
+            };
+            let saved = Flow::open()?.chat(&scope, utf8(model.context("缺少 --model")?)?, &text)?;
+            let mut display = saved.message.content.clone();
+            let mut out = json!(saved);
+            if let Some(p) = &saved.message.proposal_json {
+                let _ = write!(
+                    display,
+                    "\n提案 #{}\n{}",
+                    saved.id,
+                    p["diff"].as_str().unwrap_or("")
+                );
+                if p["kind"] == "propose_workflow" {
+                    out["preview"] = json!(flow::preview(p)?);
+                }
+            }
+            Ok(Output::new(out, display))
+        }
+        Some("apply") => {
+            let [message, choice] =
+                positionals(rest, "flow apply MESSAGE_ID workflow|rerun|ignore")?;
+            let mode = match utf8(choice)? {
+                "workflow" => flow::Apply::Workflow,
+                "rerun" => flow::Apply::Rerun,
+                "ignore" => flow::Apply::Ignore,
+                _ => bail!("请选择 workflow、rerun 或 ignore"),
+            };
+            let flow = Flow::open()?;
+            let root = std::path::PathBuf::from(pinode::sys::git(
+                project,
+                &["rev-parse", "--show-toplevel"],
+            )?);
+            let result = flow.apply(&root, run_id(message)?, mode, &progress)?;
+            if let Some(run) = result.run_id {
+                return finished(&flow, run);
+            }
+            let display = result
+                .workflow
+                .as_ref()
+                .map_or("提案已忽略".into(), |path| {
+                    format!("已保存到 {}", path.display())
+                });
+            Ok(Output::new(json!(result), display))
+        }
+        Some("workflows") => {
+            let [] = positionals(rest, "flow workflows")?;
+            let workflows = flow::discover(project)?;
+            let text = workflows
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{} · {} {}",
+                        w.name,
+                        w.path.display(),
+                        w.error.as_deref().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(Output::new(json!({"workflows":workflows}), text))
+        }
+        Some("edit") => {
+            let (positional, [body, model]) = parse_command_args(rest, ["--body", "--model"])?;
+            let [path, node] = exact(
+                positional,
+                "flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL]",
+            )?;
+            anyhow::ensure!(
+                body.is_some() || model.is_some(),
+                "请指定 --body 或 --model"
+            );
+            let path = Path::new(path);
+            let original = flow::Workflow::load(path)?;
+            let mut updated = original.clone();
+            updated.edit_node(
+                utf8(node)?,
+                body.map(fs::read_to_string).transpose()?,
+                model.map(utf8).transpose()?,
+            )?;
+            updated.save_checked(path, Some(&original))?;
+            Ok(Output::new(json!(updated.view()), "工作流已保存".into()))
+        }
+        Some("view") => {
+            let [dir] = positionals(rest, "flow view WORKFLOW")?;
+            let view = flow::Workflow::load(Path::new(dir))?.view();
+            Ok(Output::new(
+                json!(view),
+                serde_json::to_string_pretty(&view)?,
+            ))
+        }
+        Some("save") => {
+            let (positional, [dir]) = parse_command_args(rest, ["--dir"])?;
+            let [file] = exact(positional, "flow save FILE [--dir PATH]")?;
+            let view: flow::WorkflowView = serde_json::from_slice(&fs::read(file)?)?;
+            let workflow = view.into_workflow()?;
+            let path = if let Some(dir) = dir {
+                workflow.save(Path::new(dir))?;
+                std::path::absolute(dir)?
+            } else {
+                workflow.save_in_project(project)?
+            };
+            Ok(Output::new(
+                json!({"dir":path}),
+                format!("已保存到 {}", path.display()),
+            ))
+        }
+        Some("messages") => {
+            let (positional, [append]) = parse_command_args(rest, ["--append"])?;
+            let [scope] = exact(positional, "flow messages SCOPE [--append FILE]")?;
+            let scope = serde_json::from_slice(&fs::read(scope)?)?;
+            let flow = Flow::open()?;
+            if let Some(file) = append {
+                flow.append_message(&scope, &serde_json::from_slice(&fs::read(file)?)?)?;
+            }
+            let messages = flow.messages(&scope)?;
+            Ok(Output::new(
+                json!({"messages":messages}),
+                serde_json::to_string_pretty(&messages)?,
+            ))
+        }
+        Some("rerun") => {
+            let [run, node] = positionals(rest, "flow rerun RUN NODE")?;
+            let id = run_id(run)?;
+            let flow = Flow::open()?;
+            flow.rerun(id, utf8(node)?, &progress)?;
+            finished(&flow, id)
+        }
         Some("check") => {
             let (positional, [product]) = parse_command_args(rest, ["--product"])?;
             let [workflow] = exact(positional, "flow check WORKFLOW [--product PATH]")?;
@@ -33,17 +190,24 @@ pub fn run(args: &[OsString]) -> Result<Output> {
                 parse_command_args(rest, ["--product", "--requirement"])?;
             let [workflow] = exact(positional, usage)?;
             let flow = Flow::open()?;
-            let id = flow.start(
-                Path::new(workflow),
-                Path::new(product.context("缺少 --product")?),
-                Path::new(requirement.context("缺少 --requirement")?),
-                &progress,
-            )?;
+            let product = Path::new(product.context("缺少 --product")?);
+            let requirement = requirement.context("缺少 --requirement")?;
+            let workflow = Path::new(workflow);
+            let id = if requirement == "-" {
+                flow.start_text(
+                    workflow,
+                    product,
+                    &std::io::read_to_string(std::io::stdin().lock())?,
+                    &progress,
+                )?
+            } else {
+                flow.start(workflow, product, Path::new(requirement), &progress)?
+            };
             finished(&flow, id)
         }
         Some("decide") => {
             let usage = "flow decide RUN pass|reject [--note TEXT]";
-            let (positional, [note]) = parse_command_args(rest, ["--note"])?;
+            let (positional, [note, step]) = parse_command_args(rest, ["--note", "--step"])?;
             let [run, verdict] = exact(positional, usage)?;
             let pass = match verdict.to_str() {
                 Some("pass") => true,
@@ -51,9 +215,9 @@ pub fn run(args: &[OsString]) -> Result<Output> {
                 _ => bail!("用法  pinode-cli {usage}"),
             };
             let note = note.map(utf8).transpose()?.unwrap_or_default();
-            let id = node_id(run)?;
+            let id = run_id(run)?;
             let flow = Flow::open()?;
-            flow.decide(id, pass, note, &progress)?;
+            flow.decide_step(id, step.map(run_id).transpose()?, pass, note, &progress)?;
             finished(&flow, id)
         }
         Some("resume") => {
@@ -65,14 +229,14 @@ pub fn run(args: &[OsString]) -> Result<Output> {
             let more = more
                 .map(|n| utf8(n)?.parse().context("--more 需要正整数"))
                 .transpose()?;
-            let id = node_id(run)?;
+            let id = run_id(run)?;
             let flow = Flow::open()?;
             flow.resume(id, more, !extra.is_empty(), &progress)?;
             finished(&flow, id)
         }
         Some("stop") => {
             let [run] = positionals(rest, "flow stop RUN")?;
-            let id = node_id(run)?;
+            let id = run_id(run)?;
             let flow = Flow::open()?;
             flow.stop(id)?;
             let run = flow.run(id)?;
@@ -133,14 +297,36 @@ pub fn run(args: &[OsString]) -> Result<Output> {
             Ok(Output::new(json!({"runs": items}), text))
         }
         Some("show") => {
+            let (flags, args): (Vec<_>, Vec<_>) = rest.iter().partition(|a| *a == "--events");
+            let (id, node) = match args.as_slice() {
+                [run] => (run_id(run)?, None),
+                [run, node] => (run_id(run)?, Some(utf8(node)?)),
+                _ => bail!("用法  pinode-cli flow show RUN [NODE] [--events]"),
+            };
             let flow = Flow::open()?;
-            match rest {
-                [run] => show(&flow, node_id(run)?),
-                [run, node] => {
-                    show_node(&flow, node_id(run)?, node.to_str().context("节点名有误")?)
+            let mut out = match node {
+                Some(node) => show_node(&flow, id, node)?,
+                None => show(&flow, id)?,
+            };
+            if !flags.is_empty() {
+                let mut events = Vec::new();
+                for step in flow
+                    .steps(id)?
+                    .iter()
+                    .filter(|s| node.is_none_or(|n| n == s.node))
+                {
+                    for event in flow.events(step.id, 0)? {
+                        let _ = write!(
+                            out.text,
+                            "\n{} #{}.{} {} {}",
+                            step.node, step.id, event.seq, event.kind, event.payload
+                        );
+                        events.push(event);
+                    }
                 }
-                _ => bail!("用法  pinode-cli flow show RUN [NODE]"),
+                out.json["events"] = json!(events);
             }
+            Ok(out)
         }
         _ => bail!("请查看 pinode-cli --help 中的 flow 用法"),
     }

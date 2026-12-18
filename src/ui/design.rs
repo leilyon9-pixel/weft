@@ -247,9 +247,9 @@ pub(super) fn install_fonts(ctx: &egui::Context, code_font: &str) {
 
 pub(super) fn status_color(t: &Theme, status: &str) -> Color32 {
     match status {
-        "已完成" | "已交付" => t.ok,
-        "运行中" | "待体验" => t.run,
-        "失败" | "待修改" | "未能验证" => t.fail,
+        "通过" => t.ok,
+        "运行中" | "等待" => t.run,
+        "不通过" | "中断" => t.fail,
         _ => t.fg3,
     }
 }
@@ -260,7 +260,7 @@ pub(super) fn status_dot(p: &Painter, center: Pos2, t: &Theme, status: &str, rad
         "运行中" => {
             p.circle_stroke(center, radius.max(4.), Stroke::new(1.6_f32, color));
         }
-        "失败" => {
+        "不通过" | "中断" => {
             p.circle_filled(center, radius.max(5.), color);
             p.line_segment(
                 [center - vec2(0., 3.), center],
@@ -689,11 +689,12 @@ pub(super) fn port(p: &Painter, center: Pos2, t: &Theme, color: Color32, zoom: f
     );
 }
 
-pub(super) fn kind_name(kind: &str) -> &'static str {
+pub(super) fn kind_name(kind: pinode::flow::Kind) -> &'static str {
+    use pinode::flow::Kind;
     match kind {
-        "Module" => "模块",
-        "Task" => "任务",
-        _ => "执行轮次",
+        Kind::Agent => "Agent",
+        Kind::Command => "Command",
+        Kind::Human => "Human",
     }
 }
 
@@ -720,7 +721,7 @@ fn facing(a: Rect, b: Rect) -> Side {
     }
 }
 
-// Module dependencies. Spread the incident edges in their neighbours' visual
+// Node dependencies. Spread the incident edges in their neighbours' visual
 // order so forks remain distinguishable when a card moves from one side of its
 // parent to the other.
 pub(super) fn draw_connections(

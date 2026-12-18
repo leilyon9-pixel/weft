@@ -5,7 +5,10 @@ use super::{
     definition::{Give, Kind, Node, Worker, Workflow},
     prompt,
 };
-use crate::runner::{Limit, Pipe, packaged, pi_turn};
+use crate::{
+    runner::{Limit, Pipe, packaged_with_env, pi_turn},
+    runtime,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -22,10 +25,6 @@ const EXTENSION: &str = include_str!("../../assets/pi-node.mjs");
 const DISPATCH: &str = "pinode-dispatch";
 /// The longest a worker may take for one job.
 const WORKER_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-/// Isolation and limits rest on this version's options and extension events.
-/// Run tests/flow.rs before moving to another one.
-const PI_VERSION: &str = "1.6.1";
-
 /// What the workflow's agents need and this machine lacks.
 pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
     let mut providers = BTreeSet::new();
@@ -42,38 +41,17 @@ pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
     if providers.is_empty() {
         return Ok(vec![]);
     }
-    let version = packaged("pi")?
-        .arg("--version")
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default();
-    if version != PI_VERSION {
-        let found = if version.is_empty() {
-            "没有找到"
-        } else {
-            &version
-        };
-        return Ok(vec![format!(
-            "Pi 需要 {PI_VERSION}，现在是 {found}。按 README 的命令安装"
-        )]);
+    if let Err(error) = runtime::require_pi() {
+        return Ok(vec![format!("需要 Pi 1.6.1：{error}")]);
     }
-    let mut missing = Vec::new();
-    for provider in providers {
-        let ready = packaged("pi")?
-            .args(["auth", "check", "--provider", provider])
-            .output()?
-            .status
-            .success();
-        if !ready {
-            missing.push(format!(
-                "Pi 没有登录 {provider}：运行 pi auth login {provider}"
-            ));
-        }
-    }
-    Ok(missing)
+    Ok(providers
+        .into_iter()
+        .filter_map(|name| runtime::preflight(name).err().map(|e| e.to_string()))
+        .collect())
 }
 
 pub(super) struct Job<'a> {
+    pub emit: &'a dyn Fn(&str, Value) -> Result<()>,
     pub model: &'a str,
     pub effort: &'a str,
     /// Who takes the jobs this agent hands out. `None` means it has no
@@ -156,8 +134,9 @@ impl Report {
 pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)) -> Result<()> {
     let started = Instant::now();
     let tools = tools(job);
-    let mut io = start(job, &tools, EXTENSION)?;
-    pi_turn(&mut io, job.prompt, |event| {
+    let adapter = runtime::configure(job.model)?;
+    let mut io = start(job, &tools, EXTENSION, &adapter)?;
+    pi_turn(&mut io, job.prompt, job.emit, |event| {
         match event["type"].as_str() {
             Some("extension_ui_request") if status(event) == Some("extra_usage") => {
                 report.extra_usage = true;
@@ -257,6 +236,10 @@ fn hand_over(
     let mut inner = Report::default();
     let outcome = run(
         &Job {
+            emit: &|kind, mut payload| {
+                payload["worker"] = json!(number);
+                (job.emit)(kind, payload)
+            },
             model: &worker.model,
             effort: &worker.effort,
             worker: None,
@@ -321,7 +304,19 @@ fn tools(job: &Job) -> Vec<&'static str> {
 
 /// Starts Pi and returns once the extension that limits it has answered.
 /// Nothing is sent to the model before that.
-pub(super) fn start(job: &Job, tools: &[&str], extension_code: &str) -> Result<Pipe> {
+pub(super) fn start(
+    job: &Job,
+    tools: &[&str],
+    extension_code: &str,
+    adapter: &runtime::ModelConfig,
+) -> Result<Pipe> {
+    let model = format!("{}/{}", adapter.provider, adapter.model);
+    if adapter.client.is_some() {
+        fs::write(
+            job.dir.join("gemini.mjs"),
+            include_str!("../../assets/gemini.mjs"),
+        )?;
+    }
     let logs = job.dir.join("commands");
     fs::create_dir_all(&logs)?;
     let mut readable = job.readable.clone();
@@ -334,6 +329,7 @@ pub(super) fn start(job: &Job, tools: &[&str], extension_code: &str) -> Result<P
     fs::write(
         &config,
         serde_json::to_string_pretty(&json!({
+            "adapter": adapter,
             "tools": tools,
             "readable": readable,
             "commands": job.commands,
@@ -344,11 +340,10 @@ pub(super) fn start(job: &Job, tools: &[&str], extension_code: &str) -> Result<P
         }))?,
     )?;
 
-    let mut cmd = packaged("pi")?;
-    cmd.envs(job.env)
-        .env("PINODE_NODE_CONFIG", &config)
+    let mut cmd = packaged_with_env("pi", job.env)?;
+    cmd.env("PINODE_NODE_CONFIG", &config)
         .args(["--mode", "rpc", "--no-session"])
-        .args(["--model", job.model])
+        .args(["--model", &model])
         .args(["--thinking", job.effort])
         // Nothing from the user's home, parent directories or the product may
         // reach the agent. The system prompt options also replace the
@@ -405,4 +400,64 @@ pub(super) fn schema(node: &Node) -> Value {
         "required": node.gives.keys().collect::<Vec<_>>(),
         "additionalProperties": false,
     })
+}
+
+/// A fresh read-only Pi session. No workflow environment, commands, workers,
+/// arbitrary file grants or overage opt-in are inherited from execution.
+pub(super) fn chat(
+    product: &Path,
+    model: &str,
+    system: &str,
+    prompt: &str,
+    proposal: &'static str,
+    schema: Value,
+) -> Result<(String, Option<Value>)> {
+    let dir = tempfile::tempdir()?;
+    let tools = ["read", "ls", "reply", proposal];
+    let job = Job {
+        model,
+        effort: "off",
+        worker: None,
+        writes: false,
+        schema,
+        product,
+        dir: dir.path(),
+        system,
+        prompt,
+        commands: BTreeMap::new(),
+        env: &BTreeMap::new(),
+        readable: vec![],
+        allow_extra_usage: false,
+        limit: Limit {
+            cancel: Default::default(),
+            timeout: Duration::from_secs(600),
+        },
+        emit: &|_, _| Ok(()),
+    };
+    let adapter = runtime::configure(model)?;
+    let mut io = start(&job, &tools, EXTENSION, &adapter)?;
+    let mut answer = None;
+    let text = pi_turn(&mut io, prompt, job.emit, |event| {
+        if status(event) == Some("extra_usage") {
+            bail!("开始使用额外用量，已中止对话");
+        }
+        if event["type"] == "tool_execution_end" && event["isError"] != true {
+            let tool = event["toolName"].as_str().unwrap_or_default();
+            if tool == "reply" || tool == proposal {
+                ensure!(answer.is_none(), "一次只能提交一条回复或提案");
+                let details = &event["result"]["details"];
+                let content = details[if tool == "reply" { "text" } else { "summary" }]
+                    .as_str()
+                    .context("回复格式有误")?;
+                answer = Some((
+                    content.to_owned(),
+                    (tool == proposal).then(|| details.clone()),
+                ));
+            }
+        }
+        Ok(None)
+    })?;
+    let response = answer.unwrap_or((text, None));
+    ensure!(!response.0.trim().is_empty(), "模型没有返回对话内容");
+    Ok(response)
 }

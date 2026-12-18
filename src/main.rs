@@ -1,5 +1,4 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use pinode::{project, runner};
 mod ui;
 fn main() -> eframe::Result<()> {
     let start = std::env::args_os().nth(1).map(std::path::PathBuf::from);

@@ -32,11 +32,28 @@ function usesExtra(headers) {
   );
 }
 
-export default function (pi) {
+export default async function (pi) {
   const config = JSON.parse(readFileSync(process.env.PINODE_NODE_CONFIG, "utf8"));
   const deny = (text) => ({ block: true, reason: `PINODE_DENIED ${text}` });
 
-  pi.on("session_start", (_event, ctx) => ctx.ui.setStatus("pinode", "ready"));
+  const { provider, model, client } = config.adapter;
+  if (provider === "pinode-gemini") {
+    const { registerGemini } = await import("./gemini.mjs");
+    registerGemini(pi, model, client);
+  }
+
+  // Check the actual resolved model inside the process, including resumed runs.
+  pi.on("session_start", (_event, ctx) => {
+    if (ctx.model?.provider !== provider || ctx.model.id !== model) return;
+    if (provider === "local") {
+      if (!/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(ctx.model.baseUrl)) return;
+    } else if (provider === "pinode-gemini") {
+      if (ctx.model.api !== "pinode-agy") return;
+    } else if (!ctx.modelRegistry.isUsingOAuth(ctx.model)) {
+      return;
+    }
+    ctx.ui.setStatus("pinode", "ready");
+  });
 
   pi.on("after_provider_response", (event, ctx) => {
     if (config.allow_extra_usage || !usesExtra(event.headers)) return;
@@ -44,8 +61,10 @@ export default function (pi) {
     ctx.abort();
   });
 
+  const chat = config.tools.includes("reply");
   pi.on("tool_call", (event, ctx) => {
     if (!config.tools.includes(event.toolName)) return deny(`未授权的工具 ${event.toolName}`);
+    if (chat && !["ls", "read"].includes(event.toolName)) return;
     if (typeof event.input.path !== "string") return;
     // Pi expands shorthands such as ~ itself. Handing it the path that was
     // checked keeps both sides on the same file.
@@ -53,6 +72,9 @@ export default function (pi) {
     const target = real(path);
     const writes = event.toolName === "edit" || event.toolName === "write";
     const inProduct = within(target, ctx.cwd);
+    if (chat && (!inProduct || relative(real(ctx.cwd), target).split(/[\\/]/).some((part) => part.toLowerCase() === ".git"))) {
+      return deny("对话只允许读取仓库内的普通项目文件");
+    }
     if (!inProduct && (writes || !config.readable.some((root) => within(target, root)))) {
       return deny(`${event.toolName} 越出产品目录 ${event.input.path}`);
     }
@@ -61,6 +83,30 @@ export default function (pi) {
     }
     event.input.path = path;
   });
+
+  if (chat) {
+    // A proposal terminates the turn but has no side effects. Rust validates
+    // the full graph and records it for a separate user decision.
+    for (const name of ["reply", "propose_node", "propose_workflow"]) {
+      if (!config.tools.includes(name)) continue;
+      const reply = name === "reply";
+      pi.registerTool({
+        name, label: name,
+        description: reply ? "回答或追问，不修改工作流。" :
+          name === "propose_node" ? "提出当前节点的修改，只提供要改的字段，等待用户确认。" :
+            "提出完整的工作流及各节点 Markdown 正文，等待用户确认。",
+        parameters: reply ? {
+          type: "object", properties: { text: { type: "string" } },
+          required: ["text"], additionalProperties: false,
+        } : config.schema,
+        executionMode: "sequential",
+        async execute(_id, params) {
+          return { content: [{ type: "text", text: "已提交给用户" }], details: params, terminate: true };
+        },
+      });
+    }
+    return;
+  }
 
   if (config.tools.includes("run_command")) {
     let runs = 0;

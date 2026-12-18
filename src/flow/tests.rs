@@ -126,6 +126,7 @@ fn step(usage: Value) -> Step {
         id: 1,
         node: "make".into(),
         attempt: 1,
+        superseded: false,
         trigger: Trigger::Forward,
         cause: None,
         status: StepStatus::Passed,
@@ -189,6 +190,7 @@ fn nothing_is_sent_unless_the_extension_answers() -> Result<()> {
     let node = workflow.node("make")?;
     let setup = workflow.agent(node)?;
     let job = agent::Job {
+        emit: &|_, _| Ok(()),
         model: &setup.model,
         effort: &setup.effort,
         worker: None,
@@ -207,8 +209,115 @@ fn nothing_is_sent_unless_the_extension_answers() -> Result<()> {
             timeout: Duration::from_secs(60),
         },
     };
+    // Exercise the extension handshake itself without touching live OAuth.
+    let adapter = crate::runtime::ModelConfig {
+        provider: "anthropic",
+        model: "claude-haiku-5-5".into(),
+        client: None,
+    };
     for broken in ["throw new Error('坏了')", "export default function () {}"] {
-        assert!(agent::start(&job, &["read"], broken).is_err());
+        assert!(agent::start(&job, &["read"], broken, &adapter).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn existing_db_upgrades_and_observers_see_incremental_changes() -> Result<()> {
+    use super::store::*;
+    let home = tempfile::tempdir()?;
+    let path = home.path();
+    let db = Store::open(path)?;
+    db.add_run(1, "old", path, path, "task", "base", "branch")?;
+    db.set_run(1, RunStatus::Done, None)?;
+    drop(db);
+    rusqlite::Connection::open(path.join("flow.sqlite"))?
+        .execute_batch("DROP TABLE step_events; DROP TABLE messages; DROP TABLE superseded;")?;
+    let writer = Store::open(path)?;
+    let reader = Store::open(path)?;
+    assert_eq!(reader.run(1)?.name, "old");
+    let before = reader.data_version()?;
+    let step = writer.add_step(
+        &NewStep {
+            run: 1,
+            node: "a",
+            trigger: Trigger::Forward,
+            cause: None,
+            status: StepStatus::Waiting,
+            definition: "def",
+            before: "tree",
+        },
+        &[],
+    )?;
+    let version = writer.data_version()?;
+    writer.event(step, "text_delta", json!({"delta":"visible"}))?;
+    assert_ne!(writer.data_version()?, version);
+    assert_ne!(reader.data_version()?, before);
+    let events = reader.events(step, 1)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["delta"], "visible");
+    assert!(reader.events(step, events[0].seq)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn concurrent_readers_never_mix_workflow_generations() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let mut workflow = load(dir, json!([{"id":"a","title":"做事","kind":"human"}]))?;
+    std::thread::scope(|scope| -> Result<()> {
+        let writer = scope.spawn(move || -> Result<()> {
+            for i in 0..8 {
+                workflow.nodes[0].title = i.to_string();
+                workflow.bodies.insert("a".into(), i.to_string());
+                workflow.save(dir)?;
+            }
+            Ok(())
+        });
+        for _ in 0..16 {
+            let view = Workflow::load(dir)?;
+            assert_eq!(view.nodes[0].title, view.bodies["a"]);
+        }
+        writer.join().unwrap()
+    })?;
+    // Simulate a process exiting after one replacement.
+    let previous = dir.join(".pinode-previous");
+    fs::create_dir_all(previous.join("nodes"))?;
+    for file in ["workflow.json", "nodes/a.md"] {
+        fs::copy(dir.join(file), previous.join(file))?;
+    }
+    fs::write(dir.join("nodes/a.md"), "unfinished")?;
+    assert_eq!(Workflow::load(dir)?.bodies["a"], "7");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_manifest_replacement_rolls_back_markdown() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let mut workflow = load(dir, json!([{"id":"a","title":"做事","kind":"human"}]))?;
+    workflow.bodies.insert("a".into(), "新正文".into());
+    let _locked = fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(dir.join("workflow.json"))?;
+    assert!(workflow.save(dir).is_err());
+    assert_eq!(fs::read_to_string(dir.join("nodes/a.md"))?, "做事");
+    assert!(!dir.join(".pinode-previous").exists());
+    Ok(())
+}
+
+#[test]
+fn saving_a_stale_editor_cannot_overwrite_an_external_change() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let dir = folder.path();
+    let original = load(dir, json!([{"id":"a","title":"核对","kind":"human"}]))?;
+    let mut draft = original.clone();
+    draft.edit_node("a", Some("草稿".into()), None)?;
+    fs::write(dir.join("nodes/a.md"), "外部编辑")?;
+    let error = draft.save_checked(dir, Some(&original)).unwrap_err();
+    assert!(error.to_string().contains("在别处修改"));
+    assert_eq!(Workflow::load(dir)?.bodies["a"], "外部编辑");
     Ok(())
 }

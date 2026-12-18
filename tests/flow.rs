@@ -2,7 +2,7 @@
 //! scripted server on this machine, so nothing here needs a login or network.
 
 use anyhow::{Context, Result, bail, ensure};
-use pinode::project::{self, git};
+use pinode::sys::git;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -22,6 +22,7 @@ enum Reply {
     Call(&'static str, Value),
     /// The same, paid for with extra usage.
     Extra(&'static str, Value),
+    Stream,
     Refuse,
 }
 
@@ -61,8 +62,23 @@ impl Lab {
         )?;
 
         write(&dir.join("product/greeting.txt"), "before\n")?;
-        git(&dir.join("product"), &["init"])?;
-        project::snapshot(&dir.join("product"))?;
+        let product = dir.join("product");
+        git(&product, &["init"])?;
+        git(&product, &["add", "-A"])?;
+        git(
+            &product,
+            &[
+                "-c",
+                "user.name=PiNode",
+                "-c",
+                "user.email=pinode@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "Initial test product",
+            ],
+        )?;
         write(&dir.join("requirement.md"), "# 换一句问候\n改成 hello\n")?;
         for node in nodes.as_array().context("nodes")? {
             let id = node["id"].as_str().context("id")?;
@@ -78,9 +94,18 @@ impl Lab {
                 "commands": {
                     "has-hello": ["git","grep","--no-index","-q","hello","greeting.txt"],
                     "version": ["git","--version"],
-                    // Leaves a file in the lab, but only if it gets to finish.
-                    "slow": ["node","-e",
-                        "setTimeout(()=>require('fs').writeFileSync('../../../../late.txt',''),3000)"],
+                    // Synchronize with the child itself. A fixed timer could fire
+                    // before a busy test host got to the stop/kill command.
+                    "slow": ["node","-e", r#"
+                        const fs = require('fs'), lab = '../../../../';
+                        fs.writeFileSync('../started', '');
+                        const timer = setInterval(() => {
+                            if (!fs.existsSync(lab + 'release')) return;
+                            clearInterval(timer);
+                            fs.writeFileSync(lab + 'late.txt', '');
+                        }, 30);
+                        setTimeout(() => process.exit(1), 45000).unref();
+                    "#],
                 },
                 "nodes": nodes,
             })
@@ -147,6 +172,7 @@ impl Lab {
         while started.elapsed() < Duration::from_secs(20) {
             if let Ok(shown) = self.invoke(&["show", run], 0)
                 && shown["nodes"][0]["latest"]["activity"] == activity
+                && self.path(&format!("home/runs/{run}/started")).exists()
             {
                 return Ok(child);
             }
@@ -195,11 +221,13 @@ fn serve(replies: Arc<Mutex<VecDeque<Reply>>>, requests: Arc<Mutex<Vec<Value>>>)
                 .unwrap()
                 .push(serde_json::from_slice(&body).unwrap_or_default());
             let response = match replies.lock().unwrap().pop_front() {
-                Some(Reply::Call(tool, input)) => stream_call(tool, input, ""),
+                Some(Reply::Call(tool, input)) => stream_call(tool, input, "", false),
+                Some(Reply::Stream) => stream_call("run_command", json!({"name":"slow"}), "", true),
                 Some(Reply::Extra(tool, input)) => stream_call(
                     tool,
                     input,
                     "anthropic-ratelimit-unified-overage-in-use: true\r\n",
+                    false,
                 ),
                 Some(Reply::Refuse) | None => {
                     let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"scripted refusal"}}"#;
@@ -215,8 +243,8 @@ fn serve(replies: Arc<Mutex<VecDeque<Reply>>>, requests: Arc<Mutex<Vec<Value>>>)
     Ok(port)
 }
 
-fn stream_call(tool: &str, input: Value, headers: &str) -> String {
-    let events = [
+fn stream_call(tool: &str, input: Value, headers: &str, stream: bool) -> String {
+    let mut events = vec![
         json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant",
             "model":"scripted","content":[],"stop_reason":null,"stop_sequence":null,
             "usage":{"input_tokens":1000,"output_tokens":1}}}),
@@ -229,6 +257,21 @@ fn stream_call(tool: &str, input: Value, headers: &str) -> String {
             "usage":{"output_tokens":10}}),
         json!({"type":"message_stop"}),
     ];
+    if stream {
+        for event in &mut events[1..4] {
+            event["index"] = json!(2);
+        }
+        events.splice(1..1,[
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"检查需求"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"OMIT_SIGNATURE"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"开始"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"检查"}}),
+            json!({"type":"content_block_stop","index":1}),
+        ]);
+    }
     let mut text = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n{headers}connection: close\r\n\r\n"
     );
@@ -546,6 +589,14 @@ fn model_errors_and_extra_usage_interrupt_the_run() -> Result<()> {
     assert_eq!(run["run"]["wait"], "中断");
     let reason = run["nodes"][0]["latest"]["reason"].as_str().unwrap();
     assert!(reason.contains("scripted refusal"), "{reason}");
+    let trace = lab.invoke(&["show", "1", "--events"], 0)?;
+    assert!(
+        trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "error" && e["payload"]["message"] == reason)
+    );
     // A failed model is not asked to deliver.
     assert_eq!(lab.requests.lock().unwrap().len(), 1);
 
@@ -641,12 +692,17 @@ fn killed_and_stopped_runs_end_their_processes_and_can_continue() -> Result<()> 
     let runs = lab.invoke(&["list"], 0)?;
     assert_eq!(runs["runs"][0]["status"], "等待");
     assert_eq!(runs["runs"][0]["wait"], "中断");
+    let recovered = lab.invoke(&["show", "1", "--events"], 0)?;
+    let last = recovered["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["kind"], "step_end");
+    assert_eq!(last["payload"]["status"], "中断");
 
     let mut child = lab.start_slow("2", "slow")?;
     lab.invoke(&["stop", "2"], 0)?;
     assert_eq!(child.wait()?.code(), Some(1));
     assert_eq!(lab.invoke(&["show", "2"], 0)?["run"]["status"], "已停止");
-    thread::sleep(Duration::from_secs(4));
+    write(&lab.path("release"), "")?;
+    thread::sleep(Duration::from_secs(1));
     assert!(!late.exists(), "被结束的命令还在运行");
 
     for run in ["1", "2"] {
@@ -668,10 +724,19 @@ fn stopping_a_run_ends_the_command_its_worker_is_running() -> Result<()> {
         Reply::Call("run_command", json!({"name": "slow"})),
     ]);
     let mut child = lab.start_slow("1", "工人 1 · run_command slow")?;
+    let trace = lab.invoke(&["show", "1", "--events"], 0)?;
+    assert!(
+        trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "tool_start" && e["payload"]["worker"] == 1)
+    );
     lab.invoke(&["stop", "1"], 0)?;
     assert_eq!(child.wait()?.code(), Some(1));
     assert_eq!(lab.invoke(&["show", "1"], 0)?["run"]["status"], "已停止");
-    thread::sleep(Duration::from_secs(4));
+    write(&lab.path("release"), "")?;
+    thread::sleep(Duration::from_secs(1));
     assert!(!lab.path("late.txt").exists(), "工人的命令还在运行");
     Ok(())
 }
@@ -703,5 +768,793 @@ fn missing_conditions_are_listed_together_and_nothing_starts() -> Result<()> {
         assert!(!error.contains("不该出现"));
     }
     assert_eq!(lab.invoke(&["list"], 0)?["runs"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn gemini_uses_google_login_and_pi_tools_without_keys() -> Result<()> {
+    let mut node = implement();
+    node["agent"] = json!({"executor":"pi", "model":"google/gemini-test", "effort":"off"});
+    let lab = Lab::new(json!([node]))?;
+    let client = lab.path("google.mjs");
+    write(
+        &client,
+        r#"
+        import { readFileSync, existsSync } from "node:fs";
+        import assert from "node:assert/strict";
+        const args = process.argv.slice(2);
+        for (const key of ["ANTHROPIC_API_KEY","OPENAI_API_KEY","GEMINI_API_KEY","GOOGLE_API_KEY"]) {
+          assert.equal(process.env[key], undefined);
+        }
+        if (args[0] === "--version") console.log("1.5.32");
+        else if (args.join(" ") === "login --status") console.log("Signed in as fake (Google OAuth).");
+        else {
+          const flag = name => args[args.indexOf(name)+1];
+          assert.equal(flag("--model"), "gemini-test");
+          assert.equal(JSON.parse(flag("--settings")).useG1Credits, false);
+          assert(!existsSync("greeting.txt"));
+          const input = JSON.parse(readFileSync(0,"utf8")).message.content;
+          assert(input.includes("greeting") || input.includes("换一句问候"));
+          const done = input.includes('"role":"toolResult"');
+          const action = done ? {tool:"deliver",arguments:JSON.stringify({summary:"ok",message:"hello"})}
+                              : {tool:"read",arguments:JSON.stringify({path:"greeting.txt"})};
+          console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:action,
+            usage:{input_tokens:11,output_tokens:2,total_tokens:13}}}));
+        }
+    "#,
+    )?;
+    let output = lab
+        .command(&START)
+        .env("PINODE_AGY", &client)
+        .env("ANTHROPIC_API_KEY", "test")
+        .env("OPENAI_API_KEY", "test")
+        .env("GOOGLE_API_KEY", "test")
+        .env("GEMINI_API_KEY", "test")
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let shown = lab.invoke(&["show", "1", "implement", "--events"], 0)?;
+    assert!(
+        shown["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "tool_end" && e["payload"]["toolName"] == "read")
+    );
+    let step = &shown["steps"][0];
+    assert_eq!(step["usage"]["input"], 22);
+    assert_eq!(step["usage"]["output"], 4);
+    assert!(
+        step["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "hello")
+    );
+    Ok(())
+}
+
+#[test]
+fn google_requires_confirmed_oauth_even_when_a_key_exists() -> Result<()> {
+    let mut node = implement();
+    node["agent"] = json!({"executor":"pi","model":"gemini/gemini-test","effort":"off"});
+    let lab = Lab::new(json!([node]))?;
+    let client = lab.path("auth.mjs");
+    write(
+        &client,
+        r#"
+        if (process.argv[2] === "--version") console.log("1.5.32");
+        else if (process.argv.slice(2).join(" ") === "login --status")
+            console.log("Signed in as fake (API Key).");
+        else process.exit(2);
+    "#,
+    )?;
+    let status = lab
+        .command_with(["--json", "auth"], &["status", "gemini"])
+        .env("PINODE_AGY", &client)
+        .output()?;
+    assert!(status.status.success());
+    let state: Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(state["providers"][0]["status"], "error");
+    let run = lab
+        .command(&START)
+        .env("PINODE_AGY", &client)
+        .env("GEMINI_API_KEY", "must-not-leak")
+        .output()?;
+    assert_eq!(run.status.code(), Some(1));
+    let text = String::from_utf8(run.stdout)?;
+    assert!(text.contains("Google OAuth") && !text.contains("must-not-leak"));
+    assert_eq!(lab.invoke(&["list"], 0)?["runs"], json!([]));
+    let missing = lab
+        .command_with(["--json", "auth"], &["status", "gemini"])
+        .env("PINODE_AGY", lab.path("missing.exe"))
+        .output()?;
+    let state: Value = serde_json::from_slice(&missing.stdout)?;
+    assert_eq!(state["providers"][0]["status"], "missing_runtime");
+    Ok(())
+}
+
+#[test]
+fn m2_stream_is_visible_before_the_tool_finishes() -> Result<()> {
+    let mut node = implement();
+    node["commands"] = json!(["slow"]);
+    let lab = Lab::new(json!([node]))?;
+    lab.script([Reply::Stream, deliver()]);
+    let mut child = lab.start_slow("1", "run_command slow")?;
+    let live = lab.invoke(&["show", "--events", "1", "implement"], 0)?;
+    write(&lab.path("release"), "")?;
+    assert!(child.wait()?.success());
+    let events = live["events"].as_array().context("events")?;
+    assert_eq!(events.last().unwrap()["kind"], "tool_start", "{live}");
+    assert_eq!(events.last().unwrap()["payload"]["args"]["name"], "slow");
+    let deltas = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e["kind"] == kind)
+            .map(|e| e["payload"]["delta"].as_str().unwrap())
+            .collect::<String>()
+    };
+    assert_eq!(deltas("text_delta"), "开始检查", "{live}");
+    assert_eq!(deltas("thinking_delta"), "检查需求", "{live}");
+    assert!(!live.to_string().contains("OMIT_SIGNATURE"));
+    let done = lab.invoke(&["show", "1", "--events"], 0)?;
+    let all = done["events"].as_array().unwrap();
+    assert_eq!(&all[..events.len()], events);
+    assert_eq!(all[0]["kind"], "step_start");
+    assert_eq!(all.last().unwrap()["kind"], "step_end");
+    for (i, e) in all.iter().enumerate() {
+        assert_eq!(e["seq"], i + 1);
+    }
+    assert!(all.iter().any(|e| e["kind"] == "tool_end"
+        && e["payload"]["toolName"] == "deliver"
+        && e["payload"]["result"]["details"]["summary"] == "改好了"));
+    assert!(
+        !lab.invoke(&["show", "1"], 0)?
+            .as_object()
+            .unwrap()
+            .contains_key("events")
+    );
+    assert!(lab.text(&["show", "1", "--events"])?.contains("tool_end"));
+    Ok(())
+}
+
+#[test]
+fn m2_workflow_roundtrip_validates_before_replacing_files() -> Result<()> {
+    let lab = Lab::new(
+        json!([implement(),{"id":"check","title":"检查","kind":"command","reads":["implement.summary","implement.changes"],"run":["version"],"on_fail":{"goto":"implement","max":1}}]),
+    )?;
+    let mut view = lab.invoke(&["view", "workflow"], 0)?;
+    assert_eq!(
+        view["edges"],
+        json!([{"from":"implement","to":"check","back":false},{"from":"check","to":"implement","back":true}])
+    );
+    view["bodies"]["implement"] = json!("新正文");
+    let file = lab.path("view.json");
+    write(&file, &view.to_string())?;
+    lab.invoke(&["save", "view.json"], 0)?;
+    assert_eq!(lab.invoke(&["view", "workflows/测试流程"], 0)?, view);
+    let extra = lab.path("workflow/notes.txt");
+    write(&extra, "保留")?;
+    let save = ["save", "view.json", "--dir", "workflow"];
+    lab.invoke(&save, 0)?;
+    assert_eq!(lab.invoke(&["view", "workflow"], 0)?, view);
+    let original = fs::read(lab.path("workflow/workflow.json"))?;
+    view["bodies"]["implement"] = json!("不要保存");
+    view["workflow"]["nodes"][0]["reads"] = json!(["check.log"]);
+    write(&file, &view.to_string())?;
+    assert!(
+        lab.invoke(&save, 1)?["error"]
+            .as_str()
+            .unwrap()
+            .contains("互相依赖")
+    );
+    assert_eq!(fs::read(lab.path("workflow/workflow.json"))?, original);
+    assert_eq!(
+        fs::read_to_string(lab.path("workflow/nodes/implement.md"))?,
+        "新正文"
+    );
+    assert_eq!(fs::read_to_string(extra)?, "保留");
+    view["workflow"]["nodes"][0]["reads"] = json!([]);
+    view["workflow"]["name"] = json!("../escape");
+    write(&file, &view.to_string())?;
+    lab.invoke(&["save", "view.json"], 1)?;
+    assert!(!lab.path("escape").exists());
+    Ok(())
+}
+
+#[test]
+fn m2_messages_are_persistent_and_scoped() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    let scope = lab.path("scope.json");
+    let architect = json!({"scope":"architect","project":"product"});
+    let mut node =
+        json!({"scope":"node","project":"product","workflow":"workflow","node_id":"implement"});
+    let message = json!({"role":"assistant","content":"建议","proposal_json":{"body":"修改"}});
+    write(&scope, &architect.to_string())?;
+    write(&lab.path("message.json"), &message.to_string())?;
+    let append = ["messages", "scope.json", "--append", "message.json"];
+    let list = ["messages", "scope.json"];
+    let saved = lab.invoke(&append, 0)?;
+    assert_eq!(
+        saved["messages"][0]["proposal_json"],
+        message["proposal_json"]
+    );
+    write(&scope, &node.to_string())?;
+    assert_eq!(lab.invoke(&list, 0)?["messages"], json!([]));
+    lab.invoke(&append, 0)?;
+    assert_eq!(
+        lab.invoke(&append, 0)?["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    node["node_id"] = json!("other");
+    write(&scope, &node.to_string())?;
+    assert_eq!(lab.invoke(&list, 0)?["messages"], json!([]));
+    write(&scope, &architect.to_string())?;
+    assert_eq!(lab.invoke(&list, 0)?, saved);
+    Ok(())
+}
+
+#[test]
+fn m2_rerun_restores_code_and_reuses_prior_outputs() -> Result<()> {
+    let mut edit = implement();
+    edit["reads"] = json!(["plan.summary"]);
+    let lab = Lab::new(json!([
+        {"id":"plan","title":"方案","kind":"agent","gives":{"summary":"方案"},"writes":true},
+        edit,
+        {"id":"commit","title":"提交","kind":"command","reads":["implement.changes"],"run":["stage","commit"],"writes":true},
+    ]))?;
+    let definition = lab.path("workflow/workflow.json");
+    let mut workflow: Value = serde_json::from_slice(&fs::read(&definition)?)?;
+    workflow["commands"]["stage"] = json!(["git", "add", "-A"]);
+    workflow["commands"]["commit"] = json!([
+        "git",
+        "-c",
+        "user.name=PiNode",
+        "-c",
+        "user.email=pinode@localhost",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "test"
+    ]);
+    write(&definition, &workflow.to_string())?;
+    let greeting = |text: &str| Reply::Call("write", json!({"path":"greeting.txt","content":text}));
+    lab.script([
+        greeting("planned\n"),
+        Reply::Call("deliver", json!({"summary":"PLAN_V1"})),
+        greeting("old\n"),
+        deliver(),
+    ]);
+    let run = lab.start(0)?;
+    let tree = lab.path("home/runs/1/product");
+    let old = git(&tree, &["rev-parse", "HEAD"])?;
+    let original = lab.invoke(&["show", "1", "implement"], 0)?;
+    let input = &original["steps"][0]["inputs"][0];
+    let path = Path::new(input["path"].as_str().unwrap());
+    let rerun = ["rerun", "1", "implement"];
+    let before = fs::read(path)?;
+    write(path, "corrupt")?;
+    assert!(
+        lab.invoke(&rerun, 1)?["error"]
+            .as_str()
+            .unwrap()
+            .contains("无法复用")
+    );
+    fs::write(path, before)?;
+    let manual = tree.join("manual.txt");
+    write(&manual, "keep")?;
+    assert!(
+        lab.invoke(&rerun, 1)?["error"]
+            .as_str()
+            .unwrap()
+            .contains("额外改动")
+    );
+    assert_eq!(fs::read_to_string(&manual)?, "keep");
+    fs::remove_file(&manual)?;
+    lab.script([
+        Reply::Call("read", json!({"path":"greeting.txt"})),
+        greeting("new\n"),
+        deliver(),
+    ]);
+    let again = lab.invoke(&rerun, 0)?;
+    assert_eq!(again["nodes"][0]["latest"], run["nodes"][0]["latest"]);
+    assert_eq!(again["nodes"][1]["latest"]["trigger"], "重跑");
+    assert_eq!(again["nodes"][2]["latest"]["attempt"], 2);
+    let history = lab.invoke(&["show", "1", "implement", "--events"], 0)?;
+    assert_eq!(history["steps"][0]["superseded"], true);
+    assert_eq!(history["steps"][1]["inputs"][0], *input);
+    assert_eq!(
+        history["steps"][1]["inputs"][0]["from_step"],
+        run["nodes"][0]["latest"]["id"]
+    );
+    assert!(
+        history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["step"] == history["steps"][1]["id"]
+                && e["kind"] == "tool_end"
+                && e["payload"]["toolName"] == "read"
+                && e["payload"]["result"].to_string().contains("planned"))
+    );
+    assert_eq!(fs::read_to_string(tree.join("greeting.txt"))?.trim(), "new");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD^"])?, run["run"]["base"]);
+    assert_eq!(
+        git(&tree, &["rev-parse", "refs/pinode/run-1/3-after-head"])?,
+        old
+    );
+    assert_eq!(git(&tree, &["status", "--porcelain"])?, "");
+    assert_eq!(lab.requests.lock().unwrap().len(), 7);
+    assert_eq!(
+        fs::read_to_string(lab.path("product/greeting.txt"))?,
+        "before\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn desktop_start_from_stdin_and_guarded_approval_use_frozen_definition() -> Result<()> {
+    let lab = Lab::new(
+        json!([implement(),{"id":"approve","title":"审批","kind":"human","reads":["implement.summary"]}]),
+    )?;
+    lab.script([deliver()]);
+    let mut child = lab
+        .command(&[
+            "start",
+            "workflow",
+            "--product",
+            "product",
+            "--requirement",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("需求来自桌面".as_bytes())?;
+    let output = child.wait_with_output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let state: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(state["run"]["requirement"], "需求来自桌面");
+    let stale = state["nodes"][0]["latest"]["id"].to_string();
+    let rejected = lab.invoke(&["decide", "1", "pass", "--step", &stale], 1)?;
+    assert!(rejected["error"].as_str().unwrap().contains("步骤已变化"));
+    assert_eq!(lab.invoke(&["todo"], 0)?["items"][0]["node"], "approve");
+    write(&lab.path("body.md"), "更新后的正文")?;
+    for model in [
+        "anthropic/claude-opus-5-5",
+        "openai-codex/gpt-6.2-sol",
+        "google/gemini-test",
+    ] {
+        let saved = lab.invoke(
+            &[
+                "edit",
+                "workflow",
+                "implement",
+                "--body",
+                "body.md",
+                "--model",
+                model,
+            ],
+            0,
+        )?;
+        assert_eq!(saved["workflow"]["nodes"][0]["agent"]["model"], model);
+        assert_eq!(saved["bodies"]["implement"], "更新后的正文");
+    }
+    lab.invoke(
+        &[
+            "edit",
+            "workflow",
+            "implement",
+            "--model",
+            "unapproved/test",
+        ],
+        1,
+    )?;
+    let frozen = lab.invoke(&["view", "home/runs/1/workflow"], 0)?;
+    assert_eq!(frozen["bodies"]["implement"], "按需求做");
+    lab.invoke(&["save", "body.md"], 1)?;
+    fs::create_dir_all(lab.path("workflows"))?;
+    fs::rename(lab.path("workflow"), lab.path("workflows/demo"))?;
+    let found = lab.invoke(&["workflows"], 0)?;
+    assert_eq!(found["workflows"][0]["name"], "测试流程");
+    Ok(())
+}
+
+#[test]
+fn background_cli_keeps_running_without_a_desktop_handle() -> Result<()> {
+    use pinode::flow::background::{Action, Job};
+    let mut node = implement();
+    node["commands"] = json!(["slow"]);
+    let lab = Lab::new(
+        json!([node,{"id":"approve","title":"验收","kind":"human","reads":["implement.summary"]}]),
+    )?;
+    lab.script([Reply::Stream, deliver()]);
+    let spawn = |action| {
+        let mut command = pinode::sys::command(env!("CARGO_BIN_EXE_pinode-cli"));
+        command
+            .current_dir(lab.root.path())
+            .env("PI_CODING_AGENT_DIR", lab.path("profile"))
+            .env("PINODE_FLOW_HOME", lab.path("home"));
+        Job::spawn(command, &lab.path("product"), action)
+    };
+    let mut job = spawn(Action::Start(lab.path("workflow"), "后台运行".into()))?;
+    let start = Instant::now();
+    while !lab.path("home/runs/1/started").exists() {
+        ensure!(
+            !job.finished()? && start.elapsed() < Duration::from_secs(35),
+            "后台 CLI 没有进入工具阶段"
+        );
+        thread::sleep(Duration::from_millis(80));
+    }
+    let db = pinode::flow::Flow::open_in(lab.path("home"))?;
+    let steps = db.steps(1)?;
+    assert_eq!(steps[0].activity, "run_command slow");
+    let events = db.events(steps[0].id, 0)?;
+    assert!(events.iter().any(|e| e.kind == "text_delta"));
+    drop(job);
+    write(&lab.path("release"), "")?;
+    while db.run(1)?.status == pinode::flow::RunStatus::Running {
+        ensure!(start.elapsed() < Duration::from_secs(45), "后台运行超时");
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert_eq!(db.run(1)?.wait, Some(pinode::flow::Wait::Confirm));
+    assert!(
+        db.events(steps[0].id, events.last().unwrap().seq)?
+            .iter()
+            .any(|e| e.kind == "tool_end")
+    );
+    let approved = db.steps(1)?.last().unwrap().id;
+    let mut job = spawn(Action::Decide {
+        run: 1,
+        step: approved,
+        pass: true,
+        note: "测试审批".into(),
+    })?;
+    while !job.finished()? {
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert_eq!(db.run(1)?.status, pinode::flow::RunStatus::Done);
+    let mut replay = spawn(Action::Rerun(1, "approve".into()))?;
+    while !replay.finished()? {
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert_eq!(db.run(1)?.wait, Some(pinode::flow::Wait::Confirm));
+    assert_eq!(db.steps(1)?.last().unwrap().attempt, 2);
+    Ok(())
+}
+
+impl Lab {
+    fn project_flow(&self, args: &[&str], code: i32) -> Result<Value> {
+        let mut command = self.command_with(["--project", "product"], &["--json", "flow"]);
+        let output = command
+            .args(args)
+            .env("PINODE_AGY", self.path("agy.mjs"))
+            .env("GEMINI_API_KEY", "must-not-reach-client")
+            .env("ANTHROPIC_API_KEY", "must-not-reach-client")
+            .env("OPENAI_API_KEY", "must-not-reach-client")
+            .output()?;
+        ensure!(
+            output.status.code() == Some(code),
+            "{args:?} → {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+}
+
+#[test]
+fn m4_architect_aligns_previews_and_creates_a_runnable_bundle() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    let proposal = json!({"summary":"三步检查","workflow":{"format":1,"name":"demo",
+        "commands":{"version":["git","--version"]},
+        "nodes":[
+            {"id":"one","title":"版本","kind":"command","run":["version"]},
+            {"id":"two","title":"核对","kind":"command","run":["version"],"reads":["one.log"]},
+            {"id":"three","title":"归档","kind":"command","run":["version"],"reads":["two.log"]}
+        ]},"bodies":{"one":"查版本","two":"核对版本","three":"归档"}});
+    lab.script([
+        Reply::Call("read", json!({"path":"greeting.txt"})),
+        Reply::Call(
+            "write",
+            json!({"path":"greeting.txt","content":"not allowed"}),
+        ),
+        Reply::Call("reply", json!({"text":"需要几步？"})),
+        Reply::Call("propose_workflow", proposal.clone()),
+        Reply::Call("propose_workflow", proposal),
+    ]);
+    let ask = |text| {
+        lab.project_flow(
+            &["architect", "--model", "local/scripted", "--message", text],
+            0,
+        )
+    };
+    let first = ask("建立检查流程")?;
+    assert_eq!(first["content"], "需要几步？");
+    assert!(first["proposal_json"].is_null());
+    let draft = ask("三步")?;
+    assert_eq!(
+        fs::read_to_string(lab.path("product/greeting.txt"))?,
+        "before\n"
+    );
+    assert_eq!(draft["preview"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(draft["preview"]["bodies"]["two"], "核对版本");
+    assert!(!lab.path("product/workflows").exists());
+    let id = draft["id"].to_string();
+    lab.project_flow(&["apply", &id, "workflow"], 0)?;
+    lab.project_flow(&["apply", &id, "workflow"], 1)?;
+    assert_eq!(
+        fs::read_to_string(lab.path("product/workflows/demo/nodes/one.md"))?,
+        "查版本"
+    );
+    let duplicate = ask("再建同名流程")?;
+    lab.project_flow(&["apply", &duplicate["id"].to_string(), "workflow"], 1)?;
+    let done = lab.project_flow(
+        &[
+            "start",
+            "product/workflows/demo",
+            "--product",
+            "product",
+            "--requirement",
+            "requirement.md",
+        ],
+        0,
+    )?;
+    assert_eq!(done["run"]["status"], "完成");
+    assert_eq!(done["nodes"].as_array().unwrap().len(), 3);
+    let requests = lab.requests.lock().unwrap();
+    assert!(requests[0].to_string().contains("greeting.txt"));
+    assert!(requests[1].to_string().contains("before"));
+    assert!(requests[3].to_string().contains("需要几步？"));
+    for request in requests.iter() {
+        let names = tool_names(request);
+        assert!(names.contains(&"propose_workflow") && names.contains(&"reply"));
+        assert!(
+            names
+                .iter()
+                .all(|n| matches!(*n, "ls" | "read" | "reply" | "propose_workflow"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn m4_node_chat_switches_to_oauth_and_replays_only_the_selected_run() -> Result<()> {
+    let mut node = implement();
+    node["reads"] = json!(["plan.log"]);
+    let lab = Lab::new(json!([
+        {"id":"plan","kind":"command","title":"方案","run":["version"]},
+        node,{"id":"check","title":"检查","kind":"command","run":["version"],"reads":["implement.summary"]}
+    ]))?;
+    write(
+        &lab.path("agy.mjs"),
+        r#"
+        import {readFileSync} from "node:fs";
+        import assert from "node:assert/strict";
+        for (const key of ["ANTHROPIC_API_KEY","OPENAI_API_KEY","GEMINI_API_KEY"]) assert.equal(process.env[key],undefined);
+        const args=process.argv.slice(2);
+        if(args[0]==="--version") console.log("1.5.32");
+        else if(args[0]==="login") console.log("Signed in as fake (Google OAuth).");
+        else {
+            const content=JSON.parse(readFileSync(0,"utf8")).message.content;
+            assert(content.includes("本次新说明"));
+            assert(args.includes("gemini-offline"));
+            const action={tool:"deliver",arguments:JSON.stringify({summary:"本次已完成",message:"模拟"})};
+            console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:action}}));
+        }
+    "#,
+    )?;
+    lab.script([deliver(),Reply::Call("reply",json!({"text":"可修改实现节点"})),
+        Reply::Call("propose_node",json!({"summary":"改用 Gemini","body":"本次新说明","model":"google/gemini-offline","writes":false})),
+        Reply::Call("propose_node",json!({"summary":"改动源文件","body":"正式说明","model":"openai-codex/gpt-6.2-sol"})),
+        Reply::Call("propose_node",json!({"summary":"忽略","body":"丢弃"}))
+    ]);
+    let initial = lab.start(0)?;
+    let chat = |text| {
+        lab.project_flow(
+            &[
+                "chat",
+                "workflow",
+                "implement",
+                "--run",
+                "1",
+                "--model",
+                "local/scripted",
+                "--message",
+                text,
+            ],
+            0,
+        )
+    };
+    chat("分析本次实现")?;
+    let draft = chat("切换模型后重跑")?;
+    assert_eq!(draft["proposal_json"]["downstream"], json!(["check"]));
+    let diff = draft["proposal_json"]["diff"].as_str().unwrap();
+    for value in ["按需求做", "本次新说明", "google/gemini-offline", "writes"] {
+        assert!(diff.contains(value), "{diff}");
+    }
+    let state = lab.project_flow(&["apply", &draft["id"].to_string(), "rerun"], 0)?;
+    assert_eq!(
+        state["nodes"][0]["latest"]["id"],
+        initial["nodes"][0]["latest"]["id"]
+    );
+    assert_eq!(state["nodes"][1]["latest"]["attempt"], 2);
+    assert_eq!(state["nodes"][2]["latest"]["attempt"], 2);
+    assert_eq!(
+        fs::read_to_string(lab.path("workflow/nodes/implement.md"))?,
+        "按需求做"
+    );
+    assert_eq!(
+        fs::read_to_string(lab.path("home/runs/1/workflow/nodes/implement.md"))?,
+        "按需求做"
+    );
+    let active = pinode::flow::Flow::open_in(lab.path("home"))?.workflow(1)?;
+    assert_eq!(active.bodies["implement"], "本次新说明");
+    let source = |text| {
+        lab.project_flow(
+            &[
+                "chat",
+                "workflow",
+                "implement",
+                "--model",
+                "local/scripted",
+                "--message",
+                text,
+            ],
+            0,
+        )
+    };
+    let edit = source("改源定义")?;
+    lab.project_flow(&["apply", &edit["id"].to_string(), "workflow"], 0)?;
+    let view = lab.invoke(&["view", "workflow"], 0)?;
+    assert_eq!(view["bodies"]["implement"], "正式说明");
+    assert_eq!(view["workflow"]["nodes"][0]["agent"], Value::Null);
+    assert_eq!(
+        view["workflow"]["nodes"][1]["agent"]["model"],
+        "openai-codex/gpt-6.2-sol"
+    );
+    let ignore = source("另一种方案")?;
+    let id = ignore["id"].to_string();
+    lab.project_flow(&["apply", &id, "ignore"], 0)?;
+    lab.project_flow(&["apply", &id, "workflow"], 1)?;
+    assert_eq!(lab.invoke(&["view", "workflow"], 0)?, view);
+    let requests = lab.requests.lock().unwrap();
+    let prompt = requests[2].to_string();
+    for value in ["可修改实现节点", "git version", "改好了", "按需求做"] {
+        assert!(prompt.contains(value), "缺少 {value}");
+    }
+    assert!(!tool_names(&requests[2]).contains(&"dispatch"));
+    Ok(())
+}
+
+#[test]
+fn m4_invalid_stale_and_unconfirmed_changes_cannot_modify_sources() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    lab.script([
+        Reply::Call(
+            "propose_node",
+            json!({"summary":"错误连线","reads":["missing.text"]}),
+        ),
+        Reply::Call("propose_node", json!({"summary":"旧提案","body":"草稿一"})),
+        Reply::Call("propose_node", json!({"summary":"新提案","body":"草稿二"})),
+        Reply::Extra(
+            "propose_node",
+            json!({"summary":"额度不够","body":"禁止应用"}),
+        ),
+    ]);
+    let ask = |code| {
+        lab.project_flow(
+            &[
+                "chat",
+                "workflow",
+                "implement",
+                "--model",
+                "local/scripted",
+                "--message",
+                "修改说明",
+            ],
+            code,
+        )
+    };
+    assert!(ask(1)?["error"].as_str().unwrap().contains("missing.text"));
+    let old = ask(0)?;
+    let current = ask(0)?;
+    let apply =
+        |message: &Value| lab.project_flow(&["apply", &message["id"].to_string(), "workflow"], 1);
+    assert!(apply(&old)?["error"].as_str().unwrap().contains("替换"));
+    let body = lab.path("workflow/nodes/implement.md");
+    assert_eq!(fs::read_to_string(&body)?, "按需求做");
+    write(&body, "外部修改")?;
+    assert!(
+        apply(&current)?["error"]
+            .as_str()
+            .unwrap()
+            .contains("已变化")
+    );
+    assert!(ask(1)?["error"].as_str().unwrap().contains("额外用量"));
+    assert_eq!(fs::read_to_string(&body)?, "外部修改");
+    Ok(())
+}
+
+#[test]
+fn m4_google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()> {
+    use pinode::flow::{
+        Conversation, Flow,
+        background::{Action, Job},
+    };
+    let lab = Lab::new(json!([implement()]))?;
+    let client = lab.path("agy.mjs");
+    write(
+        &client,
+        r#"
+        import {readFileSync} from "node:fs";
+        import assert from "node:assert/strict";
+        const args=process.argv.slice(2);
+        for(const key of ["OPENAI_API_KEY","GEMINI_API_KEY","GOOGLE_API_KEY","ANTHROPIC_API_KEY"]) assert.equal(process.env[key],undefined);
+        if(args[0]==="--version") console.log("1.5.32");
+        else if(args[0]==="login") console.log("Signed in as fake (Google OAuth).");
+        else {
+            const schema=JSON.parse(args[args.indexOf("--json-schema")+1]);
+            assert.deepEqual(schema.properties.tool.enum.sort(),["ls","propose_workflow","read","reply"]);
+            assert.equal(JSON.parse(args[args.indexOf("--settings")+1]).useG1Credits,false);
+            const input=JSON.parse(readFileSync(0,"utf8")).message.content;
+            assert(input.includes("设计流程"));
+            assert(!input.includes("Finish with deliver"));
+            const action={tool:"reply",arguments:JSON.stringify({text:"请说明审批要求"})};
+            console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:action}}));
+        }
+    "#,
+    )?;
+    let mut cmd = pinode::sys::command(env!("CARGO_BIN_EXE_pinode-cli"));
+    cmd.current_dir(lab.root.path())
+        .env("PINODE_FLOW_HOME", lab.path("home"))
+        .env("PI_CODING_AGENT_DIR", lab.path("profile"))
+        .env("PINODE_AGY", client)
+        .env("ANTHROPIC_API_KEY", "blocked")
+        .env("OPENAI_API_KEY", "blocked")
+        .env("GOOGLE_API_KEY", "blocked")
+        .env("GEMINI_API_KEY", "blocked");
+    let project = lab.path("product");
+    let scope = Conversation::Architect {
+        project: project.clone(),
+        workflow: None,
+    };
+    let mut job = Job::spawn(
+        cmd,
+        &project,
+        Action::Chat {
+            scope: scope.clone(),
+            model: "google/gemini-offline".into(),
+            text: "设计流程".into(),
+        },
+    )?;
+    let start = Instant::now();
+    while !job.finished()? {
+        ensure!(start.elapsed() < Duration::from_secs(40), "对话未完成");
+        thread::sleep(Duration::from_millis(80));
+    }
+    let db = Flow::open_in(lab.path("home"))?;
+    let history = db.messages(&scope)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].message.content, "请说明审批要求");
+    assert!(db.runs()?.is_empty());
     Ok(())
 }

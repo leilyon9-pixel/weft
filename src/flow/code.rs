@@ -2,7 +2,7 @@
 //! run has made. Snapshots are bare trees under `refs/pinode/`, so the branch
 //! to be delivered keeps only the commits the workflow makes.
 
-use crate::project::{command, git_output};
+use crate::sys::{command, git_output};
 use anyhow::{Context, Result};
 use std::{
     fs::File,

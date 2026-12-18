@@ -1,8 +1,8 @@
 use super::*;
 
 impl App {
-    fn try_open_project(&mut self, path: Result<PathBuf>) {
-        if let Err(error) = path.and_then(|p| self.open(&p)) {
+    fn try_open_project(&mut self, path: PathBuf) {
+        if let Err(error) = self.open(&path) {
             self.open_error = Some(error.to_string());
         }
     }
@@ -38,20 +38,17 @@ impl App {
                         ui.vertical_centered(|ui| {
                             ui.spacing_mut().item_spacing.y = 4.;
                             ui.label(title(t, "打开工作区", 20.));
-                            ui.label("选择一个已有提交的 Git 工程");
+                            ui.label("选择一个本地 Git 工程");
                         });
                         ui.add_space(22.);
                         ui.horizontal(|ui| {
                             #[cfg(any(windows, target_os = "macos"))]
                             if tag(ui, Some(icon::FOLDER), "选择文件夹").clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                    self.try_open_project(Ok(dir));
+                                    self.try_open_project(dir);
                                 }
                             }
-                            if tag(ui, None, "打开演示工程").clicked() {
-                                self.try_open_project(project::demo());
-                            }
-                            if self.project.is_some() && tag(ui, None, "返回当前工程").clicked()
+                            if self.project.is_some() && tag(ui, None, "返回工作区").clicked()
                             {
                                 self.open_error = None;
                                 self.opening = false;
@@ -92,9 +89,22 @@ impl App {
                                     )
                                     .inner;
                                 if ready && (open || enter) {
-                                    self.try_open_project(Ok(PathBuf::from(self.path.trim())));
+                                    self.try_open_project(PathBuf::from(self.path.trim()));
                                 }
                             });
+                        if !self.recent.is_empty() {
+                            ui.add_space(14.);
+                            ui.label(title(t, "最近打开", 12.));
+                            for path in self.recent.clone() {
+                                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                if row(ui, false, Lead::Icon(icon::CLOCK), &name, None, &[])
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
+                                {
+                                    self.try_open_project(path.clone());
+                                }
+                            }
+                        }
                         if let Some(error) = &self.open_error {
                             ui.add_space(2.);
                             ui.horizontal_wrapped(|ui| {

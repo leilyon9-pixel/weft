@@ -4,10 +4,10 @@
 
 use crate::{
     files,
-    project::{command, create_worktree, data_dir, git},
-    runner::{Limit, bind_children, run_logged},
+    runner::{Limit, bind_children, run_logged, subscription_env},
+    sys::{command, create_worktree, data_dir, git},
 };
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +23,9 @@ use std::{
 };
 
 mod agent;
+pub mod background;
+mod chat;
+pub use chat::{Applied, Apply, preview};
 mod code;
 mod definition;
 mod prompt;
@@ -34,9 +37,12 @@ use code::{Code, fingerprint};
 use definition::{CHANGES, COMMENT, LOG, REQUIREMENT, fill, split_ref};
 use store::{Finish, NewStep, Store};
 
-pub use definition::{Kind, Node, Workflow};
+pub use definition::{Edge, Kind, Node, Workflow, WorkflowEntry, WorkflowView, discover};
 pub use prompt::tail;
-pub use store::{Input, Output, Run, RunStatus, Step, StepStatus, Trigger, Wait};
+pub use store::{
+    Conversation, Input, Message, Output, Role, Run, RunStatus, SavedMessage, Step, StepEvent,
+    StepStatus, Trigger, Wait,
+};
 
 const DEFAULT_TIMEOUT_MINUTES: u64 = 60;
 
@@ -55,14 +61,20 @@ struct Session {
     cancel: Arc<AtomicBool>,
 }
 
+enum StartAt {
+    Next,
+    Resume,
+    Rerun(Step),
+}
+
 enum Next<'a> {
-    Run(Task<'a>),
+    Run(PlannedStep<'a>),
     Wait(Wait),
     Done,
 }
 
 /// One execution of a node, and why it happens.
-struct Task<'a> {
+struct PlannedStep<'a> {
     node: &'a Node,
     trigger: Trigger,
     cause: Option<i64>,
@@ -96,6 +108,10 @@ impl Flow {
             Some(home) => PathBuf::from(home),
             None => data_dir()?,
         };
+        Self::open_in(home)
+    }
+
+    pub fn open_in(home: PathBuf) -> Result<Self> {
         Ok(Self {
             store: Store::open(&home)?,
             home,
@@ -114,6 +130,35 @@ impl Flow {
         self.store.steps(run)
     }
 
+    fn active_steps(&self, run: i64) -> Result<Vec<Step>> {
+        Ok(self
+            .steps(run)?
+            .into_iter()
+            .filter(|s| !s.superseded)
+            .collect())
+    }
+
+    /// Long-lived observers also notice a CLI that ended without finishing a step.
+    pub fn recover_abandoned(&self) -> Result<()> {
+        self.store.recover()
+    }
+
+    pub fn data_version(&self) -> Result<u64> {
+        self.store.data_version()
+    }
+
+    pub fn events(&self, step: i64, after_seq: i64) -> Result<Vec<StepEvent>> {
+        self.store.events(step, after_seq)
+    }
+
+    pub fn append_message(&self, conversation: &Conversation, message: &Message) -> Result<i64> {
+        self.store.append_message(conversation, message)
+    }
+
+    pub fn messages(&self, conversation: &Conversation) -> Result<Vec<SavedMessage>> {
+        self.store.messages(conversation)
+    }
+
     pub fn inputs(&self, step: i64) -> Result<Vec<Input>> {
         self.store.inputs(step)
     }
@@ -124,6 +169,9 @@ impl Flow {
 
     /// The definition as this run uses it.
     pub fn workflow(&self, run: i64) -> Result<Workflow> {
+        if let Some(view) = self.store.run_definition(run)? {
+            return view.into_workflow();
+        }
         Workflow::load(&self.run_dir(run).join("workflow"))
     }
 
@@ -148,12 +196,22 @@ impl Flow {
         requirement: &Path,
         report: &dyn Fn(&str),
     ) -> Result<i64> {
+        let text = fs::read_to_string(requirement)
+            .with_context(|| format!("无法读取需求 {}", requirement.display()))?;
+        self.start_text(workflow, product, &text, report)
+    }
+
+    pub fn start_text(
+        &self,
+        workflow: &Path,
+        product: &Path,
+        text: &str,
+        report: &dyn Fn(&str),
+    ) -> Result<i64> {
         let source = std::path::absolute(workflow)?;
         let definition = check(&source, Some(product))?;
         let product = PathBuf::from(git(product, &["rev-parse", "--show-toplevel"])?);
         let base = git(&product, &["rev-parse", "HEAD"])?;
-        let text = fs::read_to_string(requirement)
-            .with_context(|| format!("无法读取需求 {}", requirement.display()))?;
         let summary = text
             .lines()
             .map(|line| line.trim_start_matches('#').trim())
@@ -165,17 +223,8 @@ impl Flow {
         let branch = format!("pinode/run-{id}");
         git(&product, &["branch", &branch, &base])?;
         let dir = self.run_dir(id);
-        let nodes = dir.join("workflow/nodes");
-        fs::create_dir_all(&nodes)?;
-        fs::copy(
-            source.join("workflow.json"),
-            dir.join("workflow/workflow.json"),
-        )?;
-        for node in &definition.nodes {
-            let name = format!("{}.md", node.id);
-            fs::copy(source.join("nodes").join(&name), nodes.join(&name))?;
-        }
-        fs::write(dir.join("requirement.md"), &text)?;
+        definition.save(&dir.join("workflow"))?;
+        fs::write(dir.join("requirement.md"), text)?;
         create_worktree(&product, &self.product(id), &base)?;
         git(&self.product(id), &["switch", "--quiet", &branch])?;
         self.store.add_run(
@@ -191,12 +240,23 @@ impl Flow {
         if !git(&product, &["status", "--porcelain"])?.is_empty() {
             report("产品仓库有未提交的改动，这次运行看不到它们");
         }
-        self.advance(id, false, report)?;
+        self.advance(id, StartAt::Next, report)?;
         Ok(id)
     }
 
     /// Answers the node waiting for the user, then executes the run further.
     pub fn decide(&self, id: i64, pass: bool, note: &str, report: &dyn Fn(&str)) -> Result<()> {
+        self.decide_step(id, None, pass, note, report)
+    }
+
+    pub fn decide_step(
+        &self,
+        id: i64,
+        expected: Option<i64>,
+        pass: bool,
+        note: &str,
+        report: &dyn Fn(&str),
+    ) -> Result<()> {
         let _lock = self.store.lock()?;
         let run = self.run(id)?;
         if run.status != RunStatus::Waiting || run.wait != Some(Wait::Confirm) {
@@ -205,8 +265,13 @@ impl Flow {
         if !pass && note.trim().is_empty() {
             bail!("打回时用 --note 写明要改什么");
         }
-        let steps = self.steps(id)?;
+        let steps = self.active_steps(id)?;
         let step = steps.last().context("运行没有记录")?;
+        ensure!(
+            expected.is_none_or(|expected| expected == step.id)
+                && step.status == StepStatus::Waiting,
+            "待审批的步骤已变化，请刷新后确认"
+        );
         let file = self
             .step_dir(id, step.id)
             .join("outputs")
@@ -228,7 +293,7 @@ impl Flow {
             },
         )?;
         self.store.continue_run(id, false)?;
-        self.advance(id, false, report)
+        self.advance(id, StartAt::Next, report)
     }
 
     /// Continues a run that was cut short, stopped or ran out of attempts.
@@ -249,7 +314,7 @@ impl Flow {
             (status, _) => bail!("运行 #{id} {}，不能继续", status.as_str()),
         }
         let workflow = self.workflow(id)?;
-        let steps = self.steps(id)?;
+        let steps = self.active_steps(id)?;
         let failed = steps.last().filter(|s| s.status == StepStatus::Failed);
         let mut exhausted = None;
         if let Some(step) = failed {
@@ -265,7 +330,7 @@ impl Flow {
             (None, None) => {}
         }
         self.store.continue_run(id, allow_extra_usage)?;
-        self.advance(id, true, report)
+        self.advance(id, StartAt::Resume, report)
     }
 
     /// Stops a run. One that is executing stops shortly after this returns.
@@ -277,10 +342,143 @@ impl Flow {
         }
     }
 
-    /// Executes nodes until the run finishes or needs the user. `resuming`
-    /// also takes up a step that was cut short or had nowhere to go back to.
+    /// Replay the latest active occurrence in the frozen workflow. Later
+    /// steps share the same worktree, including any later independent writers.
+    pub fn rerun(&self, id: i64, node: &str, report: &dyn Fn(&str)) -> Result<()> {
+        let _lock = self.store.lock()?;
+        self.replay(id, node, None, report)
+    }
+
+    fn replay(
+        &self,
+        id: i64,
+        node: &str,
+        change: Option<(i64, &Workflow)>,
+        report: &dyn Fn(&str),
+    ) -> Result<()> {
+        let run = self.run(id)?;
+        ensure!(run.status != RunStatus::Running, "运行 #{id} 正在执行");
+        let workflow = self.workflow(id)?;
+        workflow.node(node)?;
+        let mut steps = self.steps(id)?;
+        let index = steps
+            .iter()
+            .rposition(|s| !s.superseded && s.node == node)
+            .with_context(|| format!("节点 {node} 还没有可重跑的记录"))?;
+        let target = &steps[index];
+        if let Some((_, new)) = change {
+            // A new dependency must already be available at the checkpoint.
+            for name in &new.node(node)?.reads {
+                if name == REQUIREMENT {
+                    continue;
+                }
+                let (source, key) = split_ref(name).context("输入引用有误")?;
+                let prior = steps[..index]
+                    .iter()
+                    .rev()
+                    .find(|s| !s.superseded && s.node == source && s.status == StepStatus::Passed)
+                    .with_context(|| {
+                        format!("检查点之前没有 {source} 的有效产出，请保存工作流后新建运行")
+                    })?;
+                let output = self
+                    .outputs(prior.id)?
+                    .into_iter()
+                    .find(|o| o.name == key)
+                    .context("缺少上游产出")?;
+                ensure!(
+                    fingerprint(&fs::read(output.path)?)? == output.fingerprint,
+                    "上游产出 {name} 已改变"
+                );
+            }
+        }
+        let (last_index, last) = steps
+            .iter()
+            .enumerate()
+            .rfind(|(_, s)| !s.superseded)
+            .context("没有运行记录")?;
+        let current = if !workflow.node(&last.node)?.writes || last.status == StepStatus::Waiting {
+            &last.before
+        } else {
+            &last.after
+        };
+        ensure!(
+            !current.is_empty(),
+            "缺少运行结束时的快照，请先恢复中断的运行"
+        );
+        for step in steps[index..].iter().filter(|s| !s.superseded) {
+            for input in self.inputs(step.id)? {
+                if input.from_step.is_none_or(|source| source < target.id) {
+                    ensure!(
+                        fingerprint(
+                            &fs::read(&input.path)
+                                .with_context(|| format!("缺少输入 {}", input.name))?
+                        )? == input.fingerprint,
+                        "上游输入 {} 已改变，无法复用",
+                        input.name
+                    );
+                }
+            }
+        }
+        let product = self.product(id);
+        let branch = format!("refs/heads/{}", run.branch);
+        ensure!(
+            git(&product, &["symbolic-ref", "HEAD"])? == branch,
+            "运行副本分支已改变"
+        );
+        let checkpoint = format!("refs/pinode/run-{id}/{}-before", index + 1);
+        ensure!(
+            git(&product, &["rev-parse", "--verify", &checkpoint])? == target.before,
+            "节点开始快照不匹配"
+        );
+        let end = if last.after.is_empty() || workflow.node(&last.node)?.kind == Kind::Human {
+            "before"
+        } else {
+            "after"
+        };
+        let latest = format!("refs/pinode/run-{id}/{}-{end}", last_index + 1);
+        let head = git(&product, &["rev-parse", "HEAD"])?;
+        let staged = git(&product, &["write-tree"])?;
+        ensure!(
+            git_state(&product, &latest, &run.base)? == (head.clone(), staged.clone()),
+            "运行副本提交或暂存区已改变，无法安全重跑"
+        );
+        let (old_head, old_index) = git_state(&product, &checkpoint, &run.base)?;
+        let index_file = self.run_dir(id).join("index");
+        let code = Code {
+            dir: &product,
+            index: &index_file,
+            base: &run.base,
+        };
+        ensure!(
+            code.snapshot(&format!("run-{id}/pre-rerun"))? == *current,
+            "运行副本有额外改动，无法安全重跑"
+        );
+        code.restore(&target.before)?;
+        let restart = (|| -> Result<()> {
+            if staged != old_index {
+                git(&product, &["read-tree", &old_index])?;
+            }
+            if head != old_head {
+                git(&product, &["update-ref", &branch, &old_head, &head])?;
+            }
+            self.store.restart(id, target.id, change)
+        })();
+        if let Err(error) = restart {
+            if head != old_head {
+                let _ = git(&product, &["update-ref", &branch, &head, &old_head]);
+            }
+            if staged != old_index {
+                git(&product, &["read-tree", &staged])?;
+            }
+            code.restore(current)?;
+            return Err(error);
+        }
+        self.advance(id, StartAt::Rerun(steps.remove(index)), report)
+    }
+
+    /// Executes nodes until the run finishes or needs the user.
     /// The caller holds the lock.
-    fn advance(&self, id: i64, resuming: bool, report: &dyn Fn(&str)) -> Result<()> {
+    fn advance(&self, id: i64, start: StartAt, report: &dyn Fn(&str)) -> Result<()> {
         bind_children()?;
         let run = self.run(id)?;
         let key = fingerprint(format!("{}\n{}", run.workflow, run.product).as_bytes())?;
@@ -295,9 +493,15 @@ impl Flow {
             cancel: Arc::new(AtomicBool::new(false)),
         };
         self.store.watch_stop(id, &session.cancel)?;
-        let mut next = match resuming {
-            true => self.take_up(&session)?,
-            false => None,
+        let mut next = match start {
+            StartAt::Resume => self.take_up(&session)?,
+            StartAt::Next => None,
+            StartAt::Rerun(target) => Some(Next::Run(PlannedStep {
+                node: session.workflow.node(&target.node)?,
+                trigger: Trigger::Rerun,
+                cause: target.cause,
+                redo: None,
+            })),
         };
         loop {
             let wait = match next.take().map_or_else(|| self.next(&session), Ok)? {
@@ -317,18 +521,18 @@ impl Flow {
     /// What to run first when continuing, if the records alone would only say
     /// to wait.
     fn take_up<'a>(&self, session: &'a Session) -> Result<Option<Next<'a>>> {
-        let Some(last) = self.steps(session.run.id)?.pop() else {
+        let Some(last) = self.active_steps(session.run.id)?.pop() else {
             return Ok(None);
         };
         let node = session.workflow.node(&last.node)?;
         Ok(match last.status {
-            StepStatus::Interrupted => Some(Next::Run(Task {
+            StepStatus::Interrupted => Some(Next::Run(PlannedStep {
                 node,
                 trigger: last.trigger,
                 cause: last.cause,
                 redo: Some(last),
             })),
-            StepStatus::Failed if node.on_fail.is_none() => Some(Next::Run(Task {
+            StepStatus::Failed if node.on_fail.is_none() => Some(Next::Run(PlannedStep {
                 node,
                 trigger: Trigger::Retry,
                 cause: None,
@@ -339,7 +543,7 @@ impl Flow {
     }
 
     fn next<'a>(&self, session: &'a Session) -> Result<Next<'a>> {
-        let steps = self.steps(session.run.id)?;
+        let steps = self.active_steps(session.run.id)?;
         if let Some(last) = steps.last() {
             let node = session.workflow.node(&last.node)?;
             match last.status {
@@ -352,7 +556,7 @@ impl Flow {
                     if used >= allowed {
                         return Ok(Next::Wait(Wait::Exhausted));
                     }
-                    return Ok(Next::Run(Task {
+                    return Ok(Next::Run(PlannedStep {
                         node: session.workflow.node(&back.goto)?,
                         trigger: Trigger::Back,
                         cause: Some(last.id),
@@ -381,7 +585,7 @@ impl Flow {
                     settled.insert(&node.id, step.id);
                 }
                 _ => {
-                    return Ok(Next::Run(Task {
+                    return Ok(Next::Run(PlannedStep {
                         node,
                         trigger: Trigger::Forward,
                         cause: None,
@@ -395,7 +599,12 @@ impl Flow {
 
     /// Runs one node and records it. Returns why the run has to wait if the
     /// node needs the user or was cut short.
-    fn step(&self, session: &Session, task: Task, report: &dyn Fn(&str)) -> Result<Option<Wait>> {
+    fn step(
+        &self,
+        session: &Session,
+        task: PlannedStep,
+        report: &dyn Fn(&str),
+    ) -> Result<Option<Wait>> {
         let run = &session.run;
         let node = task.node;
         let mut inputs = Vec::new();
@@ -453,6 +662,7 @@ impl Flow {
             code.restore(&redo.before)?;
             before = code.snapshot(&name)?;
         }
+        record_git_state(&session.product, &name)?;
         let human = node.kind == Kind::Human;
         let step = self.store.add_step(
             &NewStep {
@@ -486,7 +696,9 @@ impl Flow {
         } else {
             self.run_commands(session, node, step, &inputs, report)
         };
-        let after = code.snapshot(&format!("run-{}/{count}-after", run.id))?;
+        let name = format!("run-{}/{count}-after", run.id);
+        let after = code.snapshot(&name)?;
+        record_git_state(&session.product, &name)?;
         let strayed = !node.writes && after != before;
         if strayed {
             code.restore(&before)?;
@@ -548,6 +760,7 @@ impl Flow {
         let setup = session.workflow.agent(node)?;
         agent::run(
             &agent::Job {
+                emit: &|kind, payload| self.store.event(step, kind, payload),
                 model: &setup.model,
                 effort: &setup.effort,
                 worker: setup.worker.as_ref(),
@@ -616,8 +829,18 @@ impl Flow {
             self.store.set_activity(step, name)?;
             writeln!(log, "$ {}", argv.join(" "))?;
             let mut cmd = command(&argv[0]);
-            cmd.args(&argv[1..]).envs(&env);
-            match run_logged(cmd, &session.product, &log, &session.limit(node)) {
+            subscription_env(cmd.args(&argv[1..]).envs(&env));
+            self.store
+                .event(step, "command_start", json!({"name":name,"log":path}))?;
+            let result = run_logged(cmd, &session.product, &log, &session.limit(node));
+            self.store.event(
+                step,
+                "command_end",
+                json!({"name":name,
+                "code":result.as_ref().ok().and_then(|s|s.code()),
+                "error":result.as_ref().err().map(|e|format!("{e:#}"))}),
+            )?;
+            match result {
                 Ok(status) if status.success() => {}
                 Ok(status) => {
                     let code = status.code().unwrap_or(-1);
@@ -654,7 +877,7 @@ impl Flow {
             }));
         }
         let (node, output) = split_ref(name).context("产出引用格式有误")?;
-        for step in self.steps(session.run.id)?.iter().rev() {
+        for step in self.active_steps(session.run.id)?.iter().rev() {
             if step.node != node {
                 continue;
             }
@@ -671,9 +894,40 @@ impl Flow {
                     fingerprint: found.fingerprint,
                 }));
             }
+            // A missing output on the current attempt must not revive an older one.
+            break;
         }
         Ok(None)
     }
+}
+
+/// Retain the real index and any commits made by workflow commands too.
+fn record_git_state(dir: &Path, name: &str) -> Result<()> {
+    let index = git(dir, &["write-tree"])?;
+    git(
+        dir,
+        &["update-ref", &format!("refs/pinode/{name}-index"), &index],
+    )?;
+    git(
+        dir,
+        &["update-ref", &format!("refs/pinode/{name}-head"), "HEAD"],
+    )?;
+    Ok(())
+}
+
+fn git_state(dir: &Path, prefix: &str, base: &str) -> Result<(String, String)> {
+    let head_ref = format!("{prefix}-head");
+    // Legacy runs have only file trees. Only accept an untouched branch and index.
+    if git(dir, &["for-each-ref", "--format=%(refname)", &head_ref])?.is_empty() {
+        return Ok((
+            base.to_owned(),
+            git(dir, &["rev-parse", &format!("{base}^{{tree}}")])?,
+        ));
+    }
+    Ok((
+        git(dir, &["rev-parse", "--verify", &head_ref])?,
+        git(dir, &["rev-parse", "--verify", &format!("{prefix}-index")])?,
+    ))
 }
 
 impl Session {
@@ -740,7 +994,7 @@ fn missing_in(workflow: &Workflow, product: &Path) -> Result<Vec<String>> {
         }
     }
     for condition in &workflow.requires {
-        let met = command(&condition.run[0])
+        let met = subscription_env(&mut command(&condition.run[0]))
             .args(&condition.run[1..])
             .current_dir(&root)
             .stdin(Stdio::null())
@@ -758,12 +1012,13 @@ pub fn loops(node: &Node, steps: &[Step]) -> Option<(u64, u64)> {
     let back = node.on_fail.as_ref()?;
     let own: BTreeMap<i64, u64> = steps
         .iter()
-        .filter(|s| s.node == node.id)
+        .filter(|s| !s.superseded && s.node == node.id)
         .map(|s| (s.id, s.more))
         .collect();
     // Taking up an interrupted step again repeats its cause.
     let used: BTreeSet<i64> = steps
         .iter()
+        .filter(|s| !s.superseded)
         .filter_map(|s| s.cause)
         .filter(|cause| own.contains_key(cause))
         .collect();
@@ -778,7 +1033,12 @@ pub fn progress<'a>(
     workflow
         .order()
         .into_iter()
-        .map(|node| (node, steps.iter().rfind(|s| s.node == node.id)))
+        .map(|node| {
+            (
+                node,
+                steps.iter().rfind(|s| !s.superseded && s.node == node.id),
+            )
+        })
         .collect()
 }
 

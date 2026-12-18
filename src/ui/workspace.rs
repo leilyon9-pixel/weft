@@ -1,0 +1,294 @@
+use super::background::{Action, Job};
+use super::*;
+use anyhow::{Context, ensure};
+use pinode::flow::{self, Flow, Run, RunStatus, Step, Workflow, WorkflowEntry, WorkflowView};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct Workspace {
+    pub definitions: Vec<WorkflowEntry>,
+    pub runs: Vec<Run>,
+    pub dir: Option<PathBuf>,
+    pub view: Option<WorkflowView>,
+    pub run_id: Option<i64>,
+    pub steps: Vec<Step>,
+    pub inspect: timeline::Inspection,
+    pub notes: std::collections::HashMap<i64, String>,
+    pub edits: std::collections::HashMap<(PathBuf, String), inspector::Draft>,
+    pub collapsed: [bool; 3],
+    pub version: Option<u64>,
+    pub poll_at: Option<Instant>,
+    last_tick: Option<Instant>,
+    pub starting: Option<i64>,
+    pub follow: bool,
+}
+
+impl Workspace {
+    pub fn active(&self) -> Option<&Run> {
+        self.runs.iter().find(|r| Some(r.id) == self.run_id)
+    }
+    pub fn latest(&self) -> Option<&Step> {
+        self.steps.iter().rev().find(|s| !s.superseded)
+    }
+    pub fn busy(&self) -> bool {
+        self.runs.iter().any(|r| r.status == RunStatus::Running)
+    }
+    pub fn title(&self) -> String {
+        let name = self
+            .view
+            .as_ref()
+            .map(|v| v.workflow.name.as_str())
+            .unwrap_or("选择工作流");
+        match self.run_id {
+            Some(id) => format!("{name}  /  #{id}"),
+            None => name.to_owned(),
+        }
+    }
+    pub(super) fn reload_runs(&mut self, db: &Flow, project: &Path) -> Result<()> {
+        self.runs = db
+            .runs()?
+            .into_iter()
+            .filter(|r| Path::new(&r.product) == project)
+            .collect();
+        Ok(())
+    }
+}
+
+impl App {
+    pub(super) fn rescan(&mut self) -> Result<()> {
+        let project = self.project.as_deref().context("请先打开工程")?;
+        self.work.definitions = flow::discover(project)?;
+        if self.work.run_id.is_none()
+            && let Some(dir) = self.work.dir.clone()
+        {
+            self.load_workflow(dir, None)?;
+        } else if self.work.view.is_none()
+            && let Some(entry) = self.work.definitions.iter().find(|w| w.error.is_none())
+        {
+            self.load_workflow(entry.path.clone(), None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_workflow(&mut self, dir: PathBuf, run: Option<i64>) -> Result<()> {
+        let workflow = match run {
+            Some(id) => self.db.as_ref().context("运行库不可用")?.workflow(id)?,
+            None => Workflow::load(&dir)?,
+        };
+        let steps = match run {
+            Some(id) => self.db.as_ref().unwrap().steps(id)?,
+            None => Vec::new(),
+        };
+        let same = self.work.dir.as_ref() == Some(&dir);
+        let view = workflow.view();
+        let mut canvas = Canvas::from_view(&view);
+        canvas.update_steps(&view, &steps);
+        if same && run == self.work.run_id {
+            canvas.keep_view(&self.canvas);
+        }
+        if !same || self.composer.is_none() {
+            self.composer = Some(composer::Composer::new(&workflow.name));
+        }
+        self.canvas = canvas;
+        self.work.dir = Some(dir);
+        self.work.view = Some(view);
+        self.work.steps = steps;
+        self.work.run_id = run;
+        self.work.inspect = Default::default();
+        self.work.starting = None;
+        self.work.follow = false;
+        self.last_error = None;
+        self.tab = if run.is_some() {
+            Tab::Process
+        } else {
+            Tab::Definition
+        };
+        self.update_status();
+        self.sync_inspector()?;
+        Ok(())
+    }
+
+    pub(super) fn show_run(&mut self, id: i64) -> Result<()> {
+        let run = self
+            .work
+            .runs
+            .iter()
+            .find(|r| r.id == id)
+            .context("找不到这次运行")?;
+        self.load_workflow(PathBuf::from(&run.workflow), Some(id))?;
+        self.work.follow = true;
+        self.follow_latest();
+        self.sync_inspector()
+    }
+
+    pub(super) fn choose_node(&mut self, id: &str, focus: bool) -> Result<()> {
+        self.work.follow = false;
+        if focus {
+            self.canvas.focus_id(id)?;
+        } else {
+            self.canvas.select_id(id)?;
+        }
+        self.show_right = true;
+        self.tab = Tab::Chat;
+        self.sync_inspector()
+    }
+
+    fn follow_latest(&mut self) {
+        if self.work.follow
+            && let Some(step) = self.work.latest()
+            && self.canvas.selected_id() != Some(&step.node)
+        {
+            let _ = self.canvas.select_id(&step.node);
+            self.tab = Tab::Process;
+        }
+    }
+
+    fn update_status(&mut self) {
+        self.status = if self.work.starting.is_some() {
+            "正在检查工作流和订阅连接…".into()
+        } else if let Some(run) = self.work.active() {
+            let step = self.work.latest();
+            let activity = step.map_or("", |s| {
+                if s.activity.is_empty() {
+                    &s.reason
+                } else {
+                    &s.activity
+                }
+            });
+            format!(
+                "#{}  {}  ·  {}  ·  {}  {}",
+                run.id,
+                run.name,
+                run.wait.map_or(run.status.as_str(), |w| w.as_str()),
+                step.map_or("", |s| s.node.as_str()),
+                activity
+            )
+        } else if let Some(view) = &self.work.view
+            && self.work.dir.is_none()
+        {
+            format!(
+                "预览 · {} · {} 个节点 · 尚未保存",
+                view.workflow.name,
+                view.workflow.nodes.len()
+            )
+        } else if let Some(view) = &self.work.view {
+            format!(
+                "{}  ·  {} 个节点  ·  工作流定义",
+                view.workflow.name,
+                view.workflow.nodes.len()
+            )
+        } else {
+            "对话建图 · 确认后保存到工程".into()
+        };
+    }
+
+    pub(super) fn launch(&mut self, action: Action) -> Result<()> {
+        let project = self.project.as_deref().context("请先打开工程")?;
+        ensure!(self.db.is_some(), "运行库不可用");
+        if matches!(action, Action::Stop(_)) {
+            ensure!(self.stop_job.is_none(), "正在请求停止");
+            self.stop_job = Some(Job::launch(project, action)?);
+            return Ok(());
+        }
+        ensure!(self.job.is_none(), "已有后台任务正在执行");
+        let start = matches!(action, Action::Start(..));
+        self.job = Some(Job::launch(project, action)?);
+        if start {
+            self.work.starting = Some(self.work.runs.first().map_or(0, |r| r.id));
+        } else {
+            self.work.inspect.pinned = None;
+            self.work.follow = true;
+            self.tab = Tab::Process;
+        }
+        self.last_error = None;
+        self.show_right = true;
+        self.update_status();
+        Ok(())
+    }
+
+    pub(super) fn poll_workspace(&mut self, ctx: &egui::Context) -> Result<()> {
+        let Some(project) = self.project.as_deref() else {
+            return Ok(());
+        };
+        let Some(db) = self.db.as_ref() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let interval = pinode::view_control::POLL_INTERVAL;
+        ctx.request_repaint_after(interval);
+        if self.work.poll_at.is_some_and(|at| now < at) {
+            return Ok(());
+        }
+        self.work.poll_at = Some(now + interval);
+        let mut finished = false;
+        for slot in [&mut self.job, &mut self.stop_job] {
+            if let Some(job) = slot {
+                match job.finished() {
+                    Ok(false) => {}
+                    result => {
+                        *slot = None;
+                        finished = true;
+                        if let Err(e) = result {
+                            self.work.starting = None;
+                            self.last_error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+            }
+        }
+        let version = db.data_version()?;
+        let tick = self.work.busy()
+            && self
+                .work
+                .last_tick
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        if self.work.version == Some(version) && !finished && !tick {
+            return Ok(());
+        }
+        if tick {
+            db.recover_abandoned()?;
+            self.work.last_tick = Some(now);
+        }
+        self.work.reload_runs(db, project)?;
+        if let Some(previous) = self.work.starting {
+            if let Some(run) = self.work.runs.iter().find(|r| {
+                r.id > previous && self.work.dir.as_deref() == Some(Path::new(&r.workflow))
+            }) {
+                let id = run.id;
+                if let Some(c) = &mut self.composer {
+                    c.clear();
+                }
+                self.show_run(id)?;
+            } else if finished {
+                self.work.starting = None;
+            }
+        } else if let Some(id) = self.work.run_id {
+            let steps = db.steps(id)?;
+            if steps.len() != self.work.steps.len() {
+                let view = db.workflow(id)?.view();
+                let mut canvas = Canvas::from_view(&view);
+                canvas.keep_view(&self.canvas);
+                self.work.view = Some(view);
+                self.canvas = canvas;
+            }
+            self.work.steps = steps;
+            if let Some(view) = &self.work.view {
+                self.canvas.update_steps(view, &self.work.steps);
+            }
+            self.follow_latest();
+            self.sync_inspector()?;
+        }
+        self.work.version = Some(version);
+        self.update_status();
+        Ok(())
+    }
+
+    pub(super) fn sync_inspector(&mut self) -> Result<()> {
+        self.work.inspect.sync(
+            self.db.as_ref(),
+            self.canvas.selected_id(),
+            self.work.view.as_ref(),
+            &self.work.steps,
+        )
+    }
+}

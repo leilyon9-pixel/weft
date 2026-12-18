@@ -1,27 +1,33 @@
 use super::*;
 use egui::{Align2, Ui, pos2};
 
-impl App {
-    /// The node a new turn would start from: the pinned parent, otherwise the
-    /// selected leaf task or completed turn.
-    pub(super) fn composer_target(&self) -> Option<Node> {
-        if let Some(pinned) = self.node(self.pinned_parent) {
-            return Some(pinned.clone());
+pub(super) struct Composer {
+    pub(super) height: f32,
+    prompt: String,
+    context: String,
+    busy: bool,
+}
+
+impl Composer {
+    pub(super) fn new(name: &str) -> Self {
+        Self {
+            height: 112.,
+            prompt: String::new(),
+            context: format!("{}  ·  新运行", name),
+            busy: false,
         }
-        let n = self.node(self.selected)?;
-        let leaf = n.kind == "Task"
-            && !self
-                .nodes
-                .iter()
-                .any(|c| c.parent == Some(n.id) && c.kind == "Task");
-        (leaf || (n.kind == "Turn" && n.status == "已完成")).then(|| n.clone())
+    }
+    pub(super) fn clear(&mut self) {
+        self.prompt.clear();
+    }
+    pub(super) fn text(&self) -> String {
+        self.prompt.trim().to_owned()
     }
 
     /// Floats at the bottom center of the canvas, above the graph layer.
-    pub(super) fn composer(&mut self, ctx: &egui::Context, canvas: Rect) {
-        let Some(n) = self.composer_target() else {
-            return;
-        };
+    pub(super) fn show(&mut self, ctx: &egui::Context, canvas: Rect, busy: bool) -> bool {
+        self.busy = busy;
+        let mut send = false;
         let width = DOCK_WIDTH.min(canvas.width() - 32.).max(180.);
         let response = egui::Area::new(egui::Id::new("composer"))
             .order(egui::Order::Middle)
@@ -34,47 +40,34 @@ impl App {
                 egui::ScrollArea::vertical()
                     .max_height(canvas.height() * 0.60)
                     .show(ui, |ui| {
-                        let r = self.composer_body(ui, &n, canvas.height());
-                        self.report(r);
+                        send = self.composer_body(ui, false);
                     });
             });
         let height = response.response.rect.height();
-        if (self.composer_height - height).abs() > 1. {
-            self.composer_height = height;
+        if (self.height - height).abs() > 1. {
+            self.height = height;
             ctx.request_repaint();
         }
+        send
     }
 
-    fn composer_body(&mut self, ui: &mut Ui, n: &Node, canvas_height: f32) -> Result<()> {
+    pub(super) fn chat(&mut self, ui: &mut Ui, busy: bool) -> bool {
+        self.busy = busy;
+        self.composer_body(ui, true)
+    }
+    pub(super) fn draft(&mut self, text: String) {
+        self.prompt = text;
+    }
+
+    fn composer_body(&mut self, ui: &mut Ui, chat: bool) -> bool {
+        let id = ui.id().with(if chat { "message" } else { "requirement" });
+        let action = if chat { "发送" } else { "执行" };
         let t = theme(ui.ctx());
-        let mut unpinned = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.;
-            let label = format!(
-                "起点 #{} · {}",
-                n.id,
-                short(
-                    first_line(&n.title),
-                    ((ui.available_width() - 135.) / 12.).max(4.) as usize
-                )
-            );
-            ui.label(RichText::new(label).size(12.).color(t.fg2))
-                .on_hover_text(&n.title);
-            if self.pinned_parent.is_some() {
-                if tag(ui, Some(icon::PUSH_PIN), "取消固定起点").clicked() {
-                    self.pinned_parent = None;
-                    unpinned = true;
-                }
-            } else if n.kind == "Turn"
-                && tag(ui, Some(icon::PUSH_PIN), "固定起点")
-                    .on_hover_text("继续从此节点派生")
-                    .clicked()
-            {
-                self.pinned_parent = Some(n.id);
-            }
-        });
-        if unpinned {
-            return Ok(());
+        if !chat {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                ui.label(RichText::new(&self.context).size(12.).color(t.fg2));
+            });
         }
         let mut send = false;
         egui::Frame::new()
@@ -87,79 +80,13 @@ impl App {
                 top: 7,
                 bottom: 4,
             })
-            .show(ui, |ui| -> Result<()> {
+            .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().text_edit_width = ui.available_width();
                 ui.spacing_mut().item_spacing.y = 4.;
-                if self.route == Route::Pi {
-                    egui::ScrollArea::vertical()
-                        .max_height(canvas_height * 0.45)
-                        .show(ui, |ui| self.route_fields(ui))
-                        .inner?;
-                }
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.prompt)
-                        .id(egui::Id::new("turn_prompt"))
-                        .frame(false)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(RichText::new("想改什么？怎样算完成？").color(t.ph)),
-                );
-                ui.horizontal_wrapped(|ui| -> Result<()> {
-                    ui.spacing_mut().item_spacing.x = 2.;
-                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-                    ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
-                    let small = |text: String| RichText::new(text).size(12.).color(t.fg);
-                    egui::ComboBox::from_id_salt("route")
-                        .icon(caret)
-                        .selected_text(small(format!("{}  {}", icon::ROBOT, self.route.name())))
-                        .width(if ui.available_width() < 380. {
-                            140.
-                        } else {
-                            180.
-                        })
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            for r in Route::selectable() {
-                                ui.selectable_value(&mut self.route, r, r.name());
-                            }
-                        });
-                    if self.route != Route::Pi {
-                        ui.menu_button(icon::GEAR_SIX, |ui| {
-                            ui.set_max_width(280.);
-                            let r = self.route_fields(ui);
-                            self.report(r);
-                        })
-                        .response
-                        .on_hover_text("执行设置与登录");
-                    }
-                    let ready = self.job.is_none()
-                        && (!self.prompt.trim().is_empty() || self.route == Route::RustTests);
-                    let heading = if n.kind == "Turn" {
-                        "派生新一轮"
-                    } else {
-                        "发起一轮"
-                    };
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        send = ui
-                            .add_enabled_ui(ready, |ui| {
-                                button(ui, &format!("{}  执行", icon::ARROW_UP), Kind::Primary)
-                            })
-                            .inner
-                            .on_hover_text(format!("{heading} · 创建并执行 · Ctrl+Enter"))
-                            .on_disabled_hover_text(if self.job.is_some() {
-                                "等待当前执行结束"
-                            } else {
-                                "输入任务后执行"
-                            })
-                            .clicked();
-                    });
-                    Ok(())
-                })
-                .inner?;
-                let ready = self.job.is_none()
-                    && (!self.prompt.trim().is_empty() || self.route == Route::RustTests);
+                let ready = !self.busy && !self.prompt.trim().is_empty();
                 if ready
+                    && ui.memory(|m| m.has_focus(id))
                     && ui.input_mut(|i| {
                         i.consume_shortcut(&egui::KeyboardShortcut::new(
                             egui::Modifiers::COMMAND,
@@ -169,41 +96,51 @@ impl App {
                 {
                     send = true;
                 }
-                Ok(())
-            })
-            .inner?;
-        if send {
-            self.begin(n)?;
-        }
-        Ok(())
-    }
-
-    /// Settings that only some execution routes need, shown above the prompt.
-    /// The sign-in link ends the route note.
-    fn route_fields(&mut self, ui: &mut Ui) -> Result<()> {
-        let t = theme(ui.ctx());
-        let note = |text: String| RichText::new(text).size(12.).color(t.fg2);
-        if self.route == Route::Pi {
-            ui.label("Provider / model");
-            ui.text_edit_singleline(&mut self.model);
-            ui.label(note("额度由该 provider 的登录或 API 配置决定。".into()));
-        }
-        let mut login = false;
-        if self.route == Route::PiChatGpt {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.;
-                ui.label(note(format!(
-                    "{} · Pi 执行工具，分支历史保存在本机。",
-                    runner::GPT_MODEL
-                )));
-                login = ui
-                    .link(RichText::new("在 Pi 中登录 ChatGPT…").size(12.).color(t.fg))
-                    .clicked();
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.prompt)
+                        .id(id)
+                        .frame(false)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(
+                            RichText::new(if chat {
+                                "提问或描述想改的地方…"
+                            } else {
+                                "想改什么？怎样算完成？"
+                            })
+                            .color(t.ph),
+                        ),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                    ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+                    let small = |text: String| RichText::new(text).size(12.).color(t.fg);
+                    if chat {
+                        ui.label(small("Ctrl+Enter".into()));
+                    } else {
+                        ui.label(small(format!("{}  按节点配置执行", icon::ROBOT)))
+                            .on_hover_text("在节点的「定义与产出」中切换订阅模型");
+                    }
+                    let ready = !self.busy && !self.prompt.trim().is_empty();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        send |= ui
+                            .add_enabled_ui(ready, |ui| {
+                                button(ui, &format!("{}  {action}", icon::ARROW_UP), Kind::Primary)
+                            })
+                            .inner
+                            .on_hover_text(format!("{action} · Ctrl+Enter"))
+                            .on_disabled_hover_text(if chat {
+                                "输入消息后发送"
+                            } else if self.busy {
+                                "已有运行正在执行"
+                            } else {
+                                "输入需求后执行"
+                            })
+                            .clicked();
+                    });
+                });
             });
-        }
-        if login {
-            runner::login(self.route)?;
-        }
-        Ok(())
+        send
     }
 }

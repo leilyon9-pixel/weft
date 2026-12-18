@@ -4,8 +4,8 @@ use rusqlite::{
     Connection, OptionalExtension, Row, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
-use serde::{Serialize, Serializer};
-use serde_json::Value;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -20,8 +20,8 @@ use std::{
 /// An enum stored and shown as fixed text.
 macro_rules! text_enum {
     ($name:ident { $($variant:ident = $text:literal),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name { $($variant),+ }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+        pub enum $name { $(#[serde(rename=$text)] $variant),+ }
         impl $name {
             pub fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),+ }
@@ -71,6 +71,7 @@ text_enum!(Trigger {
     Forward = "前进",
     Back = "回边",
     Retry = "重试",
+    Rerun = "重跑",
 });
 
 #[derive(Serialize)]
@@ -86,12 +87,14 @@ pub struct Run {
     pub status: RunStatus,
     pub wait: Option<Wait>,
     pub allow_extra_usage: bool,
+    pub elapsed_seconds: u64,
     pub created: String,
     pub updated: String,
 }
 
 #[derive(Serialize)]
 pub struct Step {
+    pub superseded: bool,
     pub id: i64,
     pub node: String,
     pub attempt: i64,
@@ -152,6 +155,93 @@ pub struct Finish<'a> {
     pub usage: Value,
 }
 
+#[derive(Serialize)]
+pub struct StepEvent {
+    pub id: i64,
+    pub step: i64,
+    pub seq: i64,
+    pub kind: String,
+    pub payload: Value,
+    pub created: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Conversation {
+    Architect {
+        project: PathBuf,
+        workflow: Option<PathBuf>,
+    },
+    Node {
+        project: PathBuf,
+        workflow: PathBuf,
+        run_id: Option<i64>,
+        node_id: String,
+    },
+}
+
+text_enum!(Role { User="user", Assistant="assistant", System="system" });
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+    pub proposal_json: Option<Value>,
+}
+
+#[derive(Serialize)]
+pub struct SavedMessage {
+    pub id: i64,
+    #[serde(flatten)]
+    pub message: Message,
+    pub created: String,
+}
+
+struct ConversationKey<'a> {
+    scope: &'static str,
+    project: String,
+    workflow: Option<String>,
+    run_id: Option<i64>,
+    node_id: Option<&'a str>,
+}
+
+impl Conversation {
+    fn key(&self) -> Result<ConversationKey<'_>> {
+        let absolute = |path: &PathBuf| -> Result<String> {
+            anyhow::ensure!(!path.as_os_str().is_empty(), "对话路径不能为空");
+            Ok(std::path::absolute(path)?
+                .to_str()
+                .context("对话路径编码错误")?
+                .to_owned())
+        };
+        Ok(match self {
+            Self::Architect { project, workflow } => ConversationKey {
+                scope: "architect",
+                project: absolute(project)?,
+                workflow: workflow.as_ref().map(absolute).transpose()?,
+                run_id: None,
+                node_id: None,
+            },
+            Self::Node {
+                project,
+                workflow,
+                run_id,
+                node_id,
+            } => {
+                anyhow::ensure!(!node_id.trim().is_empty(), "缺少节点 ID");
+                ConversationKey {
+                    scope: "node",
+                    project: absolute(project)?,
+                    workflow: Some(absolute(workflow)?),
+                    run_id: *run_id,
+                    node_id: Some(node_id),
+                }
+            }
+        })
+    }
+}
+
 pub struct Store {
     db: Connection,
     file: PathBuf,
@@ -182,6 +272,18 @@ CREATE TABLE IF NOT EXISTS inputs(
   step INTEGER NOT NULL REFERENCES steps(id), position INTEGER NOT NULL, name TEXT NOT NULL,
   from_step INTEGER REFERENCES steps(id), path TEXT NOT NULL, fingerprint TEXT NOT NULL,
   feedback INTEGER NOT NULL, PRIMARY KEY(step,position));
+CREATE TABLE IF NOT EXISTS step_events(
+  id INTEGER PRIMARY KEY, step INTEGER NOT NULL REFERENCES steps(id), seq INTEGER NOT NULL,
+  kind TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now','localtime')),
+  UNIQUE(step,seq));
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, workflow TEXT,
+  run_id INTEGER REFERENCES runs(id), node_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL,
+  proposal_json TEXT, created TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE INDEX IF NOT EXISTS conversation ON messages(scope,project,workflow,run_id,node_id,id);
+CREATE TABLE IF NOT EXISTS chat_proposals(message INTEGER PRIMARY KEY REFERENCES messages(id));
+CREATE TABLE IF NOT EXISTS run_definitions(run INTEGER PRIMARY KEY REFERENCES runs(id),view_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS superseded(step INTEGER PRIMARY KEY REFERENCES steps(id));
 ";
 
 impl Store {
@@ -199,6 +301,182 @@ impl Store {
         };
         store.recover()?;
         Ok(store)
+    }
+
+    /// Compare successive reads on the same connection, including its own writes.
+    pub fn data_version(&self) -> Result<u64> {
+        let version: u64 = self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok(version + self.db.total_changes())
+    }
+
+    pub fn event(&self, step: i64, kind: &str, payload: Value) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO step_events(step,seq,kind,payload)
+            VALUES(?1,(SELECT coalesce(max(seq),0)+1 FROM step_events WHERE step=?1),?2,?3)",
+            )?
+            .execute(params![step, kind, payload.to_string()])?;
+        Ok(())
+    }
+
+    pub fn events(&self, step: i64, after_seq: i64) -> Result<Vec<StepEvent>> {
+        self.query(
+            "SELECT * FROM step_events WHERE step=? AND seq>? ORDER BY seq",
+            [step, after_seq],
+            |r| {
+                Ok(StepEvent {
+                    id: r.get("id")?,
+                    step: r.get("step")?,
+                    seq: r.get("seq")?,
+                    kind: r.get("kind")?,
+                    payload: decode(r.get("payload")?)?,
+                    created: r.get("created")?,
+                })
+            },
+        )
+    }
+
+    pub fn append_message(&self, conversation: &Conversation, message: &Message) -> Result<i64> {
+        let key = conversation.key()?;
+        self.db.execute(
+            "INSERT INTO messages(scope,project,workflow,run_id,node_id,role,content,proposal_json)
+            VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                key.scope,
+                key.project,
+                key.workflow,
+                key.run_id,
+                key.node_id,
+                message.role,
+                message.content,
+                message.proposal_json.as_ref().map(Value::to_string)
+            ],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn messages(&self, conversation: &Conversation) -> Result<Vec<SavedMessage>> {
+        let key = conversation.key()?;
+        self.query(
+            "SELECT * FROM messages WHERE scope=? AND project=? AND workflow IS ?
+             AND run_id IS ? AND node_id IS ? ORDER BY id",
+            params![
+                key.scope,
+                key.project,
+                key.workflow,
+                key.run_id,
+                key.node_id
+            ],
+            |r| {
+                Ok(SavedMessage {
+                    id: r.get("id")?,
+                    created: r.get("created")?,
+                    message: Message {
+                        role: r.get("role")?,
+                        content: r.get("content")?,
+                        proposal_json: r
+                            .get::<_, Option<String>>("proposal_json")?
+                            .map(decode)
+                            .transpose()?,
+                    },
+                })
+            },
+        )
+    }
+
+    pub fn save_turn(
+        &self,
+        scope: &Conversation,
+        user: &str,
+        assistant: &Message,
+        previous: Option<i64>,
+    ) -> Result<i64> {
+        let tx = self.db.unchecked_transaction()?;
+        self.append_message(
+            scope,
+            &Message {
+                role: Role::User,
+                content: user.into(),
+                proposal_json: None,
+            },
+        )?;
+        let rows = self.messages(scope)?;
+        anyhow::ensure!(
+            rows.iter().rev().nth(1).map(|m| m.id) == previous,
+            "会话已更新，请重新发送"
+        );
+        if assistant.proposal_json.is_some() {
+            for m in rows.iter().rev().filter(|m| {
+                m.message
+                    .proposal_json
+                    .as_ref()
+                    .is_some_and(|p| p["status"] == "pending")
+            }) {
+                self.resolve(m.id, "superseded")?;
+            }
+        }
+        let id = self.append_message(scope, assistant)?;
+        if assistant.proposal_json.is_some() {
+            tx.execute("INSERT INTO chat_proposals(message) VALUES(?)", [id])?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Only validated assistant turns qualify. The generic history importer
+    /// cannot create executable proposals.
+    pub fn proposal(&self, id: i64) -> Result<(Conversation, Value)> {
+        self.db
+            .query_row(
+                "SELECT m.* FROM messages m JOIN chat_proposals p ON p.message=m.id WHERE m.id=?",
+                [id],
+                |r| {
+                    let project = PathBuf::from(r.get::<_, String>("project")?);
+                    let workflow = r.get::<_, Option<String>>("workflow")?.map(PathBuf::from);
+                    let scope = if r.get::<_, String>("scope")? == "architect" {
+                        Conversation::Architect { project, workflow }
+                    } else {
+                        Conversation::Node {
+                            project,
+                            workflow: workflow.unwrap_or_default(),
+                            run_id: r.get("run_id")?,
+                            node_id: r.get("node_id")?,
+                        }
+                    };
+                    Ok((scope, decode(r.get("proposal_json")?)?))
+                },
+            )
+            .optional()?
+            .context("找不到已验证的提案")
+    }
+
+    pub fn publish_proposal<T>(&self, id: i64, save: impl FnOnce() -> Result<T>) -> Result<T> {
+        let tx = self.db.unchecked_transaction()?;
+        self.resolve(id, "applied")?;
+        let value = save()?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub fn resolve(&self, id: i64, status: &str) -> Result<()> {
+        let changed = self.db.execute(
+            "UPDATE messages SET proposal_json=json_set(proposal_json,'$.status',?)
+            WHERE id=? AND json_extract(proposal_json,'$.status')='pending'",
+            params![status, id],
+        )?;
+        anyhow::ensure!(changed == 1, "提案已处理或已被替换");
+        Ok(())
+    }
+
+    pub fn run_definition(&self, run: i64) -> Result<Option<super::WorkflowView>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT view_json FROM run_definitions WHERE run=?",
+                [run],
+                |r| decode(r.get(0)?),
+            )
+            .optional()?)
     }
 
     fn lock_file(&self) -> Result<File> {
@@ -225,10 +503,22 @@ impl Store {
     }
 
     /// A run marked as running while nobody holds the lock was cut off.
-    fn recover(&self) -> Result<()> {
+    pub(super) fn recover(&self) -> Result<()> {
         let file = self.lock_file()?;
         if FileExt::try_lock_exclusive(&file).is_err() {
             return Ok(());
+        }
+        let tx = self.db.unchecked_transaction()?;
+        for step in self.query(
+            "SELECT id FROM steps WHERE status=?",
+            [StepStatus::Running],
+            |r| r.get(0),
+        )? {
+            self.event(
+                step,
+                "step_end",
+                json!({"status":StepStatus::Interrupted,"reason":"执行进程已退出"}),
+            )?;
         }
         self.db.execute(
             "UPDATE steps SET status=?1, reason='执行进程已退出', finished=datetime('now','localtime')
@@ -239,6 +529,7 @@ impl Store {
             "UPDATE runs SET status=?1, wait=?2 WHERE status=?3",
             params![RunStatus::Waiting, Wait::Interrupted, RunStatus::Running],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -293,6 +584,34 @@ impl Store {
         self.set_run(id, RunStatus::Running, None)
     }
 
+    /// Retain history while retiring the old suffix of the execution.
+    pub fn restart(
+        &self,
+        run: i64,
+        from: i64,
+        change: Option<(i64, &super::Workflow)>,
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO superseded(step) SELECT id FROM steps WHERE run=? AND id>=?",
+            [run, from],
+        )?;
+        tx.execute(
+            "UPDATE runs SET stop=0,allow_extra_usage=0 WHERE id=?",
+            [run],
+        )?;
+        if let Some((proposal, workflow)) = change {
+            self.resolve(proposal, "rerun")?;
+            tx.execute(
+                "INSERT OR REPLACE INTO run_definitions(run,view_json) VALUES(?,?)",
+                params![run, serde_json::to_string(&workflow.view())?],
+            )?;
+        }
+        self.set_run(run, RunStatus::Running, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Asks the process executing the run to stop.
     pub fn request_stop(&self, id: i64) -> Result<()> {
         self.db.execute("UPDATE runs SET stop=1 WHERE id=?", [id])?;
@@ -329,20 +648,27 @@ impl Store {
         Ok(())
     }
 
+    const RUN_QUERY:&str="SELECT *, max(0, unixepoch(CASE WHEN status='运行中'
+        THEN datetime('now','localtime') ELSE updated END) - unixepoch(created)) AS elapsed_seconds FROM runs";
+
     pub fn runs(&self) -> Result<Vec<Run>> {
-        self.query("SELECT * FROM runs ORDER BY id DESC", [], run_row)
+        self.query(
+            &format!("{} ORDER BY id DESC", Self::RUN_QUERY),
+            [],
+            run_row,
+        )
     }
 
     pub fn run(&self, id: i64) -> Result<Run> {
         self.db
-            .query_row("SELECT * FROM runs WHERE id=?", [id], run_row)
+            .query_row(&format!("{} WHERE id=?", Self::RUN_QUERY), [id], run_row)
             .optional()?
             .with_context(|| format!("没有运行 #{id}"))
     }
 
     pub fn steps(&self, run: i64) -> Result<Vec<Step>> {
         self.query(
-            "SELECT * FROM steps WHERE run=? ORDER BY id",
+            "SELECT *, EXISTS(SELECT 1 FROM superseded WHERE step=steps.id) AS superseded FROM steps WHERE run=? ORDER BY id",
             [run],
             step_row,
         )
@@ -380,6 +706,11 @@ impl Store {
                 ],
             )?;
         }
+        self.event(
+            id,
+            "step_start",
+            json!({"node": step.node,"trigger": step.trigger,"status":step.status}),
+        )?;
         transaction.commit()?;
         Ok(id)
     }
@@ -393,7 +724,8 @@ impl Store {
     }
 
     pub fn finish_step(&self, step: i64, finish: &Finish) -> Result<()> {
-        self.db.execute(
+        let transaction = self.db.unchecked_transaction()?;
+        transaction.execute(
             "UPDATE steps SET status=?, reason=?, after=?, denied=?, usage=?, activity='',
              finished=datetime('now','localtime') WHERE id=?",
             params![
@@ -405,6 +737,15 @@ impl Store {
                 step
             ],
         )?;
+        if finish.status == StepStatus::Interrupted {
+            self.event(step, "error", json!({"message":finish.reason}))?;
+        }
+        self.event(
+            step,
+            "step_end",
+            json!({"status":finish.status,"reason":finish.reason}),
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -458,6 +799,12 @@ impl Store {
     }
 }
 
+fn decode<T: serde::de::DeserializeOwned>(text: String) -> rusqlite::Result<T> {
+    serde_json::from_str(&text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
 fn run_row(r: &Row) -> rusqlite::Result<Run> {
     Ok(Run {
         id: r.get("id")?,
@@ -472,6 +819,7 @@ fn run_row(r: &Row) -> rusqlite::Result<Run> {
         allow_extra_usage: r.get("allow_extra_usage")?,
         created: r.get("created")?,
         updated: r.get("updated")?,
+        elapsed_seconds: r.get("elapsed_seconds")?,
     })
 }
 
@@ -480,6 +828,7 @@ fn step_row(r: &Row) -> rusqlite::Result<Step> {
         Ok(serde_json::from_str(&r.get::<_, String>(name)?).unwrap_or_default())
     };
     Ok(Step {
+        superseded: r.get("superseded")?,
         id: r.get("id")?,
         node: r.get("node")?,
         attempt: r.get("attempt")?,

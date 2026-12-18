@@ -1,6 +1,17 @@
 use super::*;
-use crate::project::ContextSourceKind;
-use egui::{FontId, Sense, TextEdit, Ui, pos2};
+use egui::{FontId, Sense, Ui, pos2};
+
+use super::background::Action;
+use anyhow::Context;
+use pinode::flow::{Kind as NodeKind, RunStatus, StepStatus, Wait};
+
+/// Unsaved edits stay with the source node while browsing other nodes or runs.
+pub(super) struct Draft {
+    original_body: String,
+    original_model: String,
+    body: String,
+    model: String,
+}
 
 impl App {
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
@@ -23,23 +34,39 @@ impl App {
                     Stroke::new(1.0_f32, t.groove),
                     egui::StrokeKind::Inside,
                 );
-                let selected = self.node(self.selected).cloned();
-                let turn = selected.as_ref().filter(|n| n.kind == "Turn").map(|n| n.id);
-                let mut counts = (None, None);
-                if let Some(id) = turn {
-                    let loaded = self.load_turn(id);
-                    self.report(loaded);
-                    counts = (
-                        self.events.as_ref().map(|(_, rows)| rows.len()),
-                        self.turn_context
-                            .as_ref()
-                            .and_then(|(_, c)| c.sources.as_ref())
-                            .map(Vec::len),
-                    );
+                if self.work.dir.is_none() {
+                    self.tab = Tab::Chat;
+                    self.chat_panel(ui);
+                    return;
                 }
-                self.tabs(ui, counts);
+                let info = &self.work.inspect;
+                self.tabs(ui, (Some(info.count), Some(info.outputs.len())));
+                if self.tab == Tab::Chat {
+                    self.chat_panel(ui);
+                    return;
+                }
+                if self.canvas.selected.is_some() {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(9, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.controls(ui);
+                        });
+                    ui.separator();
+                }
+                let live = self.tab == Tab::Process
+                    && self
+                        .work
+                        .active()
+                        .is_some_and(|r| r.status == RunStatus::Running);
                 egui::ScrollArea::vertical()
-                    .id_salt((self.selected, self.tab))
+                    .id_salt((
+                        self.tab,
+                        self.work.run_id,
+                        self.work.inspect.step,
+                        self.canvas.selected_id(),
+                    ))
+                    .stick_to_bottom(live)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Frame::new()
@@ -48,66 +75,420 @@ impl App {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().text_edit_width = ui.available_width();
                                 ui.spacing_mut().combo_width = ui.available_width();
-                                let r = match self.tab {
-                                    Tab::Detail => self.detail_tab(ui, selected),
-                                    Tab::Process => {
-                                        self.process_tab(ui, selected);
-                                        Ok(())
-                                    }
-                                    Tab::Context => {
-                                        self.context_tab(ui, selected);
-                                        Ok(())
-                                    }
-                                };
-                                self.report(r);
+                                if self.canvas.selected.is_none() {
+                                    self.overview(ui);
+                                } else if self.tab == Tab::Process {
+                                    self.process(ui);
+                                } else {
+                                    self.definition(ui);
+                                }
                             });
                     });
             });
     }
 
-    /// Execution events and recorded context are cached per turn.
-    fn load_turn(&mut self, id: i64) -> Result<()> {
-        if self.events.as_ref().is_none_or(|(cached, _)| *cached != id) {
-            let rows = self
-                .p()?
-                .db
-                .prepare("SELECT body FROM events WHERE node=? ORDER BY rowid")?
-                .query_map([id], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            self.events = Some((id, rows));
+    fn overview(&mut self, ui: &mut Ui) {
+        let t = theme(ui.ctx());
+        let Some(view) = &self.work.view else {
+            ui.label(title(t, "工作流", 14.));
+            ui.weak("从工程的 workflows 目录选择工作流，或在左侧打开共享工作流目录。");
+            return;
+        };
+        ui.label(title(t, &view.workflow.name, 15.));
+        if let Some(run) = self.work.active() {
+            ui.label(format!("#{} · {}", run.id, run.status.as_str()));
+            prose_block(ui, run.id, &run.requirement);
+            ui.weak(&run.branch);
+        } else {
+            ui.weak("选择节点查看说明和模型，输入需求开始新运行。");
         }
-        if self
-            .turn_context
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != id)
-        {
-            self.turn_context = Some((id, self.p()?.turn_context(id)?));
+        ui.add_space(6.);
+        let mut pick = None;
+        for (node, step) in pinode::flow::progress(&view.workflow, &self.work.steps) {
+            let status = step.map_or("未运行", |s| s.status.as_str());
+            if row(
+                ui,
+                false,
+                Lead::Status(status),
+                &node.title,
+                Some(status),
+                &[],
+            )
+            .clicked()
+            {
+                pick = Some(node.id.clone());
+            }
         }
-        Ok(())
+        if let Some(id) = pick {
+            let result = self.choose_node(&id, false);
+            self.report(result);
+        }
+    }
+
+    fn controls(&mut self, ui: &mut Ui) {
+        let Some(view) = &self.work.view else { return };
+        let inspect = &mut self.work.inspect;
+        let Ok(node) = view.workflow.node(&inspect.node) else {
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(title(theme(ui.ctx()), &node.title, 14.));
+            ui.weak(format!("{} · {}", kind_name(node.kind), node.id));
+        });
+        let Some(id) = self.work.run_id else { return };
+        let mut pinned = inspect.pinned;
+        let attempts: Vec<_> = self
+            .work
+            .steps
+            .iter()
+            .filter(|s| s.node == node.id)
+            .collect();
+        let active = attempts.iter().rev().find(|s| !s.superseded).copied();
+        let selected = attempts
+            .iter()
+            .find(|s| Some(s.id) == inspect.step)
+            .copied();
+        if attempts.len() > 1 || active.is_none() && !attempts.is_empty() {
+            egui::ComboBox::from_id_salt("attempt")
+                .icon(caret)
+                .selected_text(selected.map_or("等待新步骤".into(), |s| {
+                    format!(
+                        "第 {} 次 · {}{}",
+                        s.attempt,
+                        s.status.as_str(),
+                        if s.superseded { " · 历史" } else { "" }
+                    )
+                }))
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut pinned, None, "跟随最新步骤");
+                    for step in attempts.iter().rev() {
+                        ui.selectable_value(
+                            &mut pinned,
+                            Some(step.id),
+                            format!(
+                                "第 {} 次 · {} · {}",
+                                step.attempt,
+                                step.trigger.as_str(),
+                                step.status.as_str()
+                            ),
+                        );
+                    }
+                });
+        } else if let Some(step) = selected {
+            ui.weak(format!(
+                "第 {} 次 · {}  {}",
+                step.attempt,
+                step.status.as_str(),
+                short(&step.activity, 24)
+            ));
+        }
+        if pinned != inspect.pinned {
+            inspect.pinned = pinned;
+            self.work.follow = false;
+            let result = self.sync_inspector();
+            self.report(result);
+            return;
+        }
+        if self.tab != Tab::Process {
+            return;
+        }
+        let Some(run) = self.work.runs.iter().find(|r| r.id == id) else {
+            return;
+        };
+        let mut action = None;
+        let latest = self.work.steps.iter().rev().find(|s| !s.superseded);
+        let current = latest.is_some_and(|s| Some(s.id) == inspect.step);
+        let idle = self.job.is_none()
+            && !self
+                .work
+                .runs
+                .iter()
+                .any(|r| r.status == RunStatus::Running);
+        ui.horizontal_wrapped(|ui| {
+            if run.status == RunStatus::Running {
+                if ui
+                    .add_enabled_ui(self.stop_job.is_none(), |ui| {
+                        button(ui, "停止运行", Kind::Secondary)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    action = Some(Action::Stop(id));
+                }
+            } else if idle {
+                if current
+                    && (run.status == RunStatus::Stopped
+                        || (run.status == RunStatus::Waiting && run.wait != Some(Wait::Confirm)))
+                {
+                    let more = run.wait == Some(Wait::Exhausted);
+                    if button(
+                        ui,
+                        if more {
+                            "追加一次回边并继续"
+                        } else {
+                            "继续运行"
+                        },
+                        Kind::Primary,
+                    )
+                    .clicked()
+                    {
+                        action = Some(Action::Resume(id, more));
+                    }
+                }
+                if active
+                    .is_some_and(|s| s.status != StepStatus::Waiting && Some(s.id) == inspect.step)
+                    && button(ui, "从此节点重跑", Kind::Secondary).clicked()
+                {
+                    inspect.confirm_rerun = true;
+                }
+            }
+        });
+        if inspect.confirm_rerun && idle {
+            ui.label("将还原运行副本并重做后续步骤。已发生的外部操作无法撤销。");
+            ui.horizontal(|ui| {
+                if button(ui, "确认重跑", Kind::Primary).clicked() {
+                    action = Some(Action::Rerun(id, node.id.clone()));
+                    inspect.confirm_rerun = false;
+                }
+                if button(ui, "取消", Kind::Ghost).clicked() {
+                    inspect.confirm_rerun = false;
+                }
+            });
+        }
+        if let Some(action) = action {
+            let result = self.launch(action);
+            self.report(result);
+        }
+    }
+
+    fn process(&mut self, ui: &mut Ui) {
+        let Some(run) = self.work.active() else {
+            ui.weak("选择运行记录后查看这个节点的 Loop 过程。");
+            return;
+        };
+        let id = run.id;
+        let waiting = run.wait == Some(Wait::Confirm)
+            && self.work.latest().is_some_and(|s| {
+                Some(s.id) == self.work.inspect.step && s.status == StepStatus::Waiting
+            });
+        let idle = self.job.is_none() && !self.work.busy();
+        let info = &mut self.work.inspect;
+        let Some(step) = info.step else {
+            ui.weak("这个节点还没有执行。");
+            return;
+        };
+        let mut action = None;
+        if waiting {
+            let note = self.work.notes.entry(step).or_default();
+            ui.label(title(theme(ui.ctx()), "审批材料", 13.));
+            for input in &info.inputs {
+                file_button(ui, &input.name, &input.path, &mut self.detail);
+            }
+            ui.add(
+                egui::TextEdit::multiline(note)
+                    .id_salt(("approval", step))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("审批意见，打回时必填"),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (pass, text, kind) in [
+                    (true, "通过并继续", Kind::Primary),
+                    (false, "打回", Kind::Secondary),
+                ] {
+                    if ui
+                        .add_enabled_ui(idle && (pass || !note.trim().is_empty()), |ui| {
+                            button(ui, text, kind)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        action = Some(Action::Decide {
+                            run: id,
+                            step,
+                            pass,
+                            note: note.clone(),
+                        });
+                    }
+                }
+            });
+            ui.separator();
+        }
+        for output in &info.outputs {
+            let label = match output.name.as_str() {
+                "changes" => "查看代码 diff",
+                "log" => "查看命令日志",
+                _ => continue,
+            };
+            file_button(ui, label, &output.path, &mut self.detail);
+        }
+        if let Some(s) = self.work.steps.iter().find(|s| s.id == step) {
+            if !s.reason.is_empty() {
+                ui.colored_label(theme(ui.ctx()).fail, &s.reason);
+            }
+            if info.count == 0 {
+                ui.weak(format!("{} · {}", s.started, s.status.as_str()));
+            }
+        }
+        info.render(ui, &mut self.detail);
+        if let Some(action) = action {
+            let result = self.launch(action);
+            self.report(result);
+        }
+    }
+
+    fn definition(&mut self, ui: &mut Ui) {
+        let Some(view) = &self.work.view else { return };
+        let info = &mut self.work.inspect;
+        let Ok(node) = view.workflow.node(&info.node) else {
+            return;
+        };
+        let id = node.id.clone();
+        let t = theme(ui.ctx());
+        let frozen = self.work.run_id.is_some();
+        let mut edit = false;
+        let path = self.work.dir.clone().unwrap();
+        let key = (path.clone(), id.clone());
+        let agent = (node.kind == NodeKind::Agent).then(|| view.workflow.agent(node).unwrap());
+        let model = agent.map_or("", |a| a.model.as_str());
+        let body = &view.bodies[&id];
+        let mut save = false;
+        let mut discard = false;
+        if frozen {
+            ui.weak("运行快照 · 只读");
+            edit = button(ui, "编辑源工作流", Kind::Secondary).clicked();
+            if agent.is_some() {
+                ui.label(model);
+            }
+        }
+        if let Some(agent) = agent {
+            ui.weak(format!("思考强度 · {}", agent.effort));
+            if let Some(worker) = &agent.worker {
+                ui.weak(format!("工人 · {}", worker.model));
+            }
+        }
+        if frozen {
+            ui.label(title(t, format!("nodes/{id}.md"), 12.));
+            prose_block(ui, &id, body);
+        } else {
+            let draft = self.work.edits.entry(key.clone()).or_insert_with(|| Draft {
+                original_body: body.clone(),
+                body: body.clone(),
+                original_model: model.into(),
+                model: model.into(),
+            });
+            if agent.is_some() {
+                ui.label(title(t, "订阅模型", 12.));
+                model_editor(ui, &mut draft.model);
+            }
+            ui.label(title(t, format!("nodes/{id}.md"), 12.));
+            ui.add(
+                egui::TextEdit::multiline(&mut draft.body)
+                    .id_salt(("body", &key))
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(7),
+            );
+            let conflict = draft.original_body != *body || draft.original_model != model;
+            let changed = draft.body != *body || draft.model != model;
+            ui.horizontal_wrapped(|ui| {
+                save = ui
+                    .add_enabled_ui(changed && !conflict, |ui| {
+                        button(ui, "保存到工作流", Kind::Primary)
+                    })
+                    .inner
+                    .clicked();
+                if changed || conflict {
+                    discard = button(ui, "放弃草稿", Kind::Ghost).clicked();
+                }
+            });
+            if conflict {
+                ui.colored_label(
+                    t.fail,
+                    "源文件已更新。请保留需要的草稿内容，再放弃草稿并重新编辑。",
+                );
+            } else if changed {
+                ui.weak("草稿未保存 · 保存后对新运行生效");
+            } else {
+                discard = true;
+            }
+        }
+        if discard {
+            self.work.edits.remove(&key);
+        }
+        ui.separator();
+        ui.label(title(t, "输入", 12.));
+        if info.inputs.is_empty() {
+            for name in &node.reads {
+                ui.label(name);
+            }
+        }
+        for input in &info.inputs {
+            file_button(ui, &input.name, &input.path, &mut self.detail);
+        }
+        ui.label(title(t, "产出", 12.));
+        for output in &info.outputs {
+            file_button(ui, &output.name, &output.path, &mut self.detail);
+        }
+        if info.outputs.is_empty() {
+            for name in node.gives.keys() {
+                ui.label(name);
+            }
+            if node.writes {
+                ui.weak("changes · 代码 diff");
+            }
+            if node.kind == NodeKind::Command {
+                ui.weak("log · 命令日志");
+            }
+            if node.kind == NodeKind::Human {
+                ui.weak("comment · 审批意见");
+            }
+        }
+        if let Some(back) = &node.on_fail {
+            ui.weak(format!("不通过 → {} · 最多 {} 次", back.goto, back.max));
+        }
+        if edit || save {
+            let result = (|| -> Result<()> {
+                if save {
+                    let mut original = view.workflow.clone();
+                    original.bodies = view.bodies.clone();
+                    let mut updated = original.clone();
+                    let draft = &self.work.edits[&key];
+                    let next = (draft.model != model).then_some(draft.model.as_str());
+                    updated.edit_node(&id, Some(draft.body.clone()), next)?;
+                    updated.save_checked(&path, Some(&original))?;
+                    self.work.edits.remove(&key);
+                }
+                Ok(())
+            })();
+            let result = result
+                .and_then(|_| self.load_workflow(path, None))
+                .and_then(|_| self.choose_node(&id, false));
+            if result.is_ok() && save {
+                self.status = "工作流已保存 · 新运行生效".into();
+            }
+            self.report(result);
+        }
     }
 
     fn tabs(&mut self, ui: &mut Ui, (events, sources): (Option<usize>, Option<usize>)) {
         let t = theme(ui.ctx());
+        let narrow = ui.available_width() < 310.;
         ui.horizontal(|ui| {
-            ui.add_space(6.);
+            ui.add_space(4.);
             ui.spacing_mut().item_spacing.x = 4.;
             let standard = [
-                (Tab::Detail, "详情", None),
-                (Tab::Process, "执行过程", events),
-                (Tab::Context, "上下文", sources),
+                (Tab::Chat, "对话", None),
+                (Tab::Process, "Loop 过程", events),
+                (Tab::Definition, "定义与产出", sources),
             ];
-            let module = [(Tab::Detail, "模块详情", None)];
-            let tabs = if self.node(self.selected).is_some_and(|n| n.kind == "Module") {
-                &module[..]
-            } else {
-                &standard[..]
-            };
-            for &(tab, name, count) in tabs {
+            for (tab, name, count) in standard {
                 let on = self.tab == tab;
                 let color = if on { t.strong } else { t.fg };
                 let p = ui.painter();
                 let label = p.layout_no_wrap(name.to_owned(), FontId::proportional(13.), color);
                 let badge = count
+                    .filter(|_| !narrow || tab == Tab::Process)
                     .filter(|&n| n > 0)
                     .map(|n| p.layout_no_wrap(n.to_string(), FontId::proportional(11.), t.fg));
                 let badge_width = badge.as_ref().map_or(0., |b| b.size().x + 12. + 6.);
@@ -150,417 +531,11 @@ impl App {
             }
         });
     }
-
-    /// Breadcrumb of clickable ancestors followed by the node's title.
-    fn node_header(&mut self, ui: &mut Ui, node: &Node) {
-        let t = theme(ui.ctx());
-        let mut ids = Vec::new();
-        let mut cursor = node.parent;
-        while let Some(parent) = self.node(cursor) {
-            ids.push((parent.id, parent.title.clone()));
-            cursor = parent.parent;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4., 2.);
-            let path = ids
-                .iter()
-                .rev()
-                .map(|(_, title)| title.as_str())
-                .collect::<Vec<_>>()
-                .join(" / ");
-            for (id, title) in ids.into_iter().take(1) {
-                if ui
-                    .link(RichText::new(short(&title, 16)).size(12.).color(t.fg))
-                    .on_hover_text(format!("{path}\n在画布中定位 #{id}"))
-                    .clicked()
-                {
-                    self.show_node(id);
-                }
-                ui.label(RichText::new("/").size(12.).color(t.fg));
-            }
-            ui.label(RichText::new(format!("#{}", node.id)).size(12.).color(t.fg));
-        });
-        ui.add_space(2.);
-        ui.add(egui::Label::new(title(t, first_line(&node.title), 14.)).wrap())
-            .on_hover_text(&node.title);
-        if node.title.trim_end().lines().nth(1).is_some() {
-            egui::CollapsingHeader::new(RichText::new("本轮要求").color(t.fg2))
-                .id_salt(("full_title", node.id))
-                .icon(disclosure)
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.add(egui::Label::new(node.title.trim_end()).selectable(true));
-                });
-        }
-    }
-
-    fn detail_tab(&mut self, ui: &mut Ui, selected: Option<Node>) -> Result<()> {
-        let t = theme(ui.ctx());
-        let Some(n) = selected else {
-            if !self.creating_module {
-                ui.label(title(t, "选择节点，查看详情", 16.));
-                ui.add_space(4.);
-                ui.label(
-                    RichText::new("在画布或最近对话中选择任务，查看执行结果、上下文，或继续派生。")
-                        .color(t.fg2),
-                );
-                ui.add_space(7.);
-                if button(ui, "新建模块", Kind::Secondary).clicked() {
-                    self.new_module(ui.ctx());
-                }
-                return Ok(());
-            }
-            ui.label(title(t, "新建模块", 14.));
-            ui.add(
-                TextEdit::singleline(&mut self.title)
-                    .id(egui::Id::new("module_name"))
-                    .margin(vec2(8., 6.))
-                    .hint_text("模块名称"),
-            );
-            let can_add = self.project.is_some() && !self.title.trim().is_empty();
-            if ui
-                .add_enabled_ui(can_add, |ui| button(ui, "添加到架构图", Kind::Primary))
-                .inner
-                .clicked()
-            {
-                self.add(None)?;
-            }
-            return Ok(());
-        };
-        self.node_header(ui, &n);
-        if let Some(source) = self.sources.get(&n.id) {
-            ui.add_space(5.);
-            ui.colored_label(t.fg, &source.summary);
-            egui::CollapsingHeader::new(format!("建图依据 · {} 个源码文件", source.file_count))
-                .id_salt(("module_source", n.id))
-                .default_open(true)
-                .show(ui, |ui| {
-                    if let Some(doc) = &source.document {
-                        ui.label(RichText::new(doc).size(12.).color(t.accent));
-                    }
-                    for file in &source.files {
-                        ui.label(RichText::new(file).size(12.).color(t.fg2));
-                    }
-                    if !source.symbols.is_empty() {
-                        ui.label(format!("主要类型  {}", source.symbols.join("、")));
-                    }
-                    if !source.dependencies.is_empty() {
-                        ui.label(RichText::new("扫描到的引用").color(t.fg2));
-                        for (name, at) in &source.dependencies {
-                            ui.label(format!("→ {name}  ·  {at}"));
-                        }
-                    }
-                });
-        }
-        let turn = n.kind == "Turn";
-        let done = turn && n.status == "已完成";
-        let dir = self.workdir(n.id)?;
-        let has_workdir = turn && dir.is_dir();
-        if turn {
-            ui.add_space(5.);
-            let summary = result_summary(&n);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(title(t, &summary, 13.).color(status_color(t, &n.status)));
-            });
-            ui.add_space(4.);
-            if done {
-                ui.horizontal_wrapped(|ui| {
-                    if button(ui, "继续派生", Kind::Primary).clicked() {
-                        self.pinned_parent = Some(n.id);
-                        self.canvas.focus(n.id);
-                        ui.ctx()
-                            .memory_mut(|m| m.request_focus(egui::Id::new("turn_prompt")));
-                    }
-                    if button(ui, "查看差异", Kind::Secondary).clicked() {
-                        let r = self.diff(&n);
-                        self.report(r);
-                    }
-                    ui.menu_button("更多", |ui| {
-                        if ui.button("设为比较起点").clicked() {
-                            self.compare = Some(n.id);
-                            ui.close_menu();
-                        }
-                        if has_workdir && ui.button("打开工作副本").clicked() {
-                            let r = self.open_workdir(n.id);
-                            self.report(r);
-                            ui.close_menu();
-                        }
-                        if ui.button("在画布中聚焦").clicked() {
-                            self.canvas.focus(n.id);
-                            ui.close_menu();
-                        }
-                    });
-                });
-            }
-            if n.status == "待保存" && button(ui, "保存工作副本为快照", Kind::Primary).clicked()
-            {
-                let snapshot = project::snapshot(&dir)?;
-                self.p()?
-                    .finish(n.id, Ok(("已保存手动修改".into(), snapshot)))?;
-                self.reload()?;
-                return Ok(());
-            }
-            ui.add_space(5.);
-            ui.separator();
-            ui.add_space(4.);
-            egui::Grid::new("props")
-                .num_columns(2)
-                .min_col_width(64.)
-                .spacing(vec2(8., 3.))
-                .show(ui, |ui| {
-                    ui.label(RichText::new("执行方式").size(12.).color(t.fg2));
-                    ui.add(egui::Label::new(RichText::new(&n.route).size(13.)).wrap());
-                    ui.end_row();
-                    if !n.snapshot.is_empty() {
-                        ui.label(RichText::new("快照").size(12.).color(t.fg2));
-                        ui.monospace(&n.snapshot[..8]);
-                        ui.end_row();
-                    }
-                    if done && let Some(id) = self.compare {
-                        ui.label(RichText::new("比较起点").size(12.).color(t.fg2));
-                        ui.horizontal(|ui| {
-                            ui.label(format!("#{id}"));
-                            if icon_button_with(ui, icon::X, "清除比较起点", 20., false).clicked()
-                            {
-                                self.compare = None;
-                            }
-                        });
-                        ui.end_row();
-                    }
-                });
-            ui.add_space(7.);
-            if !n.reply.is_empty() {
-                if n.route == Route::RustTests.name() {
-                    egui::CollapsingHeader::new("执行日志")
-                        .id_salt(("result_log", n.id))
-                        .icon(disclosure)
-                        .default_open(n.status == "失败")
-                        .show(ui, |ui| {
-                            if button(ui, "复制日志", Kind::Ghost).clicked() {
-                                ui.ctx().copy_text(n.reply.clone());
-                            }
-                            code_block(ui, ("reply", n.id), &n.reply);
-                        });
-                } else {
-                    ui.label(title(t, "执行结果", 12.));
-                    ui.add_space(4.);
-                    prose_block(ui, ("reply", n.id), &n.reply);
-                }
-                ui.add_space(5.);
-            }
-            if done {
-                egui::CollapsingHeader::new("保存执行结论")
-                    .icon(disclosure)
-                    .id_salt(("turn_decision", n.id))
-                    .default_open(!n.decision.is_empty())
-                    .show(ui, |ui| {
-                        ui.text_edit_multiline(&mut self.decision);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.radio_value(&mut self.decision_scope, DecisionScope::Task, "本任务")
-                                .on_hover_text("今后执行此任务的各个分支都会收到此结论");
-                            ui.radio_value(
-                                &mut self.decision_scope,
-                                DecisionScope::Module,
-                                "整个模块",
-                            )
-                            .on_hover_text("今后执行此模块中的所有任务都会收到此结论");
-                        });
-                        if button(ui, "保存此轮结论", Kind::Secondary).clicked() {
-                            let result = self.save_decision(n.id, self.decision_scope);
-                            self.report(result);
-                        }
-                    });
-            }
-            return Ok(());
-        }
-        ui.add_space(7.);
-        let turns = self
-            .nodes
-            .iter()
-            .filter(|c| c.parent == Some(n.id) && c.kind == "Turn");
-        if turns.clone().next().is_some() {
-            ui.label(title(t, "执行轮次", 12.));
-            let mut chosen = None;
-            for child in turns.rev() {
-                if row(
-                    ui,
-                    false,
-                    Lead::Status(&child.status),
-                    first_line(&child.title),
-                    Some(&format!("#{}", child.id)),
-                    &[],
-                )
-                .on_hover_text(format!("{} · #{}\n{}", child.status, child.id, child.title))
-                .clicked()
-                {
-                    chosen = Some(child.id);
-                }
-            }
-            if let Some(id) = chosen {
-                self.show_node(id);
-            }
-        } else {
-            ui.label(RichText::new("新建子任务").color(t.fg2));
-            ui.add(
-                TextEdit::singleline(&mut self.title)
-                    .margin(vec2(8., 6.))
-                    .hint_text("任务目标"),
-            );
-            if ui
-                .add_enabled_ui(!self.title.trim().is_empty(), |ui| {
-                    button(ui, "创建子任务", Kind::Primary)
-                })
-                .inner
-                .clicked()
-            {
-                self.add(Some(&n))?;
-                return Ok(());
-            }
-            ui.add_space(5.);
-        }
-        if n.kind == "Module" {
-            egui::CollapsingHeader::new("模块职责与约束")
-                .icon(disclosure)
-                .id_salt("module_rule")
-                .show(ui, |ui| {
-                    ui.text_edit_multiline(&mut self.decision);
-                    if button(ui, "保存模块约束", Kind::Secondary).clicked() {
-                        let r = self.save_decision(n.id, DecisionScope::Module);
-                        self.report(r);
-                    }
-                });
-            ui.add_space(5.);
-            ui.label(RichText::new("依赖模块").color(t.fg2));
-            let options: Vec<_> = self
-                .nodes
-                .iter()
-                .filter(|p| p.kind == "Module" && p.id != n.id)
-                .map(|p| (p.id, p.title.clone()))
-                .collect();
-            egui::ComboBox::from_id_salt("dependency")
-                .icon(caret)
-                .selected_text(
-                    self.node(self.link_to)
-                        .map(|p| p.title.as_str())
-                        .unwrap_or("选择模块"),
-                )
-                .show_ui(ui, |ui| {
-                    for (id, title) in options {
-                        ui.selectable_value(&mut self.link_to, Some(id), title);
-                    }
-                });
-            if let Some(target) = self.link_to {
-                let exists = self.links.contains(&(n.id, target));
-                if button(
-                    ui,
-                    if exists {
-                        "移除依赖"
-                    } else {
-                        "连接依赖"
-                    },
-                    Kind::Secondary,
-                )
-                .clicked()
-                {
-                    self.p()?.set_dependency(n.id, target, !exists)?;
-                    self.reload()?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn process_tab(&mut self, ui: &mut Ui, selected: Option<Node>) {
-        let t = theme(ui.ctx());
-        let Some(n) = selected.filter(|n| n.kind == "Turn") else {
-            ui.label(RichText::new("选择一个执行轮次查看执行过程。").color(t.fg2));
-            return;
-        };
-        self.node_header(ui, &n);
-        ui.add_space(5.);
-        let mut markers = Vec::new();
-        ui.spacing_mut().item_spacing.y = 6.;
-        if let Some((_, rows)) = self.events.as_ref().filter(|(id, _)| *id == n.id) {
-            for body in rows {
-                markers.push(entry(ui, t, |ui| {
-                    ui.add(egui::Label::new(body).wrap());
-                }));
-            }
-        }
-        if markers.is_empty() {
-            ui.label(RichText::new("暂无执行记录。").color(t.fg2));
-        }
-        for pair in markers.windows(2) {
-            ui.painter().vline(
-                pair[0].x,
-                (pair[0].y + 7.)..=(pair[1].y - 7.),
-                Stroke::new(1.0f32, t.wire),
-            );
-        }
-    }
-
-    fn context_tab(&mut self, ui: &mut Ui, selected: Option<Node>) {
-        let t = theme(ui.ctx());
-        let Some(n) = selected.filter(|n| n.kind == "Turn") else {
-            ui.label(RichText::new("选择一个执行轮次查看本轮上下文。").color(t.fg2));
-            return;
-        };
-        self.node_header(ui, &n);
-        ui.add_space(5.);
-        let mut focus = None;
-        if let Some((_, context)) = self.turn_context.as_ref().filter(|(id, _)| *id == n.id) {
-            if let Some(sources) = &context.sources {
-                for source in sources {
-                    ui.push_id((source.node_id, source.kind as u8), |ui| {
-                        let kind = match source.kind {
-                            ContextSourceKind::Ancestor => "分支历史",
-                            ContextSourceKind::TaskDecision => "任务结论",
-                            ContextSourceKind::ModuleDecision => "模块结论",
-                            ContextSourceKind::ModuleRule => "模块约束",
-                            ContextSourceKind::BudgetNotice => "上下文限制",
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(kind).size(12.).color(t.fg2));
-                            if source.kind != ContextSourceKind::BudgetNotice
-                                && ui
-                                    .link(format!("#{} · {}", source.node_id, source.title))
-                                    .on_hover_text("在画布中定位来源")
-                                    .clicked()
-                            {
-                                focus = Some(source.node_id);
-                            }
-                        });
-                        let text = source.text.trim_end();
-                        prose_block(ui, "source", text);
-                        ui.add_space(10.);
-                    });
-                }
-                egui::CollapsingHeader::new("完整输入")
-                    .icon(disclosure)
-                    .show(ui, |ui| {
-                        code_block(ui, "input", &context.input);
-                    });
-            } else {
-                ui.label(
-                    RichText::new("此轮在记录上下文来源前创建。")
-                        .size(12.)
-                        .color(t.fg2),
-                );
-                ui.add_space(4.);
-                ui.label(title(t, "历史上下文", 12.));
-                prose_block(ui, "legacy_context", &context.input);
-            }
-        }
-        if let Some(id) = focus {
-            self.show_node(id);
-            ui.ctx().request_repaint();
-        }
-    }
 }
 
 /// One timeline row: an 18 px marker column and its body. Returns the
 /// marker's center so rows can be joined by the timeline rule.
-fn entry(ui: &mut Ui, t: &Theme, body: impl FnOnce(&mut Ui)) -> Pos2 {
+pub(super) fn entry(ui: &mut Ui, t: &Theme, body: impl FnOnce(&mut Ui)) -> Pos2 {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 9.;
         let (rect, _) = ui.allocate_exact_size(vec2(18., 18.), Sense::hover());
@@ -575,31 +550,55 @@ fn entry(ui: &mut Ui, t: &Theme, body: impl FnOnce(&mut Ui)) -> Pos2 {
     .inner
 }
 
-/// Only derive a test count from Cargo's recorded successful result lines.
-fn result_summary(node: &Node) -> String {
-    if node.status == "已完成" && node.route == Route::RustTests.name() {
-        let passed: usize = node
-            .reply
-            .lines()
-            .filter_map(|line| {
-                line.trim()
-                    .strip_prefix("test result: ok. ")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<usize>()
-                    .ok()
-            })
-            .sum();
-        if passed > 0 {
-            format!("测试通过 · {passed} 项")
-        } else {
-            "测试执行完成".into()
-        }
-    } else {
-        match node.status.as_str() {
-            "已完成" => "执行完成".into(),
-            "失败" => "执行失败 · 查看下方结果".into(),
-            other => other.to_owned(),
-        }
+fn file_button(ui: &mut Ui, label: &str, path: &Path, detail: &mut Option<(String, String)>) {
+    if tag(ui, None, &short(label, 26))
+        .on_hover_text(path.display().to_string())
+        .clicked()
+    {
+        let text = std::fs::read(path)
+            .with_context(|| format!("无法读取 {}", path.display()))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|e| format!("{e:#}"));
+        *detail = Some((label.to_owned(), text));
     }
+}
+
+pub(super) fn model_editor(ui: &mut Ui, model: &mut String) {
+    let (provider, name) = model.split_once('/').unwrap_or(("", ""));
+    let mut provider = provider.to_owned();
+    let mut name = name.to_owned();
+    let items = [
+        ("anthropic", "Claude", "claude-opus-5-5"),
+        ("openai-codex", "GPT", "gpt-6.2-sol"),
+        ("google", "Gemini", ""),
+    ];
+    let label = match provider.as_str() {
+        "anthropic" | "claude" => "Claude",
+        "openai" | "openai-codex" | "gpt" => "GPT",
+        "google" | "gemini" | "google-gemini-cli" => "Gemini",
+        _ => provider.as_str(),
+    }
+    .to_owned();
+    egui::ComboBox::from_id_salt("provider")
+        .icon(caret)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            for (key, title, default) in items {
+                if ui
+                    .selectable_value(&mut provider, key.into(), title)
+                    .changed()
+                {
+                    name = default.into();
+                }
+            }
+        });
+    ui.add(
+        egui::TextEdit::singleline(&mut name)
+            .hint_text("模型 ID")
+            .desired_width(f32::INFINITY),
+    );
+    if provider == "google" {
+        ui.weak("填写 agy models 列出的 Gemini 模型 ID");
+    }
+    *model = format!("{provider}/{name}");
 }
