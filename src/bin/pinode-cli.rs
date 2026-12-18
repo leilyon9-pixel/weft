@@ -18,6 +18,7 @@ mod flow;
 const HELP: &str = "PiNode 命令行
 
 用法  pinode-cli [--project PATH] [--json] COMMAND
+      pinode-cli [--json] --version  显示包版本，无需工程或模型
 
 工作流 · WORKFLOW 是工作流目录，退出码 0 完成，1 出错，3 等你处理
   flow check WORKFLOW [--product PATH]  检查定义和前置条件，一次列出全部问题
@@ -174,6 +175,14 @@ fn execute(args: &Args) -> Result<Output> {
     }
     let name = utf8(name)?;
     match name {
+        "--version" => {
+            let [] = positionals(command_args, "[--json] --version")?;
+            let version = env!("CARGO_PKG_VERSION");
+            Ok(Output::new(
+                json!({"version": version}),
+                format!("pinode-cli {version}"),
+            ))
+        }
         "flow" => flow::run(
             command_args,
             args.project.as_deref().unwrap_or(Path::new(".")),
@@ -241,17 +250,21 @@ fn execute(args: &Args) -> Result<Output> {
     }
 }
 
+fn write_output(mut writer: impl Write, output: &Output, json: bool) -> Result<()> {
+    if json {
+        serde_json::to_writer_pretty(&mut writer, &output.json)?;
+        writeln!(writer)?;
+    } else {
+        writeln!(writer, "{}", output.text.trim_end())?;
+    }
+    Ok(())
+}
+
 /// Prints the result and returns the exit code.
 fn emit(result: Result<Output>, json: bool) -> Result<u8> {
     match result {
         Ok(output) => {
-            let mut stdout = io::stdout().lock();
-            if json {
-                serde_json::to_writer_pretty(&mut stdout, &output.json)?;
-                writeln!(stdout)?;
-            } else {
-                writeln!(stdout, "{}", output.text.trim_end())?;
-            }
+            write_output(io::stdout().lock(), &output, json)?;
             Ok(output.code)
         }
         Err(error) => {
@@ -282,6 +295,46 @@ fn main() -> ExitCode {
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "{error:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_version(raw: &[&str]) -> Result<Vec<u8>> {
+        let args = Args::parse(raw.iter().copied().map(OsString::from))?;
+        let output = execute(&args)?;
+        assert_eq!(output.code, 0);
+        let mut bytes = Vec::new();
+        write_output(&mut bytes, &output, args.json)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn version_text() -> Result<()> {
+        let bytes = render_version(&["--version"])?;
+        let expected = format!("pinode-cli {}\n", env!("CARGO_PKG_VERSION"));
+        assert_eq!(bytes.as_slice(), expected.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn version_json() -> Result<()> {
+        let bytes = render_version(&["--version", "--json"])?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes)?,
+            json!({"version": env!("CARGO_PKG_VERSION")})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn version_rejects_extra_positionals() {
+        for raw in [["--version", "extra"].as_slice(), &["--version", "--", "extra"]] {
+            let error = render_version(raw).unwrap_err();
+            assert_eq!(error.to_string(), "用法  pinode-cli [--json] --version");
         }
     }
 }
