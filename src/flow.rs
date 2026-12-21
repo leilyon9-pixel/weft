@@ -30,6 +30,7 @@ mod code;
 mod definition;
 mod prompt;
 mod store;
+mod trial;
 #[cfg(test)]
 mod tests;
 
@@ -38,11 +39,12 @@ use definition::{CHANGES, COMMENT, CONSTRAINTS, LOG, REQUIREMENT, fill, split_re
 use store::{Finish, NewStep, Store};
 
 pub use definition::{Edge, Kind, Node, Workflow, WorkflowEntry, WorkflowView, discover};
-pub use prompt::{short_fingerprint, source_label, tail};
+pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
 pub use store::{
     Conversation, Input, Message, Output, Run, RunStatus, SavedMessage, Speaker, Step, StepEvent,
     StepStatus, Trigger, Wait,
 };
+pub use trial::{Case, TrialOptions, TrialReport, run_trial};
 
 const DEFAULT_TIMEOUT_MINUTES: u64 = 60;
 
@@ -153,6 +155,40 @@ impl Flow {
 
     pub fn append_message(&self, conversation: &Conversation, message: &Message) -> Result<i64> {
         self.store.append_message(conversation, message)
+    }
+
+    /// Previews the isolated prompt layers sent to a node without calling any model.
+    pub fn preview(
+        &self,
+        workflow_dir: &Path,
+        node_id: &str,
+        run_id: Option<i64>,
+        product: Option<&Path>,
+    ) -> Result<PromptLayers> {
+        if let Some(id) = run_id {
+            let workflow = self.workflow(id)?;
+            let node = workflow.node(node_id)?;
+            let steps = self.steps(id)?;
+            let product_dir = self.product(id);
+            if let Some(step) = steps.iter().rev().find(|s| !s.superseded && s.node == node_id) {
+                let inputs = self.inputs(step.id)?;
+                let mut notices = Vec::new();
+                if let Some(cause) = step.cause
+                    && let Some(failed_step) = steps.iter().find(|s| s.id == cause)
+                    && let Ok(failed) = workflow.node(&failed_step.node)
+                {
+                    notices.push(format!(
+                        "“{}”没有通过：{}。当前目录保留着已有的改动，在其上修正。",
+                        failed.title, failed_step.reason
+                    ));
+                }
+                return prompt::layers(&workflow, node, &product_dir, &inputs, &steps, &notices);
+            }
+            return prompt::preview_definition(&workflow, node, Some(&product_dir));
+        }
+        let workflow = Workflow::load(workflow_dir)?;
+        let node = workflow.node(node_id)?;
+        prompt::preview_definition(&workflow, node, product)
     }
 
     pub fn messages(&self, conversation: &Conversation) -> Result<Vec<SavedMessage>> {
@@ -781,6 +817,8 @@ impl Flow {
                 commands,
                 env: &session.env()?,
                 readable: inputs.iter().map(|i| i.path.clone()).collect(),
+                isolate_workflows: !node.writes,
+                allowed_files: node.files.clone(),
                 allow_extra_usage: session.run.allow_extra_usage,
                 limit: session.limit(node),
             },

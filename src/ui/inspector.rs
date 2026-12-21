@@ -390,6 +390,7 @@ impl App {
         let body = &view.bodies[&id];
         let mut save = false;
         let mut discard = false;
+        let mut preview = false;
         if frozen {
             ui.weak("运行快照 · 只读");
             edit = button(ui, "编辑源工作流", ButtonKind::Secondary).clicked();
@@ -399,6 +400,7 @@ impl App {
         }
         if let Some(agent) = agent {
             ui.weak(format!("思考强度 · {}", agent.effort));
+            preview = button(ui, "预览发送上下文", ButtonKind::Ghost).clicked();
         }
         if frozen {
             ui.label(title(t, format!("nodes/{id}.md"), 12.));
@@ -512,12 +514,31 @@ impl App {
                 Ok(())
             })();
             let result = result
-                .and_then(|_| self.load_workflow(path, None))
+                .and_then(|_| self.load_workflow(path.clone(), None))
                 .and_then(|_| self.choose_node(&id, false));
             if result.is_ok() && save {
                 self.status = "工作流已保存 · 新运行生效".into();
             }
             self.report(result);
+        }
+        if preview {
+            let result = self
+                .db
+                .as_ref()
+                .context("运行库不可用")
+                .and_then(|db| db.preview(&path, &id, self.work.run_id, self.project.as_deref()));
+            match result {
+                Ok(layers) => {
+                    let text = format!(
+                        "=== 引擎限制（system）===\n{}\n\n=== 角色正文 ===\n{}\n\n=== 本次绑定与材料 ===\n{}",
+                        layers.system.trim_end(),
+                        layers.role.trim_end(),
+                        layers.bindings.trim_start()
+                    );
+                    self.detail = Some((format!("发送上下文预览 · {id}"), text));
+                }
+                Err(err) => self.report(Err(err)),
+            }
         }
     }
 

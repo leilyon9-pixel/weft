@@ -38,11 +38,113 @@ pub(crate) fn adapter(provider: Provider) -> Box<dyn RuntimeAdapter> {
     }
 }
 
+pub const VERIFIED_PI_VERSION: &str = "1.6.1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Support {
+    Verified,
+    Declared,
+    Unsupported,
+    Untested,
+}
+
+impl Support {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "已实测",
+            Self::Declared => "仅声明",
+            Self::Unsupported => "未支持",
+            Self::Untested => "待验证",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Capabilities {
+    pub provider: Provider,
+    pub runtime: &'static str,
+    pub route: &'static str,
+    pub text: Support,
+    pub image: Support,
+    pub tools: Support,
+    pub structured_delivery: Support,
+    pub cancel: Support,
+    pub usage_events: Support,
+}
+
+impl Capabilities {
+    pub fn summary(&self) -> String {
+        let mut unsupported = Vec::new();
+        let mut untested = Vec::new();
+        for (name, level) in [
+            ("文本", self.text),
+            ("图片", self.image),
+            ("工具", self.tools),
+            ("交付", self.structured_delivery),
+            ("取消", self.cancel),
+            ("用量", self.usage_events),
+        ] {
+            match level {
+                Support::Unsupported => unsupported.push(name),
+                Support::Untested => untested.push(name),
+                Support::Verified | Support::Declared => {}
+            }
+        }
+        let mut parts = vec![self.runtime.to_owned()];
+        if !unsupported.is_empty() {
+            parts.push(format!("{} 未支持", unsupported.join("/")));
+        }
+        if !untested.is_empty() {
+            parts.push(format!("{} 待验证", untested.join("/")));
+        }
+        parts.join(" · ")
+    }
+}
+
+pub fn capabilities(provider: Provider) -> Capabilities {
+    match provider {
+        Provider::Claude => Capabilities {
+            provider,
+            runtime: "pi@1.6.1",
+            route: "anthropic (Claude OAuth)",
+            text: Support::Verified,
+            image: Support::Untested,
+            tools: Support::Verified,
+            structured_delivery: Support::Verified,
+            cancel: Support::Verified,
+            usage_events: Support::Verified,
+        },
+        Provider::Gpt => Capabilities {
+            provider,
+            runtime: "pi@1.6.1",
+            route: "openai-codex (ChatGPT OAuth)",
+            text: Support::Verified,
+            image: Support::Untested,
+            tools: Support::Verified,
+            structured_delivery: Support::Verified,
+            cancel: Support::Verified,
+            usage_events: Support::Verified,
+        },
+        Provider::Gemini => Capabilities {
+            provider,
+            runtime: "pi@1.6.1 + agy>=1.5.32",
+            route: "weft-gemini -> agy (Google OAuth)",
+            text: Support::Verified,
+            image: Support::Unsupported,
+            tools: Support::Verified,
+            structured_delivery: Support::Verified,
+            cancel: Support::Verified,
+            usage_events: Support::Unsupported,
+        },
+    }
+}
+
 pub(crate) fn require_pi() -> Result<()> {
     let (status, version) = probe(packaged("pi")?.arg("--version"))?;
     ensure!(
-        status.success() && version.trim() == "1.6.1",
-        "需要 Pi 1.6.1，请检查安装版本"
+        status.success() && version.trim() == VERIFIED_PI_VERSION,
+        "需要 Pi {VERIFIED_PI_VERSION}，请检查安装版本"
     );
     Ok(())
 }
@@ -230,5 +332,18 @@ mod tests {
         let listing = "provider model context\nopenai gpt-other 1M\nopenai-codex gpt-test 1M\nanthropic claude-test 1M\nopenai-codex other/model";
         assert_eq!(pi_models(listing, "openai-codex"), ["gpt-test"]);
         assert_eq!(pi_models(listing, "anthropic"), ["claude-test"]);
+    }
+
+    #[test]
+    fn capabilities_reflect_verified_and_unsupported_paths() {
+        let gemini = capabilities(Provider::Gemini);
+        assert_eq!(gemini.text, Support::Verified);
+        assert_eq!(gemini.image, Support::Unsupported);
+        assert_eq!(gemini.usage_events, Support::Unsupported);
+
+        let claude = capabilities(Provider::Claude);
+        assert_eq!(claude.tools, Support::Verified);
+        assert_eq!(claude.image, Support::Untested);
+        assert_eq!(claude.usage_events, Support::Verified);
     }
 }

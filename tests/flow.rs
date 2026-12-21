@@ -1626,3 +1626,215 @@ fn approval_constraints_reach_implement_and_review_while_notes_stay_informationa
     }
     Ok(())
 }
+
+#[test]
+fn isolated_trial_compares_review_methods_without_touching_original_run() -> Result<()> {
+    let mut work = implement();
+    work["reads"] = json!(["run.requirement"]);
+    let lab = Lab::new(json!([
+        work,
+        {"id":"review","title":"验收","kind":"agent",
+         "reads":["run.requirement","implement.changes"],
+         "commands":["version","commit"],
+         "gives":{
+             "verdict":{"choices":["pass","fail"],"about":"是否通过"},
+             "report":"验收报告"
+         },
+         "pass":{"verdict":"pass"}}
+    ]))?;
+    // Add a side-effect command named "commit" to workflow.json to verify trial blocks it.
+    let manifest_path = lab.path("workflow/workflow.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    manifest["commands"]["commit"] = json!(["git", "commit", "-m", "should-be-blocked"]);
+    write(&manifest_path, &serde_json::to_string_pretty(&manifest)?)?;
+    write(&lab.path("workflow/nodes/review.md"), "旧版验收方法")?;
+    // Put another workflow control file into product HEAD so we can verify trial blocks reading it.
+    write(
+        &lab.path("product/workflows/demo/nodes/secret.md"),
+        "CANARY_SECRET_NODE_PROMPT\n",
+    )?;
+    git(&lab.path("product"), &["add", "-A"])?;
+    git(
+        &lab.path("product"),
+        &[
+            "-c",
+            "user.name=Weft",
+            "-c",
+            "user.email=weft@localhost",
+            "commit",
+            "-m",
+            "add workflow file",
+        ],
+    )?;
+
+    let greet = [
+        Reply::Call("write", json!({"path": "greeting.txt", "content": "hello\n"})),
+        deliver(),
+    ];
+    lab.script(greet);
+    lab.script([Reply::Call(
+        "deliver",
+        json!({"verdict": "fail", "report": "旧版验收误判未通过"}),
+    )]);
+    let run = lab.start(3)?;
+    assert_eq!(run["run"]["wait"], "不通过");
+
+    // Snapshot original run state before preview & trials.
+    let before_show = lab.invoke(&["show", "1"], 0)?;
+    let before_head = git(&lab.path("home/runs/1/product"), &["rev-parse", "HEAD"])?;
+    let requests_before_preview = lab.requests.lock().unwrap().len();
+
+    // Preview returns all three isolated layers without calling any model.
+    let preview = lab.invoke(&["preview", "workflow", "review", "--run", "1"], 0)?;
+    assert!(preview["system"].as_str().unwrap().contains("验收"));
+    assert!(preview["role"].as_str().unwrap().contains("旧版验收方法"));
+    assert!(preview["bindings"].as_str().unwrap().contains("implement.changes"));
+    assert_eq!(lab.requests.lock().unwrap().len(), requests_before_preview);
+
+    // Export reproducible case directory from run #1 review step.
+    let case_dir = lab.path("cases/review-1");
+    let exported = lab.invoke(
+        &["export-case", "1", "review", "--out", case_dir.to_str().unwrap()],
+        0,
+    )?;
+    assert_eq!(exported["case"]["source"]["run"], 1);
+    assert_eq!(exported["case"]["source"]["node"], "review");
+    assert!(case_dir.join("case.json").is_file());
+    assert!(case_dir.join("body.md").is_file());
+    assert!(case_dir.join("product/greeting.txt").is_file());
+
+    // Trial A: replace body with improved instructions, also try reading another node prompt and writing.
+    let v2_body = lab.path("review-v2.md");
+    write(&v2_body, "新版独立验收方法：严格依据差异与证据判断。")?;
+    let req_before_trial = lab.requests.lock().unwrap().len();
+    lab.script([
+        Reply::Call("read", json!({"path": "workflows/demo/nodes/secret.md"})),
+        Reply::Call("write", json!({"path": "tamper.txt", "content": "nope"})),
+        Reply::Call(
+            "deliver",
+            json!({"verdict": "pass", "report": "新版方法核对通过"}),
+        ),
+    ]);
+    let trial = lab.invoke(
+        &[
+            "try",
+            "--case",
+            case_dir.to_str().unwrap(),
+            "--body",
+            v2_body.to_str().unwrap(),
+        ],
+        0,
+    )?;
+    assert_eq!(trial["changed"], json!(["body"]));
+    assert_eq!(trial["blocked_commands"], json!(["commit"]));
+    assert_eq!(trial["baseline"]["passed"], false);
+    assert_eq!(trial["trial"]["passed"], true);
+    assert_eq!(trial["comparison"]["same_verdict"], false);
+    assert_eq!(trial["trial"]["outputs"]["verdict"], "pass");
+    let denied = trial["trial"]["denied"].as_array().unwrap();
+    assert!(
+        denied
+            .iter()
+            .any(|d| d.as_str().unwrap_or_default().contains("隔离限制")),
+        "expected workflow control read to be denied: {denied:?}"
+    );
+    assert!(
+        denied
+            .iter()
+            .any(|d| d.as_str().unwrap_or_default().contains("未授权的工具 write")),
+        "expected write tool to be denied in trial: {denied:?}"
+    );
+    // Verify v2 body reached the trial prompt and original case body was untouched.
+    let trial_prompt = lab.requests.lock().unwrap()[req_before_trial].to_string();
+    assert!(trial_prompt.contains("新版独立验收方法"));
+    assert!(!trial_prompt.contains("CANARY_SECRET_NODE_PROMPT"));
+    assert_ne!(fs::read_to_string(case_dir.join("body.md"))?, fs::read_to_string(&v2_body)?);
+
+    // Trial B: runtime error is reported with failure_layer = "runtime" without mutating run #1.
+    lab.script([Reply::Refuse]);
+    let failed_trial = lab.invoke(&["try", "--case", case_dir.to_str().unwrap()], 0)?;
+    assert_eq!(failed_trial["trial"]["status"], "中断");
+    assert_eq!(failed_trial["trial"]["failure_layer"], "runtime");
+
+    // Original run state, worktree HEAD and steps must be completely unchanged.
+    assert_eq!(lab.invoke(&["show", "1"], 0)?, before_show);
+    assert_eq!(
+        git(&lab.path("home/runs/1/product"), &["rev-parse", "HEAD"])?,
+        before_head
+    );
+
+    // Trial C: tampering with an input file breaks fingerprint validation before execution.
+    let first_input = case_dir.join(
+        exported["case"]["inputs"][0]["file"]
+            .as_str()
+            .unwrap(),
+    );
+    write(&first_input, "tampered input content")?;
+    let tampered = lab.invoke(&["try", "--case", case_dir.to_str().unwrap()], 1)?;
+    assert!(tampered["error"].as_str().unwrap().contains("指纹不匹配"));
+    Ok(())
+}
+
+#[test]
+fn readonly_node_isolation_blocks_other_node_prompts_and_canary_markers() -> Result<()> {
+    let lab = Lab::new(json!([
+        {"id":"review","title":"独立验收","kind":"agent",
+         "reads":["run.requirement"],
+         "gives":{"verdict":{"choices":["pass","fail"],"about":"结论"},"report":"报告"},
+         "pass":{"verdict":"pass"}}
+    ]))?;
+    write(
+        &lab.path("product/workflows/other/nodes/implement.md"),
+        "CANARY_OTHER_NODE_PROMPT_991\n",
+    )?;
+    git(&lab.path("product"), &["add", "-A"])?;
+    git(
+        &lab.path("product"),
+        &[
+            "-c",
+            "user.name=Weft",
+            "-c",
+            "user.email=weft@localhost",
+            "commit",
+            "-m",
+            "add canary node prompt",
+        ],
+    )?;
+
+    // Store a canary marker in chat history to confirm it never enters execution.
+    let db = weft::flow::Flow::open_in(lab.path("home"))?;
+    let scope = weft::flow::Conversation::Architect {
+        project: lab.path("product"),
+    };
+    db.append_message(
+        &scope,
+        &weft::flow::Message {
+            role: weft::flow::Speaker::User,
+            content: "CANARY_CHAT_HISTORY_772".into(),
+            proposal_json: None,
+        },
+    )?;
+
+    lab.script([
+        Reply::Call("read", json!({"path": "workflows/other/nodes/implement.md"})),
+        Reply::Call("deliver", json!({"verdict": "pass", "report": "仅凭合法材料完成"})),
+    ]);
+    let run = lab.start(0)?;
+    assert_eq!(run["run"]["status"], "完成");
+
+    let reqs = lab.requests.lock().unwrap();
+    for req in reqs.iter() {
+        let s = req.to_string();
+        assert!(!s.contains("CANARY_OTHER_NODE_PROMPT_991"));
+        assert!(!s.contains("CANARY_CHAT_HISTORY_772"));
+    }
+    let show = lab.invoke(&["show", "1", "review"], 0)?;
+    let denied = show["steps"][0]["denied"].as_array().unwrap();
+    assert!(
+        denied
+            .iter()
+            .any(|d| d.as_str().unwrap_or_default().contains("隔离限制")),
+        "expected read of other node prompt to be blocked and logged: {denied:?}"
+    );
+    Ok(())
+}

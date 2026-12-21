@@ -204,6 +204,8 @@ fn nothing_is_sent_unless_the_extension_answers() -> Result<()> {
         commands: BTreeMap::new(),
         env: &BTreeMap::new(),
         readable: vec![],
+        isolate_workflows: true,
+        allowed_files: vec![],
         allow_extra_usage: false,
         limit: Limit {
             cancel: Arc::new(AtomicBool::new(false)),

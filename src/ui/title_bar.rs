@@ -28,10 +28,7 @@ impl Connections {
                 Some(provider) => match auth::launch_login(provider) {
                     Ok(row) => (vec![row], None),
                     Err(e) => {
-                        let row = Connection {
-                            provider,
-                            state: auth::check(provider),
-                        };
+                        let row = Connection::new(provider, auth::check(provider));
                         (vec![row], Some(e.to_string()))
                     }
                 },
@@ -392,23 +389,20 @@ mod tests {
         let mut menu = Connections {
             rows: Provider::ALL
                 .into_iter()
-                .map(|provider| Connection {
-                    provider,
-                    state: AuthStatus::NotLoggedIn,
-                })
+                .map(|provider| Connection::new(provider, AuthStatus::NotLoggedIn))
                 .collect(),
             pending: Some(rx),
             signing_in: Some(Provider::Gpt),
             ..Default::default()
         };
         tx.send((
-            vec![Connection {
-                provider: Provider::Gpt,
-                state: AuthStatus::Ready(auth::AccountSummary {
+            vec![Connection::new(
+                Provider::Gpt,
+                AuthStatus::Ready(auth::AccountSummary {
                     mode: Provider::Gpt.mode(),
                     runtime: "openai-codex",
                 }),
-            }],
+            )],
             None,
         ))
         .unwrap();
@@ -435,16 +429,18 @@ mod tests {
         };
         let rows = Provider::ALL
             .into_iter()
-            .map(|provider| Connection {
-                provider,
-                state: if provider == Provider::Gemini {
-                    AuthStatus::Ready(auth::AccountSummary {
-                        mode: provider.mode(),
-                        runtime: "Antigravity CLI",
-                    })
-                } else {
-                    AuthStatus::NotLoggedIn
-                },
+            .map(|provider| {
+                Connection::new(
+                    provider,
+                    if provider == Provider::Gemini {
+                        AuthStatus::Ready(auth::AccountSummary {
+                            mode: provider.mode(),
+                            runtime: "Antigravity CLI",
+                        })
+                    } else {
+                        AuthStatus::NotLoggedIn
+                    },
+                )
             })
             .collect();
         tx.send((rows, None)).unwrap();

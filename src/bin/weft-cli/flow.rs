@@ -166,14 +166,124 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             let [workflow] = exact(positional, "flow check WORKFLOW [--product PATH]")?;
             let workflow = flow::check(Path::new(workflow), product.map(Path::new))?;
             let nodes: Vec<_> = workflow.order().iter().map(|n| &n.id).collect();
+            let mut providers = std::collections::BTreeSet::new();
+            for node in workflow.nodes.iter().filter(|n| n.kind == flow::Kind::Agent) {
+                if let Ok(agent) = workflow.agent(node)
+                    && let Some(prefix) = agent.model.split('/').next()
+                    && let Some(provider) = weft::auth::Provider::from_model_prefix(prefix)
+                {
+                    providers.insert(provider);
+                }
+            }
+            let capabilities: Vec<_> = providers
+                .into_iter()
+                .map(weft::auth::capabilities)
+                .collect();
             let scope = match product {
                 Some(_) => "可以开始运行",
                 None => "没有问题。加 --product 再查产品仓库的条件",
             };
             Ok(Output::new(
-                json!({"name": workflow.name, "nodes": nodes}),
+                json!({"name": workflow.name, "nodes": nodes, "capabilities": capabilities}),
                 format!("{} · {} 个节点 · {scope}", workflow.name, nodes.len()),
             ))
+        }
+        Some("preview") => {
+            let usage = "flow preview WORKFLOW NODE [--run RUN] [--product PATH]";
+            let (positional, [run, product]) = parse_command_args(rest, ["--run", "--product"])?;
+            let [workflow, node] = exact(positional, usage)?;
+            let run_id = run.map(run_id).transpose()?;
+            let flow = Flow::open()?;
+            let product_dir = product.map(Path::new).or(Some(project));
+            let layers = flow.preview(Path::new(workflow), utf8(node)?, run_id, product_dir)?;
+            let text = format!(
+                "=== 系统约束 ===\n{}\n=== 角色正文 ===\n{}\n=== 本次绑定 ===\n{}",
+                layers.system.trim_end(),
+                layers.role.trim_end(),
+                layers.bindings.trim_start()
+            );
+            Ok(Output::new(json!(layers), text))
+        }
+        Some("export-case") => {
+            let usage = "flow export-case RUN NODE [--attempt N] --out DIR";
+            let (positional, [attempt, out]) = parse_command_args(rest, ["--attempt", "--out"])?;
+            let [run, node] = exact(positional, usage)?;
+            let out = out.context("缺少 --out DIR")?;
+            let attempt = attempt
+                .map(|v| utf8(v)?.parse::<i64>().context("--attempt 需要正整数"))
+                .transpose()?;
+            let id = run_id(run)?;
+            let flow = Flow::open()?;
+            let case = flow.export_case(id, utf8(node)?, attempt, Path::new(out))?;
+            let text = format!(
+                "已导出样例 {} → {}\n来源 运行 #{} · 节点 {} · 第 {} 次 · {} 份输入",
+                case.name,
+                Path::new(out).display(),
+                case.source.run,
+                case.source.node,
+                case.source.attempt,
+                case.inputs.len()
+            );
+            Ok(Output::new(
+                json!({"out": Path::new(out), "case": case}),
+                text,
+            ))
+        }
+        Some("try") => {
+            let usage = "flow try --case DIR [--body FILE] [--model PROVIDER/MODEL]";
+            let (positional, [case_dir, body_file, model]) =
+                parse_command_args(rest, ["--case", "--body", "--model"])?;
+            let [] = exact(positional, usage)?;
+            let case_dir = std::path::PathBuf::from(case_dir.context("缺少 --case DIR")?);
+            let options = flow::TrialOptions {
+                case_dir,
+                body_file: body_file.map(std::path::PathBuf::from),
+                model: model.map(|v| Ok::<_, anyhow::Error>(utf8(v)?.to_owned())).transpose()?,
+                timeout_minutes: None,
+            };
+            let report = flow::run_trial(&options, &progress)?;
+            let changed = if report.changed.is_empty() {
+                "无（原样复验）".to_owned()
+            } else {
+                report.changed.join("、")
+            };
+            let mut text = format!(
+                "试跑 {} · 节点 {} · 模型 {}\n替换变量：{changed}\n基准：{}（{}）\n试跑：{}（{}）",
+                report.case_name,
+                report.node,
+                report.model,
+                report.baseline.status.as_str(),
+                if report.baseline.reason.is_empty() {
+                    "通过"
+                } else {
+                    &report.baseline.reason
+                },
+                report.trial.status.as_str(),
+                if report.trial.reason.is_empty() {
+                    "通过"
+                } else {
+                    &report.trial.reason
+                }
+            );
+            if let Some(layer) = report.trial.failure_layer {
+                let _ = write!(text, "\n失败层次：{layer}");
+            }
+            if !report.blocked_commands.is_empty() {
+                let _ = write!(text, "\n试跑已禁用命令：{}", report.blocked_commands.join("、"));
+            }
+            if !report.trial.denied.is_empty() {
+                let _ = write!(text, "\n被拦截调用：{}", report.trial.denied.join("；"));
+            }
+            let _ = write!(
+                text,
+                "\n结论对比：{}",
+                if report.comparison.same_verdict {
+                    "与基准一致"
+                } else {
+                    "与基准不同"
+                }
+            );
+            Ok(Output::new(json!(report), text))
         }
         Some("start") => {
             let usage = "flow start WORKFLOW --product PATH --requirement FILE";

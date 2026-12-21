@@ -262,6 +262,28 @@ impl Workflow {
         Ok(())
     }
 
+    pub(super) fn for_trial(
+        name: &str,
+        node: Node,
+        body: String,
+        agent: Agent,
+        commands: BTreeMap<String, Vec<String>>,
+        env: BTreeMap<String, String>,
+    ) -> Self {
+        let mut bodies = BTreeMap::new();
+        bodies.insert(node.id.clone(), body);
+        Self {
+            format: 1,
+            name: name.to_owned(),
+            agent: Some(agent),
+            env,
+            commands,
+            requires: Vec::new(),
+            nodes: vec![node],
+            bodies,
+        }
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
         let _guard = definition_lock(false)?;
         Self::read_bundle(dir)

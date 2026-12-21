@@ -1,5 +1,6 @@
 //! Shared subscription status. Credentials stay in the official clients.
 use crate::runtime;
+pub use crate::runtime::{Capabilities, Support, VERIFIED_PI_VERSION, capabilities};
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use std::{
@@ -88,6 +89,17 @@ pub struct Connection {
     pub provider: Provider,
     #[serde(flatten)]
     pub state: AuthStatus,
+    pub capabilities: Capabilities,
+}
+
+impl Connection {
+    pub fn new(provider: Provider, state: AuthStatus) -> Self {
+        Self {
+            capabilities: capabilities(provider),
+            provider,
+            state,
+        }
+    }
 }
 
 pub fn check(provider: Provider) -> AuthStatus {
@@ -119,10 +131,7 @@ pub fn models(provider: Provider) -> Result<Vec<String>> {
 pub fn status_all() -> Vec<Connection> {
     Provider::ALL
         .into_iter()
-        .map(|provider| Connection {
-            provider,
-            state: check(provider),
-        })
+        .map(|provider| Connection::new(provider, check(provider)))
         .collect()
 }
 
@@ -218,7 +227,7 @@ fn wait_for_oauth(
         }
         let state = probe();
         if fresh && matches!(state, AuthStatus::Ready(_)) {
-            return Ok(Connection { provider, state });
+            return Ok(Connection::new(provider, state));
         }
         if matches!(state, AuthStatus::NotLoggedIn) {
             already_connected = false;

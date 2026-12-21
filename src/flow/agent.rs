@@ -54,6 +54,9 @@ pub(super) struct Job<'a> {
     pub env: &'a BTreeMap<String, String>,
     /// Files outside the product copy that may be read.
     pub readable: Vec<PathBuf>,
+    /// Block active reads into `workflows/*/nodes/*` unless explicitly allowed.
+    pub isolate_workflows: bool,
+    pub allowed_files: Vec<String>,
     pub allow_extra_usage: bool,
     pub limit: Limit,
 }
@@ -194,6 +197,8 @@ pub(super) fn start(
             "commands": job.commands,
             "logs": logs,
             "schema": job.schema,
+            "isolate_workflows": job.isolate_workflows,
+            "allowed_files": job.allowed_files,
             "allow_extra_usage": job.allow_extra_usage,
         }))?,
     )?;
@@ -284,6 +289,8 @@ pub(super) fn chat(
         commands: BTreeMap::new(),
         env: &BTreeMap::new(),
         readable: vec![],
+        isolate_workflows: false,
+        allowed_files: vec![],
         allow_extra_usage: false,
         limit: Limit {
             cancel: Default::default(),

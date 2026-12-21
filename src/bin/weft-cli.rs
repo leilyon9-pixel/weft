@@ -36,6 +36,12 @@ const HELP: &str = "Weft 命令行
   flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL]
                                  修改节点正文或订阅模型
   flow view WORKFLOW               导出定义、正文与推导边
+  flow preview WORKFLOW NODE [--run RUN] [--product PATH]
+                                 预览实际送入模型的三层上下文（不调用模型）
+  flow export-case RUN NODE [--attempt N] --out DIR
+                                 从运行步骤导出固定快照与输入原件的试跑样例
+  flow try --case DIR [--body FILE] [--model PROVIDER/MODEL]
+                                 在隔离目录单变量独立试跑节点，不修改原运行
   flow save FILE [--dir PATH]      保存 view 的 JSON，默认写入工程 workflows/<名称>
   flow messages SCOPE [--append FILE]  按会话查询或追加消息，参数均为 JSON 文件
   flow todo                        所有等你处理的事
@@ -192,10 +198,7 @@ fn execute(args: &Args) -> Result<Output> {
             [action, rest @ ..] if action == "status" && rest.len() <= 1 => {
                 let providers = if let Some(name) = rest.first() {
                     let provider = Provider::parse(utf8(name)?)?;
-                    vec![auth::Connection {
-                        provider,
-                        state: auth::check(provider),
-                    }]
+                    vec![auth::Connection::new(provider, auth::check(provider))]
                 } else {
                     auth::status_all()
                 };
@@ -203,10 +206,11 @@ fn execute(args: &Args) -> Result<Output> {
                     .iter()
                     .map(|p| {
                         format!(
-                            "{} · {} · {}",
+                            "{} · {} · {} · {}",
                             p.provider.name(),
                             p.provider.mode(),
-                            p.state.label()
+                            p.state.label(),
+                            p.capabilities.summary()
                         )
                     })
                     .collect::<Vec<_>>()

@@ -135,6 +135,7 @@ impl ModelLists {
         if name != current {
             *model = format!("{prefix}/{name}");
         }
+        ui.weak(auth::capabilities(provider).summary());
     }
 }
 

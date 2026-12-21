@@ -22,6 +22,15 @@ function within(path, root) {
   return rest.split(/[\\/]/)[0] !== ".." && !isAbsolute(rest);
 }
 
+function normRel(rel) {
+  return rel.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+}
+
+function isWorkflowControl(rel) {
+  const parts = normRel(rel).split("/").filter(Boolean);
+  return parts[0] === "workflows" && parts.length >= 3 && parts[2] === "nodes";
+}
+
 // Anthropic reports on each response which allowance paid for it.
 function usesExtra(headers) {
   const value = (name) => headers[`anthropic-ratelimit-unified-${name}`] ?? "";
@@ -62,6 +71,7 @@ export default async function (pi) {
   });
 
   const chat = config.tools.includes("reply");
+  const allowedFiles = new Set((config.allowed_files ?? []).map(normRel));
   pi.on("tool_call", (event, ctx) => {
     if (!config.tools.includes(event.toolName)) return deny(`未授权的工具 ${event.toolName}`);
     if (chat && !["ls", "read"].includes(event.toolName)) return;
@@ -72,14 +82,18 @@ export default async function (pi) {
     const target = real(path);
     const writes = event.toolName === "edit" || event.toolName === "write";
     const inProduct = within(target, ctx.cwd);
-    if (chat && (!inProduct || relative(real(ctx.cwd), target).split(/[\\/]/).some((part) => part.toLowerCase() === ".git"))) {
+    const rel = inProduct ? relative(real(ctx.cwd), target) : "";
+    if (chat && (!inProduct || rel.split(/[\\/]/).some((part) => part.toLowerCase() === ".git"))) {
       return deny("对话只允许读取仓库内的普通项目文件");
     }
     if (!inProduct && (writes || !config.readable.some((root) => within(target, root)))) {
       return deny(`${event.toolName} 越出产品目录 ${event.input.path}`);
     }
-    if (writes && relative(real(ctx.cwd), target).split(/[\\/]/).some((part) => part.toLowerCase() === ".git")) {
+    if (writes && rel.split(/[\\/]/).some((part) => part.toLowerCase() === ".git")) {
       return deny(`不能修改 Git 数据 ${event.input.path}`);
+    }
+    if (!chat && config.isolate_workflows && inProduct && isWorkflowControl(rel) && !allowedFiles.has(normRel(rel))) {
+      return deny(`隔离限制：禁止读取工作流控制文件 ${event.input.path}`);
     }
     event.input.path = path;
   });

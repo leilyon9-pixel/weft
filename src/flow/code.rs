@@ -61,6 +61,32 @@ impl Code<'_> {
     }
 }
 
+/// Exports a stored Git tree into a clean standalone directory without touching
+/// the repository's worktree or index.
+pub fn export_tree(repo: &Path, tree: &str, dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    let index = tempfile::NamedTempFile::new()?;
+    let index_path = index.into_temp_path();
+    let _ = std::fs::remove_file(&index_path);
+    let mut read = command("git");
+    read.current_dir(repo)
+        .env("GIT_INDEX_FILE", &*index_path)
+        .args(["read-tree", tree]);
+    git_output(&mut read)?;
+    let prefix = format!(
+        "{}{}",
+        std::path::absolute(dest)?.display(),
+        std::path::MAIN_SEPARATOR
+    );
+    let mut checkout = command("git");
+    checkout
+        .current_dir(repo)
+        .env("GIT_INDEX_FILE", &*index_path)
+        .args(["checkout-index", "-a", "-f", &format!("--prefix={prefix}")]);
+    git_output(&mut checkout)?;
+    Ok(())
+}
+
 /// Identifies content, so a later run can tell whether an input changed.
 pub fn fingerprint(content: &[u8]) -> Result<String> {
     let mut child = command("git")

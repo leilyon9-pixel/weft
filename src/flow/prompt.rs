@@ -6,9 +6,19 @@ use super::{
     store::{Input, Step},
 };
 use anyhow::{Context, Result};
+use serde::Serialize;
 use std::{fmt::Write, fs, path::Path};
 
 const CONTENT_LIMIT: usize = 30_000;
+
+/// The three isolated layers sent to an agent node.
+#[derive(Clone, Debug, Serialize)]
+pub struct PromptLayers {
+    pub system: String,
+    pub role: String,
+    pub bindings: String,
+    pub task: String,
+}
 
 pub fn system(node: &Node) -> String {
     let mut text = format!(
@@ -50,6 +60,97 @@ pub fn short_fingerprint(fp: &str) -> &str {
     &fp[..fp.len().min(8)]
 }
 
+/// Assembles the three isolated prompt layers for a concrete step execution.
+pub fn layers(
+    workflow: &Workflow,
+    node: &Node,
+    product: &Path,
+    inputs: &[Input],
+    steps: &[Step],
+    notices: &[String],
+) -> Result<PromptLayers> {
+    let role = workflow.instructions(node)?.to_owned();
+    let mut bindings = String::new();
+    bindings.push_str("\n# 输入\n");
+    for input in inputs.iter().filter(|i| !i.feedback) {
+        let from = source_label(input, steps);
+        let fp = short_fingerprint(&input.fingerprint);
+        append_input(&mut bindings, "input", &input.name, &from, fp, &input.path)?;
+    }
+    if !node.files.is_empty() {
+        bindings.push_str("\n# 产品文件\n");
+        for name in &node.files {
+            append_file(&mut bindings, name, &product.join(name))?;
+        }
+    }
+    if !notices.is_empty() {
+        let _ = writeln!(bindings, "\n# 这次为什么重做\n\n{}", notices.join("\n"));
+        for input in inputs.iter().filter(|i| i.feedback) {
+            let from = source_label(input, steps);
+            let fp = short_fingerprint(&input.fingerprint);
+            append_input(
+                &mut bindings,
+                "feedback",
+                &input.name,
+                &from,
+                fp,
+                &input.path,
+            )?;
+        }
+    }
+    let task = format!("{role}{bindings}");
+    Ok(PromptLayers {
+        system: system(node),
+        role,
+        bindings,
+        task,
+    })
+}
+
+/// Previews the layered prompt directly from a workflow definition without a run.
+pub fn preview_definition(
+    workflow: &Workflow,
+    node: &Node,
+    product: Option<&Path>,
+) -> Result<PromptLayers> {
+    let role = workflow.instructions(node)?.to_owned();
+    let mut bindings = String::new();
+    bindings.push_str("\n# 输入\n");
+    if node.reads.is_empty() {
+        bindings.push_str("\n（无上游输入）\n");
+    } else {
+        for name in &node.reads {
+            let _ = writeln!(
+                bindings,
+                "\n<input name=\"{name}\" status=\"未运行（待上游交接）\" />"
+            );
+        }
+    }
+    if !node.files.is_empty() {
+        bindings.push_str("\n# 产品文件\n");
+        for name in &node.files {
+            match product {
+                Some(dir) if dir.join(name).exists() => {
+                    append_file(&mut bindings, name, &dir.join(name))?;
+                }
+                _ => {
+                    let _ = writeln!(
+                        bindings,
+                        "\n<file name=\"{name}\" status=\"将在运行开始时从产品仓库读取\" />"
+                    );
+                }
+            }
+        }
+    }
+    let task = format!("{role}{bindings}");
+    Ok(PromptLayers {
+        system: system(node),
+        role,
+        bindings,
+        task,
+    })
+}
+
 /// `notices` say why this is not the node's first attempt.
 pub fn task(
     workflow: &Workflow,
@@ -59,31 +160,10 @@ pub fn task(
     steps: &[Step],
     notices: &[String],
 ) -> Result<String> {
-    let mut text = workflow.instructions(node)?;
-    text.push_str("\n# 输入\n");
-    for input in inputs.iter().filter(|i| !i.feedback) {
-        let from = source_label(input, steps);
-        let fp = short_fingerprint(&input.fingerprint);
-        input_material(&mut text, "input", &input.name, &from, fp, &input.path)?;
-    }
-    if !node.files.is_empty() {
-        text.push_str("\n# 产品文件\n");
-        for name in &node.files {
-            file_material(&mut text, name, &product.join(name))?;
-        }
-    }
-    if !notices.is_empty() {
-        let _ = writeln!(text, "\n# 这次为什么重做\n\n{}", notices.join("\n"));
-        for input in inputs.iter().filter(|i| i.feedback) {
-            let from = source_label(input, steps);
-            let fp = short_fingerprint(&input.fingerprint);
-            input_material(&mut text, "feedback", &input.name, &from, fp, &input.path)?;
-        }
-    }
-    Ok(text)
+    Ok(layers(workflow, node, product, inputs, steps, notices)?.task)
 }
 
-fn input_material(
+pub(super) fn append_input(
     text: &mut String,
     tag: &str,
     name: &str,
@@ -113,7 +193,7 @@ fn input_material(
     Ok(())
 }
 
-fn file_material(text: &mut String, name: &str, path: &Path) -> Result<()> {
+pub(super) fn append_file(text: &mut String, name: &str, path: &Path) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
     let content = String::from_utf8_lossy(&bytes);
     let _ = writeln!(text, "\n<file name=\"{name}\" path=\"{}\">", path.display());

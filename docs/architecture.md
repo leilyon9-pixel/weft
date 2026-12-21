@@ -34,9 +34,11 @@ flowchart LR
 
 ## 节点 Loop 与认证
 
-[认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检。[运行时适配](../src/runtime/mod.rs) 把 Claude、GPT 分别映射到 Pi 1.6.1 的 `anthropic`、`openai-codex`。Gemini 通过 [Google OAuth 适配](../src/runtime/gemini.rs) 检查 Antigravity CLI 登录，由 [Gemini 扩展](../assets/gemini.mjs) 在临时目录请求结构化动作。Pi 负责校验和执行工具。OAuth 准备就绪并不保证请求有剩余额度。
+[认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检，并向 CLI、流程预检与模型选择器暴露统一的能力矩阵（按提供方与调用路径标注文本、图片、工具、结构化交付、取消、用量事件的 `verified` / `declared` / `unsupported` / `untested` 状态）。[运行时适配](../src/runtime/mod.rs) 把 Claude、GPT 分别映射到 Pi 1.6.1 的 `anthropic`、`openai-codex`。Gemini 通过 [Google OAuth 适配](../src/runtime/gemini.rs) 检查 Antigravity CLI 登录，由 [Gemini 扩展](../assets/gemini.mjs) 在临时目录请求结构化动作。Pi 负责校验和执行工具。OAuth 准备就绪并不保证请求有剩余额度。
 
-[执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理 RPC、超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 启动独立 Pi 会话，等待 [Pi 扩展](../assets/weft-node.mjs) 确认实际模型与认证路径后才发送任务。扩展限制文件路径与工具，检查 Anthropic 额外用量响应头。工作流命令使用本机用户权限，运行前必须审阅命令及其输入。
+[执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理 RPC、超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 启动独立 Pi 会话，等待 [Pi 扩展](../assets/weft-node.mjs) 确认实际模型与认证路径后才发送任务。扩展限制文件路径与工具，只读节点与试跑默认拦截主动读取 `workflows/*/nodes/*` 控制文件并在 `denied` 中留痕，检查 Anthropic 额外用量响应头。工作流命令使用本机用户权限，运行前必须审阅命令及其输入。
+
+[提示词装配](../src/flow/prompt.rs) 将送入模型的上下文拆分为引擎约束（`system`）、角色正文与本次材料绑定三层，支持 `flow preview` 与桌面端无调用预览。[独立试跑](../src/flow/trial.rs) 支持通过 `flow export-case` 从步骤前 Git 树快照导出含产品快照、输入原件指纹与基准产出的可复验样例，并用 `flow try` 在临时隔离目录替换单一变量（`--body` / `--model`）对比验证，试跑强制禁写、禁用副作用命令且绝不改动原运行。
 
 每个 Agent 节点为纯单 Loop 执行（节点内编排留待未来白盒子流程方向）。节点级 `agent` 完整替代工作流默认配置。
 
