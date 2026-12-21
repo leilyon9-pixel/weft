@@ -94,6 +94,12 @@ pub struct Node {
     pub timeout_minutes: Option<u64>,
     pub on_fail: Option<OnFail>,
     agent: Option<Agent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bind: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub knowledge: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -257,6 +263,10 @@ impl Workflow {
             self.nodes.iter_mut().find(|n| n.id == id).unwrap().agent = Some(agent);
         }
         if let Some(text) = body {
+            ensure!(
+                self.node(id)?.role.is_none(),
+                "节点 {id} 引用了共享角色，不能从单条工作流直接覆盖公共角色正文；请修改角色并升级版本"
+            );
             self.bodies.insert(id.into(), text);
         }
         Ok(())
@@ -314,8 +324,111 @@ impl Workflow {
                 }
             }
         }
+        workflow.resolve_roles(dir)?;
         workflow.validate()?;
         Ok(workflow)
+    }
+
+    fn resolve_roles(&mut self, dir: &Path) -> Result<()> {
+        let roles_dir = super::role::find_roles_dir(dir);
+        for node in &mut self.nodes {
+            let Some(spec) = node.role.clone() else {
+                ensure!(
+                    node.bind.is_empty() && node.knowledge.is_empty(),
+                    "节点 {} 未使用 role 时不能声明 bind 或 knowledge",
+                    node.id
+                );
+                continue;
+            };
+            ensure!(
+                node.kind == Kind::Agent,
+                "节点 {}：只有 Agent 节点可以引用共享角色",
+                node.id
+            );
+            let (role_id, version) = super::role::parse_ref(&spec)?;
+            let Some(roles_dir) = &roles_dir else {
+                // Frozen run snapshots under runs/<id>/workflow/ already store
+                // the resolved body, reads, files and outputs.
+                if self.bodies.contains_key(&node.id) && !node.gives.is_empty() {
+                    continue;
+                }
+                bail!(
+                    "节点 {} 引用了角色 {}@{}，但找不到 roles/ 目录",
+                    node.id,
+                    role_id,
+                    version
+                );
+            };
+            let role = super::role::Role::load_version(roles_dir, role_id, version)?;
+            for (slot, def) in &role.inputs {
+                if def.required && !node.bind.contains_key(slot) {
+                    bail!(
+                        "节点 {} 引用角色 {}@{} 缺少必填输入绑定：{slot}（{}）",
+                        node.id,
+                        role_id,
+                        version,
+                        def.about
+                    );
+                }
+            }
+            for slot in node.bind.keys() {
+                ensure!(
+                    role.inputs.contains_key(slot),
+                    "节点 {} 绑定了角色 {}@{} 未声明的输入槽位：{slot}",
+                    node.id,
+                    role_id,
+                    version
+                );
+            }
+            for (slot, def) in &role.knowledge {
+                if def.required && !node.knowledge.contains_key(slot) {
+                    bail!(
+                        "节点 {} 引用角色 {}@{} 缺少必填知识绑定：{slot}（{}）",
+                        node.id,
+                        role_id,
+                        version,
+                        def.about
+                    );
+                }
+            }
+            for slot in node.knowledge.keys() {
+                ensure!(
+                    role.knowledge.contains_key(slot),
+                    "节点 {} 绑定了角色 {}@{} 未声明的知识槽位：{slot}",
+                    node.id,
+                    role_id,
+                    version
+                );
+            }
+            self.bodies.insert(node.id.clone(), role.body);
+            for slot in role.inputs.keys() {
+                if let Some(source) = node.bind.get(slot)
+                    && !node.reads.iter().any(|r| r == source)
+                {
+                    node.reads.push(source.clone());
+                }
+            }
+            for slot in role.knowledge.keys() {
+                if let Some(file) = node.knowledge.get(slot)
+                    && !node.files.iter().any(|f| f == file)
+                {
+                    node.files.push(file.clone());
+                }
+            }
+            if node.gives.is_empty() {
+                node.gives = role.gives;
+            }
+            if node.pass.is_empty() {
+                node.pass = role.pass;
+            }
+            if !node.writes && role.writes {
+                node.writes = true;
+            }
+            if node.commands.is_empty() && !role.commands.is_empty() {
+                node.commands = role.commands;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn validate(&self) -> Result<()> {

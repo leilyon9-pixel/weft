@@ -91,7 +91,7 @@ Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版�
 | `flow apply ID rerun` | 仅替换指定运行的有效定义并局部重跑，保留源文件和初始快照 |
 | `flow apply ID ignore` | 忽略提案，之后不可再应用 |
 
-`flow view DIR` 导出 `workflow`、`bodies` 和推导的 `edges`。`flow preview DIR NODE [--run RUN]` 展开预览实际送入模型的三层上下文（引擎约束、角色正文、输入绑定）且不调用模型。`flow export-case RUN NODE --out DIR` 从指定步骤导出含步骤前代码快照、输入原件指纹与基准产出的可复验样例目录；`flow try --case DIR [--body FILE] [--model PROVIDER/MODEL]` 在临时隔离目录单变量独立试跑并输出基准对比报告，强制禁写与禁用提交类副作用命令，不触碰原运行。`flow save FILE` 校验后保存至项目工作流目录，用 `--dir PATH` 指定原目录或共享目录。`flow edit DIR NODE` 支持 `--body FILE` 和 `--model PROVIDER/MODEL`。
+`flow workflows` 列出工程工作流；`flow roles` 列出 `roles/` 下的共享角色、版本及引用它的工作流；`flow extract-role DIR NODE --as ROLE_ID` 可从已有内嵌节点提取共享角色。`flow view DIR` 导出 `workflow`、`bodies` 和推导的 `edges`。`flow preview DIR NODE [--run RUN]` 展开预览实际送入模型的三层上下文（引擎约束、角色正文、输入绑定）且不调用模型。`flow export-case RUN NODE --out DIR` 从指定步骤导出含步骤前代码快照、输入原件指纹与基准产出的可复验样例目录；`flow try --case DIR [--body FILE] [--model PROVIDER/MODEL]` 在临时隔离目录单变量独立试跑并输出基准对比报告，强制禁写与禁用提交类副作用命令，不触碰原运行。`flow save FILE` 校验后保存至项目工作流目录，用 `--dir PATH` 指定原目录或共享目录。`flow edit DIR NODE` 支持 `--body FILE` 和 `--model PROVIDER/MODEL`。
 
 `flow messages SCOPE [--append FILE]` 读写本地历史，文件为 UTF-8 JSON。建图范围示例为 `{"scope":"architect","project":"."}`，节点范围示例为 `{"scope":"node","project":".","workflow":"workflows/weft-dev","node_id":"implement","run_id":1}`。省略 `run_id` 时单独保存。手动追加的记录不能用作可执行提案。
 

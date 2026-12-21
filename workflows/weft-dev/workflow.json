@@ -67,13 +67,17 @@
       "id": "review",
       "title": "验收",
       "kind": "agent",
-      "reads": ["run.requirement", "plan.plan", "approve.constraints", "implement.changes", "check.log"],
-      "files": ["AGENTS.md"],
-      "gives": {
-        "verdict": { "choices": ["pass", "fail"], "about": "是否通过" },
-        "report": "问题、依据、验了什么、没验到什么"
+      "role": "independent-review@1.0.0",
+      "bind": {
+        "requirement": "run.requirement",
+        "criteria": "plan.plan",
+        "constraints": "approve.constraints",
+        "diff": "implement.changes",
+        "test_log": "check.log"
       },
-      "pass": { "verdict": "pass" },
+      "knowledge": {
+        "guidelines": "AGENTS.md"
+      },
       "on_fail": { "goto": "implement", "max": 2, "send": ["review.report"] }
     },
     {

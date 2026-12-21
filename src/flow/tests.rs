@@ -340,6 +340,21 @@ fn weft_dev_edges_carry_bound_outputs() -> Result<()> {
 }
 
 #[test]
+fn repo_roles_are_shared_by_weft_dev_and_cli_check() -> Result<()> {
+    let roles = super::discover_roles(Path::new("."))?;
+    let review = roles
+        .iter()
+        .find(|r| r.id == "independent-review")
+        .context("缺少 independent-review 共享角色")?;
+    assert_eq!(review.version, "1.0.0");
+    assert!(review.used_by.iter().any(|u| u.workflow == "Weft 开发"));
+    assert!(review.used_by.iter().any(|u| u.workflow == "CLI 版本核对"));
+    let cli_check = Workflow::load(Path::new("workflows/cli-check"))?;
+    assert_eq!(cli_check.node("review")?.role.as_deref(), Some("independent-review@1.0.0"));
+    Ok(())
+}
+
+#[test]
 fn saving_a_stale_editor_cannot_overwrite_an_external_change() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let dir = folder.path();

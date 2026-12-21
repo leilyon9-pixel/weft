@@ -95,6 +95,62 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 .join("\n");
             Ok(Output::new(json!({"workflows":workflows}), text))
         }
+        Some("roles") => {
+            let [] = positionals(rest, "flow roles")?;
+            let entries = flow::discover_roles(project)?;
+            let text = if entries.is_empty() {
+                "当前工程还没有共享角色（roles/）".into()
+            } else {
+                entries
+                    .iter()
+                    .map(|r| {
+                        let used = if r.used_by.is_empty() {
+                            "未被引用".into()
+                        } else {
+                            r.used_by
+                                .iter()
+                                .map(|u| format!("{}#{} ({})", u.workflow, u.node, u.version))
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        };
+                        let archived = if r.archived_versions.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · 归档 {}", r.archived_versions.join("/"))
+                        };
+                        format!(
+                            "{}@{} · {} · 引用：{used}{archived}",
+                            r.id, r.version, r.title
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(Output::new(json!({"roles": entries}), text))
+        }
+        Some("extract-role") => {
+            let usage = "flow extract-role WORKFLOW NODE --as ROLE_ID [--version VER]";
+            let (positional, [role_id, version]) =
+                parse_command_args(rest, ["--as", "--version"])?;
+            let [workflow_dir, node_id] = exact(positional, usage)?;
+            let role_id = utf8(role_id.context("缺少 --as ROLE_ID")?)?;
+            let version = match version {
+                Some(v) => utf8(v)?,
+                None => "1.0.0",
+            };
+            let workflow = flow::Workflow::load(Path::new(workflow_dir))?;
+            let node = workflow.node(utf8(node_id)?)?;
+            let (role, dir) = flow::extract_from_node(&workflow, node, role_id, version, project)?;
+            Ok(Output::new(
+                json!({"role": role, "dir": dir}),
+                format!(
+                    "已提取共享角色 {}@{} → {}",
+                    role.id,
+                    role.version,
+                    dir.display()
+                ),
+            ))
+        }
         Some("edit") => {
             let (positional, [body, model]) = parse_command_args(rest, ["--body", "--model"])?;
             let [path, node] = exact(

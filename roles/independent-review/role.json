@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "id": "independent-review",
+  "version": "1.0.0",
+  "title": "独立验收",
+  "maintainer": "weft-team",
+  "summary": "只依据需求、验收依据、生效约束、代码差异和测试日志逐项核对，不读实现者自评。",
+  "inputs": {
+    "requirement": {
+      "about": "本次任务的原始需求",
+      "required": true
+    },
+    "criteria": {
+      "about": "验收依据（如方案任务清单或规格核对标准）",
+      "required": true
+    },
+    "constraints": {
+      "about": "人工确认时生效的补充约束（无人工确认环节时为空）",
+      "required": false
+    },
+    "diff": {
+      "about": "相对运行起点的代码差异",
+      "required": true
+    },
+    "test_log": {
+      "about": "构建与自动化测试日志",
+      "required": true
+    }
+  },
+  "knowledge": {
+    "guidelines": {
+      "about": "本项目开发、验收与安全约束规范",
+      "required": true
+    }
+  },
+  "gives": {
+    "verdict": {
+      "choices": ["pass", "fail"],
+      "about": "是否通过"
+    },
+    "report": "逐项核对结论：问题、证据位置、已核实项与未核实项"
+  },
+  "pass": {
+    "verdict": "pass"
+  },
+  "writes": false,
+  "commands": []
+}

@@ -27,7 +27,7 @@
 - **自举流程修正**：[workflows/weft-dev/workflow.json](../workflows/weft-dev/workflow.json) 中 `implement` 与 `review` 均显式读取 `approve.constraints`，消除审批补充要求漏传验收的风险。
 - **验收结果**：发布构建 0 warning，59/59 离线测试全部通过（含新增约束透传、备注隔离与新旧尝试指纹对比测试）。
 
-### 阶段 2：单节点独立试跑、隔离边界与能力矩阵（路线图顺序 2）— 已完成
+### 阶段 2：单节点独立试跑、隔离边界与能力矩阵（路线图顺序 2）— 已完成（`d23e01e`）
 - **隔离边界加固**：在 [assets/weft-node.mjs](../assets/weft-node.mjs) 与 [src/flow/agent.rs](../src/flow/agent.rs) 区分产品源码与工作流控制文件，只读节点与试跑默认拦截主动读取 `workflows/*/nodes/*` 控制文件并在 `denied` 中留痕。
 - **分层上下文与预览（`flow preview`）**：[src/flow/prompt.rs](../src/flow/prompt.rs) 拆分 `system` / 角色正文 / 输入绑定三层，CLI `flow preview WORKFLOW NODE [--run RUN]` 与桌面「定义与产出」页签「预览发送上下文」按钮可直接查看实际送入内容（不调模型）。
 - **运行时能力矩阵（工作线 A）**：[src/runtime/mod.rs](../src/runtime/mod.rs) 与 [src/auth.rs](../src/auth.rs) 按提供方与调用路径诚实标注文本、图片、工具、结构化交付、取消、用量事件四态（`verified` / `declared` / `unsupported` / `untested`），由 `auth status`、`flow check` 与桌面模型选择器共用。
@@ -36,11 +36,13 @@
   - `flow try --case DIR [--body FILE] [--model PROVIDER/MODEL]`：校验全部输入原件指纹后，在隔离临时目录还原快照并单变量试跑，强制禁写、屏蔽提交/发布类副作用命令、强制隔离工作流控制文件，绝不改动原运行分支、工作副本与数据库，输出含 `failure_layer` 与 `comparison` 的结构化对比报告。
 - **验收结果**：发布构建 0 warning，62/62 离线测试全部通过（新增金丝雀隔离拦截测试与完整导出→改方法试跑→越权拦截→故障分层→指纹篡改拒跑端到端测试）。
 
-### 阶段 3：角色与流程解耦（路线图顺序 3）— 下一阶段
-- 建立仓库级共享角色目录 `roles/<role-id>/`（`role.json` + `role.md` + 版本号 + 抽象输入槽位 + 知识/工具声明），支持 `flow roles` 与 `flow extract-role`。
-- `Node` 支持可选 `role: "<id>@<ver>"`、`bind` 与 `knowledge`（Git 文档版本指纹绑定），完全向下兼容现有内嵌节点格式。
-- 提取「独立验收」角色并接入第二条工作流（不同输入来源与失败策略），验证单流程升级/回退及缺必填槽位拦截。
+### 阶段 3：角色与流程解耦（路线图顺序 3）— 已完成
+- **共享角色仓库与多版本解析（[src/flow/role.rs](../src/flow/role.rs)）**：建立 `<repo>/roles/<role-id>/`（`role.json` + `role.md` + 归档 `versions/<ver>/`），支持按 `<id>@<ver>` 固定版本引用与独立升级/回退。
+- **槽位绑定与知识指纹（[src/flow/definition.rs](../src/flow/definition.rs) & [src/flow/prompt.rs](../src/flow/prompt.rs)）**：`Node` 新增可选 `role`、`bind`、`knowledge`（完全兼容旧内嵌节点）；校验必填/未知槽位，缺必填输入槽位直接拒跑；`<input>` 携带 `slot` 属性，`<file>` 携带 `knowledge` 与内容指纹；运行开始时冻结解析结果，禁止从单条工作流直接覆盖公共角色正文。
+- **双流程共用「独立验收」落地**：建立 [roles/independent-review/role.json](../roles/independent-review/role.json)（`1.0.0`），将 [workflows/weft-dev/workflow.json](../workflows/weft-dev/workflow.json) 的 `review` 节点切换为共享角色引用（移除重复 `nodes/review.md`），并新增第二条工作流 [workflows/cli-check/workflow.json](../workflows/cli-check/workflow.json)（用 `spec.criteria` 绑定 `criteria`、不绑可选 `constraints`、未通过时停下等待处理）。
+- **CLI 与 UI**：新增 `flow roles`（列出角色与引用反查）与 `flow extract-role`；桌面检查器展示共享角色引用、输入与知识绑定，并将公共角色正文标为只读。
+- **验收结果**：发布构建 0 warning，64/64 离线测试全部通过（新增仓库双流程角色反查单测与跨流程复用、单流程升级/旧版保持、缺必填槽位拦截、提取角色端到端测试）。
 
-### 阶段 4：多模态交接与真实场景落地（路线图顺序 4）— 待开始
+### 阶段 4：多模态交接与真实场景落地（路线图顺序 4）— 下一阶段
 - 统一文本/JSON/文件/图片/视频交接资产模型（原件、MIME、大小、指纹、派生与时间码），命令和工具直接登记具名文件。
 - 按能力矩阵诚实处理图片与录屏（先走通界面截图 PNG 交接与指纹一致校验，再扩展至录屏抽帧与时间码定位），能力不足时明确报错或标明未验证。

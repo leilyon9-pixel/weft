@@ -402,8 +402,31 @@ impl App {
             ui.weak(format!("思考强度 · {}", agent.effort));
             preview = button(ui, "预览发送上下文", ButtonKind::Ghost).clicked();
         }
+        if let Some(role) = &node.role {
+            ui.label(title(t, format!("共享角色 · {role}"), 12.));
+            if !node.bind.is_empty() {
+                let pairs: Vec<_> = node
+                    .bind
+                    .iter()
+                    .map(|(slot, src)| format!("{slot} ← {src}"))
+                    .collect();
+                ui.weak(format!("输入绑定：{}", pairs.join(" · ")));
+            }
+            if !node.knowledge.is_empty() {
+                let pairs: Vec<_> = node
+                    .knowledge
+                    .iter()
+                    .map(|(slot, file)| format!("{slot} ← {file}"))
+                    .collect();
+                ui.weak(format!("知识来源：{}", pairs.join(" · ")));
+            }
+        }
         if frozen {
-            ui.label(title(t, format!("nodes/{id}.md"), 12.));
+            let heading = match &node.role {
+                Some(role) => format!("角色正文（{role}）"),
+                None => format!("nodes/{id}.md"),
+            };
+            ui.label(title(t, heading, 12.));
             prose_block(ui, &id, body);
         } else {
             let draft = self.work.edits.entry(key.clone()).or_insert_with(|| Draft {
@@ -416,13 +439,19 @@ impl App {
                 ui.label(title(t, "订阅模型", 12.));
                 self.model_lists.editor(ui, &mut draft.model);
             }
-            ui.label(title(t, format!("nodes/{id}.md"), 12.));
-            ui.add(
-                egui::TextEdit::multiline(&mut draft.body)
-                    .id_salt(("body", &key))
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(7),
-            );
+            if let Some(role) = &node.role {
+                ui.label(title(t, format!("共享角色正文 · {role}（只读）"), 12.));
+                prose_block(ui, &id, body);
+                ui.weak("公共角色方法在 roles/ 目录中版本化维护，此处仅可切换当前流程使用的模型。");
+            } else {
+                ui.label(title(t, format!("nodes/{id}.md"), 12.));
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.body)
+                        .id_salt(("body", &key))
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(7),
+                );
+            }
             let conflict = draft.original_body != *body || draft.original_model != model;
             let changed = draft.body != *body || draft.model != model;
             ui.horizontal_wrapped(|ui| {
@@ -506,8 +535,10 @@ impl App {
                     original.bodies = view.bodies.clone();
                     let mut updated = original.clone();
                     let draft = &self.work.edits[&key];
+                    let body_update = (node.role.is_none() && draft.body != *body)
+                        .then(|| draft.body.clone());
                     let next = (draft.model != model).then_some(draft.model.as_str());
-                    updated.edit_node(&id, Some(draft.body.clone()), next)?;
+                    updated.edit_node(&id, body_update, next)?;
                     updated.save_checked(&path, Some(&original))?;
                     self.work.edits.remove(&key);
                 }

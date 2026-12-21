@@ -33,6 +33,9 @@ const HELP: &str = "Weft 命令行
   flow apply MESSAGE_ID workflow|rerun|ignore
                                  保存提案、仅本次应用并重跑或忽略
   flow workflows                   列出当前工程的工作流
+  flow roles                       列出共享角色、版本及引用它的工作流
+  flow extract-role WORKFLOW NODE --as ROLE_ID [--version VER]
+                                 从已有节点提取共享角色定义到 roles/<ROLE_ID>/
   flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL]
                                  修改节点正文或订阅模型
   flow view WORKFLOW               导出定义、正文与推导边

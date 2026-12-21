@@ -2,6 +2,7 @@
 //! history and no rules from outside the workflow.
 
 use super::{
+    code::fingerprint,
     definition::{CONSTRAINTS, Node, Workflow},
     store::{Input, Step},
 };
@@ -75,12 +76,22 @@ pub fn layers(
     for input in inputs.iter().filter(|i| !i.feedback) {
         let from = source_label(input, steps);
         let fp = short_fingerprint(&input.fingerprint);
-        append_input(&mut bindings, "input", &input.name, &from, fp, &input.path)?;
+        let slot = slot_for_input(node, &input.name);
+        append_input_slot(
+            &mut bindings,
+            "input",
+            slot,
+            &input.name,
+            &from,
+            fp,
+            &input.path,
+        )?;
     }
     if !node.files.is_empty() {
-        bindings.push_str("\n# 产品文件\n");
+        bindings.push_str("\n# 产品文件与知识来源\n");
         for name in &node.files {
-            append_file(&mut bindings, name, &product.join(name))?;
+            let slot = slot_for_knowledge(node, name);
+            append_file_slot(&mut bindings, slot, name, &product.join(name))?;
         }
     }
     if !notices.is_empty() {
@@ -120,23 +131,30 @@ pub fn preview_definition(
         bindings.push_str("\n（无上游输入）\n");
     } else {
         for name in &node.reads {
+            let slot_attr = slot_for_input(node, name)
+                .map(|s| format!(" slot=\"{s}\""))
+                .unwrap_or_default();
             let _ = writeln!(
                 bindings,
-                "\n<input name=\"{name}\" status=\"未运行（待上游交接）\" />"
+                "\n<input{slot_attr} name=\"{name}\" status=\"未运行（待上游交接）\" />"
             );
         }
     }
     if !node.files.is_empty() {
-        bindings.push_str("\n# 产品文件\n");
+        bindings.push_str("\n# 产品文件与知识来源\n");
         for name in &node.files {
+            let slot = slot_for_knowledge(node, name);
             match product {
                 Some(dir) if dir.join(name).exists() => {
-                    append_file(&mut bindings, name, &dir.join(name))?;
+                    append_file_slot(&mut bindings, slot, name, &dir.join(name))?;
                 }
                 _ => {
+                    let slot_attr = slot
+                        .map(|s| format!(" knowledge=\"{s}\""))
+                        .unwrap_or_default();
                     let _ = writeln!(
                         bindings,
-                        "\n<file name=\"{name}\" status=\"将在运行开始时从产品仓库读取\" />"
+                        "\n<file{slot_attr} name=\"{name}\" status=\"将在运行开始时从产品仓库读取\" />"
                     );
                 }
             }
@@ -163,6 +181,20 @@ pub fn task(
     Ok(layers(workflow, node, product, inputs, steps, notices)?.task)
 }
 
+fn slot_for_input<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
+    node.bind
+        .iter()
+        .find(|(_, source)| source.as_str() == name)
+        .map(|(slot, _)| slot.as_str())
+}
+
+fn slot_for_knowledge<'a>(node: &'a Node, file: &str) -> Option<&'a str> {
+    node.knowledge
+        .iter()
+        .find(|(_, path)| path.as_str() == file)
+        .map(|(slot, _)| slot.as_str())
+}
+
 pub(super) fn append_input(
     text: &mut String,
     tag: &str,
@@ -171,11 +203,24 @@ pub(super) fn append_input(
     fingerprint: &str,
     path: &Path,
 ) -> Result<()> {
+    append_input_slot(text, tag, None, name, from, fingerprint, path)
+}
+
+fn append_input_slot(
+    text: &mut String,
+    tag: &str,
+    slot: Option<&str>,
+    name: &str,
+    from: &str,
+    fingerprint: &str,
+    path: &Path,
+) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
     let content = String::from_utf8_lossy(&bytes);
+    let slot_attr = slot.map(|s| format!(" slot=\"{s}\"")).unwrap_or_default();
     let _ = writeln!(
         text,
-        "\n<{tag} name=\"{name}\" from=\"{from}\" fingerprint=\"{fingerprint}\" path=\"{}\">",
+        "\n<{tag}{slot_attr} name=\"{name}\" from=\"{from}\" fingerprint=\"{fingerprint}\" path=\"{}\">",
         path.display()
     );
     let content = content.trim_end();
@@ -194,9 +239,32 @@ pub(super) fn append_input(
 }
 
 pub(super) fn append_file(text: &mut String, name: &str, path: &Path) -> Result<()> {
+    append_file_slot(text, None, name, path)
+}
+
+fn append_file_slot(
+    text: &mut String,
+    slot: Option<&str>,
+    name: &str,
+    path: &Path,
+) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
+    let fp = fingerprint(&bytes).unwrap_or_default();
+    let short_fp = short_fingerprint(&fp);
     let content = String::from_utf8_lossy(&bytes);
-    let _ = writeln!(text, "\n<file name=\"{name}\" path=\"{}\">", path.display());
+    let slot_attr = slot
+        .map(|s| format!(" knowledge=\"{s}\""))
+        .unwrap_or_default();
+    let fp_attr = if short_fp.is_empty() {
+        String::new()
+    } else {
+        format!(" fingerprint=\"{short_fp}\"")
+    };
+    let _ = writeln!(
+        text,
+        "\n<file{slot_attr} name=\"{name}\"{fp_attr} path=\"{}\">",
+        path.display()
+    );
     let content = content.trim_end();
     let tail = tail(content, CONTENT_LIMIT);
     if tail.len() < content.len() {

@@ -13,7 +13,7 @@ Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标
 
 ## 定义与调度
 
-[定义层](../src/flow/definition.rs) 发现 `<repo>/workflows/*/workflow.json`，也可以加载外部目录。`workflow.json` 声明命令、执行条件和节点，`nodes/<id>.md` 描述任务。`WorkflowView` 暴露定义、正文和推导边（每条 `Edge` 携带 `items` 标明实际交接的具名材料）。保存先完整校验，在同一父目录暂存，持锁发布。编辑器检验旧版本以避免覆盖并发修改。
+[定义层](../src/flow/definition.rs) 发现 `<repo>/workflows/*/workflow.json`，也可以加载外部目录。[角色模块](../src/flow/role.rs) 发现 `<repo>/roles/<id>/`（含 `role.json`、`role.md` 及归档 `versions/<ver>/`）。节点可通过 `role: "<id>@<ver>"` 引用共享角色，并用 `bind` 映射抽象输入槽位、用 `knowledge` 映射本项目规范文档（未设置 `role` 的旧格式内嵌节点保持完全兼容）。运行开始时将角色引用解析并冻结为当次有效快照，沿用同一套调度器。`WorkflowView` 暴露定义、正文和推导边（每条 `Edge` 携带 `items` 标明实际交接的具名材料）。保存先完整校验，在同一父目录暂存，持锁发布。编辑器检验旧版本以避免覆盖并发修改，并禁止从单条工作流直接覆盖公共角色正文。
 
 [调度器](../src/flow.rs) 从 `reads` 推导拓扑顺序。`run.requirement` 是本次需求，`节点ID.产出名` 是上游材料。Agent 用 `deliver` 提交 `gives`，有写权限时另产出代码差异；Command 执行指定参数列表并记录日志；Human 节点分离产出 `constraints`（通过时生效的补充约束，写入并传给下游实现与验收）和 `comment`（普通备注或打回意见，打回时带回上游，不参与验收判定）。输入装配（[prompt.rs](../src/flow/prompt.rs)）和 `flow show` 均保留来源尝试（如 `approve#1`、`implement#2`）与 40 位内容指纹。失败时 `on_fail` 指定回到哪个节点、允许次数和要带回的材料。
 

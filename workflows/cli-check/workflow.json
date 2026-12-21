@@ -1,0 +1,67 @@
+{
+  "format": 1,
+  "name": "CLI 版本核对",
+  "agent": {
+    "executor": "pi",
+    "model": "anthropic/claude-opus-5-5",
+    "effort": "medium"
+  },
+  "env": { "CARGO_TARGET_DIR": "{cache}/target" },
+  "commands": {
+    "build": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1"],
+    "test": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1", "-Test"]
+  },
+  "requires": [
+    {
+      "name": "Rust 工具链",
+      "run": ["powershell", "-NoProfile", "-Command", "if (!(Test-Path ~/.cargo/bin/cargo.exe)) { exit 1 }"],
+      "fix": "安装 Rust 的 Windows 工具链"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "spec",
+      "title": "核对标准",
+      "kind": "agent",
+      "reads": ["run.requirement"],
+      "files": ["AGENTS.md", "README.md"],
+      "gives": {
+        "criteria": "按需求整理的可验证 CLI 行为与版本核对清单"
+      }
+    },
+    {
+      "id": "implement",
+      "title": "调整 CLI",
+      "kind": "agent",
+      "reads": ["run.requirement", "spec.criteria"],
+      "files": ["AGENTS.md"],
+      "writes": true,
+      "commands": ["build", "test"],
+      "gives": {
+        "summary": "改了什么、验证了什么"
+      }
+    },
+    {
+      "id": "check",
+      "title": "构建与测试",
+      "kind": "command",
+      "reads": ["implement.changes"],
+      "run": ["build", "test"]
+    },
+    {
+      "id": "review",
+      "title": "独立验收",
+      "kind": "agent",
+      "role": "independent-review@1.0.0",
+      "bind": {
+        "requirement": "run.requirement",
+        "criteria": "spec.criteria",
+        "diff": "implement.changes",
+        "test_log": "check.log"
+      },
+      "knowledge": {
+        "guidelines": "AGENTS.md"
+      }
+    }
+  ]
+}

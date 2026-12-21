@@ -29,6 +29,7 @@ pub use chat::{Applied, Apply, preview};
 mod code;
 mod definition;
 mod prompt;
+mod role;
 mod store;
 mod trial;
 #[cfg(test)]
@@ -40,6 +41,7 @@ use store::{Finish, NewStep, Store};
 
 pub use definition::{Edge, Kind, Node, Workflow, WorkflowEntry, WorkflowView, discover};
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
+pub use role::{Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node};
 pub use store::{
     Conversation, Input, Message, Output, Run, RunStatus, SavedMessage, Speaker, Step, StepEvent,
     StepStatus, Trigger, Wait,

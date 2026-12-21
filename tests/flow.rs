@@ -1838,3 +1838,189 @@ fn readonly_node_isolation_blocks_other_node_prompts_and_canary_markers() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn shared_roles_support_cross_workflow_reuse_independent_upgrades_and_missing_slot_checks() -> Result<()> {
+    let lab = Lab::new(json!([
+        {"id":"plan","title":"方案","kind":"agent","reads":["run.requirement"],"gives":{"plan":"方案"}}
+    ]))?;
+    // Seed project guidelines file in product repo.
+    write(&lab.path("product/GUIDE.md"), "PROJECT_GUIDE_V1: keep tests green\n")?;
+    git(&lab.path("product"), &["add", "-A"])?;
+    git(
+        &lab.path("product"),
+        &[
+            "-c",
+            "user.name=Weft",
+            "-c",
+            "user.email=weft@localhost",
+            "commit",
+            "-m",
+            "add guide",
+        ],
+    )?;
+
+    // Create shared role independent-review@1.0.0 under product/roles/.
+    let role_v1 = json!({
+        "format": 1,
+        "id": "independent-review",
+        "version": "1.0.0",
+        "title": "独立验收",
+        "maintainer": "qa-team",
+        "summary": "共享验收角色",
+        "inputs": {
+            "requirement": {"about": "需求", "required": true},
+            "criteria": {"about": "验收依据", "required": true},
+            "constraints": {"about": "可选约束", "required": false},
+            "diff": {"about": "代码差异", "required": true},
+            "test_log": {"about": "测试日志", "required": true}
+        },
+        "knowledge": {
+            "guidelines": {"about": "项目规范", "required": true}
+        },
+        "gives": {
+            "verdict": {"choices": ["pass", "fail"], "about": "是否通过"},
+            "report": "验收报告"
+        },
+        "pass": {"verdict": "pass"},
+        "writes": false,
+        "commands": []
+    });
+    let role_dir = lab.path("product/roles/independent-review");
+    write(&role_dir.join("role.json"), &serde_json::to_string_pretty(&role_v1)?)?;
+    write(&role_dir.join("role.md"), "REVIEW_V1_0_METHOD：依据槽位核对。")?;
+
+    // Helper to create a workflow in product/workflows/<name> using the shared role.
+    let make_flow = |dir_name: &str, name: &str, role_ref: &str, criteria_node: &str, criteria_out: &str| -> Result<PathBuf> {
+        let dir = lab.path(&format!("product/workflows/{dir_name}"));
+        let manifest = json!({
+            "format": 1,
+            "name": name,
+            "agent": {"executor": "pi", "model": "local/fake", "effort": "off"},
+            "commands": {"has-hello": ["powershell", "-NoProfile", "-Command", "exit 0"]},
+            "nodes": [
+                {"id": criteria_node, "title": "依据", "kind": "agent", "reads": ["run.requirement"],
+                 "gives": {criteria_out: "依据正文"}},
+                {"id": "implement", "title": "实现", "kind": "agent",
+                 "reads": ["run.requirement", format!("{criteria_node}.{criteria_out}")],
+                 "writes": true, "gives": {"summary": "自评"}},
+                {"id": "check", "title": "检查", "kind": "command", "reads": ["implement.changes"], "run": ["has-hello"]},
+                {"id": "review", "title": "验收", "kind": "agent",
+                 "role": role_ref,
+                 "bind": {
+                     "requirement": "run.requirement",
+                     "criteria": format!("{criteria_node}.{criteria_out}"),
+                     "diff": "implement.changes",
+                     "test_log": "check.log"
+                 },
+                 "knowledge": {"guidelines": "GUIDE.md"}}
+            ]
+        });
+        write(&dir.join("workflow.json"), &serde_json::to_string_pretty(&manifest)?)?;
+        write(&dir.join(format!("nodes/{criteria_node}.md")), "产出依据")?;
+        write(&dir.join("nodes/implement.md"), "实现任务")?;
+        write(&dir.join("nodes/check.md"), "运行检查")?;
+        Ok(dir)
+    };
+
+    let flow_a = make_flow("flow-a", "开发流程", "independent-review@1.0.0", "plan", "plan")?;
+    let flow_b = make_flow("flow-b", "版本核对", "independent-review@1.0.0", "spec", "criteria")?;
+
+    // flow roles discovers the shared role and cross-references both workflows.
+    let roles_out = lab.project_flow(&["roles"], 0)?;
+    let roles = roles_out["roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 1);
+    assert_eq!(roles[0]["id"], "independent-review");
+    assert_eq!(roles[0]["used_by"].as_array().unwrap().len(), 2);
+
+    // Editing a shared role's body from a single workflow must be rejected.
+    let bad_body = lab.path("try-overwrite.md");
+    write(&bad_body, "试图覆盖公共角色")?;
+    let denied_edit = lab.project_flow(
+        &["edit", flow_a.to_str().unwrap(), "review", "--body", bad_body.to_str().unwrap()],
+        1,
+    )?;
+    assert!(denied_edit["error"].as_str().unwrap().contains("共享角色"));
+
+    // Missing required slot (drop test_log, leaving only self-report) fails check immediately.
+    let broken_dir = lab.path("product/workflows/broken");
+    let broken_manifest = json!({
+        "format": 1,
+        "name": "缺少日志",
+        "agent": {"executor": "pi", "model": "local/fake", "effort": "off"},
+        "nodes": [
+            {"id": "plan", "title": "方案", "kind": "agent", "reads": ["run.requirement"], "gives": {"plan": "方案"}},
+            {"id": "implement", "title": "实现", "kind": "agent", "reads": ["plan.plan"], "writes": true, "gives": {"summary": "自评全部通过"}},
+            {"id": "review", "title": "验收", "kind": "agent",
+             "role": "independent-review@1.0.0",
+             "bind": {"requirement": "run.requirement", "criteria": "plan.plan", "diff": "implement.changes"},
+             "knowledge": {"guidelines": "GUIDE.md"}}
+        ]
+    });
+    write(&broken_dir.join("workflow.json"), &serde_json::to_string_pretty(&broken_manifest)?)?;
+    write(&broken_dir.join("nodes/plan.md"), "方案")?;
+    write(&broken_dir.join("nodes/implement.md"), "实现")?;
+    let broken_check = lab.project_flow(&["check", broken_dir.to_str().unwrap()], 1)?;
+    assert!(broken_check["error"].as_str().unwrap().contains("缺少必填输入绑定：test_log"));
+
+    // Archive 1.0.0 and publish 1.1.0; upgrade ONLY flow-a to 1.1.0.
+    write(
+        &role_dir.join("versions/1.0.0/role.json"),
+        &serde_json::to_string_pretty(&role_v1)?,
+    )?;
+    write(&role_dir.join("versions/1.0.0/role.md"), "REVIEW_V1_0_METHOD：依据槽位核对。")?;
+    let mut role_v2 = role_v1.clone();
+    role_v2["version"] = json!("1.1.0");
+    write(&role_dir.join("role.json"), &serde_json::to_string_pretty(&role_v2)?)?;
+    write(&role_dir.join("role.md"), "REVIEW_V1_1_METHOD：新版严格核对。")?;
+
+    let mut manifest_a: Value = serde_json::from_slice(&fs::read(flow_a.join("workflow.json"))?)?;
+    manifest_a["nodes"][3]["role"] = json!("independent-review@1.1.0");
+    write(&flow_a.join("workflow.json"), &serde_json::to_string_pretty(&manifest_a)?)?;
+
+    // Run flow-a (upgraded to 1.1.0) and flow-b (pinned at 1.0.0).
+    let req_file = lab.path("requirement.md");
+    let run_a_before = lab.requests.lock().unwrap().len();
+    lab.script([
+        Reply::Call("deliver", json!({"plan": "计划A"})),
+        Reply::Call("write", json!({"path": "greeting.txt", "content": "hello\n"})),
+        Reply::Call("deliver", json!({"summary": "改好了"})),
+        Reply::Call("deliver", json!({"verdict": "pass", "report": "1.1.0 通过"})),
+    ]);
+    let out_a = lab.project_flow(
+        &["start", flow_a.to_str().unwrap(), "--product", lab.path("product").to_str().unwrap(), "--requirement", req_file.to_str().unwrap()],
+        0,
+    )?;
+    assert_eq!(out_a["run"]["status"], "完成");
+    let review_req_a = lab.requests.lock().unwrap().last().unwrap().to_string();
+    assert!(review_req_a.contains("REVIEW_V1_1_METHOD"));
+    assert!(review_req_a.contains("PROJECT_GUIDE_V1"));
+    assert!(review_req_a.contains("guidelines"));
+    assert!(review_req_a.contains("criteria"));
+    assert!(lab.requests.lock().unwrap().len() > run_a_before);
+
+    lab.script([
+        Reply::Call("deliver", json!({"criteria": "核对清单B"})),
+        Reply::Call("write", json!({"path": "greeting.txt", "content": "hello b\n"})),
+        Reply::Call("deliver", json!({"summary": "改好了B"})),
+        Reply::Call("deliver", json!({"verdict": "pass", "report": "1.0.0 通过"})),
+    ]);
+    let out_b = lab.project_flow(
+        &["start", flow_b.to_str().unwrap(), "--product", lab.path("product").to_str().unwrap(), "--requirement", req_file.to_str().unwrap()],
+        0,
+    )?;
+    assert_eq!(out_b["run"]["status"], "完成");
+    let review_req_b = lab.requests.lock().unwrap().last().unwrap().to_string();
+    assert!(review_req_b.contains("REVIEW_V1_0_METHOD"));
+    assert!(!review_req_b.contains("REVIEW_V1_1_METHOD"));
+
+    // Extract an embedded node from flow-a into a brand new shared role.
+    let extracted = lab.project_flow(
+        &["extract-role", flow_a.to_str().unwrap(), "implement", "--as", "code-implementer"],
+        0,
+    )?;
+    assert_eq!(extracted["role"]["id"], "code-implementer");
+    assert!(lab.path("product/roles/code-implementer/role.json").is_file());
+    assert!(lab.path("product/roles/code-implementer/role.md").is_file());
+    Ok(())
+}
