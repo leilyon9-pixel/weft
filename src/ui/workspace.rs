@@ -14,6 +14,7 @@ pub(super) struct Workspace {
     pub steps: Vec<Step>,
     pub inspect: timeline::Inspection,
     pub notes: std::collections::HashMap<i64, String>,
+    pub constraints: std::collections::HashMap<i64, String>,
     pub edits: std::collections::HashMap<(PathBuf, String), inspector::Draft>,
     pub collapsed: [bool; 3],
     pub version: Option<u64>,

@@ -867,7 +867,10 @@ fn workflow_roundtrip_validates_before_replacing_files() -> Result<()> {
     let mut view = lab.invoke(&["view", "workflow"], 0)?;
     assert_eq!(
         view["edges"],
-        json!([{"from":"implement","to":"check","back":false},{"from":"check","to":"implement","back":true}])
+        json!([
+            {"from":"implement","to":"check","back":false,"items":["summary","changes"]},
+            {"from":"check","to":"implement","back":true,"items":[]}
+        ])
     );
     view["bodies"]["implement"] = json!("新正文");
     let file = lab.path("view.json");
@@ -1163,6 +1166,7 @@ fn background_cli_keeps_running_without_a_desktop_handle() -> Result<()> {
         step: approved,
         pass: true,
         note: "测试审批".into(),
+        constraints: String::new(),
     })?;
     while !job.finished()? {
         thread::sleep(Duration::from_millis(80));
@@ -1496,5 +1500,129 @@ fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()>
     assert_eq!(history.len(), 2);
     assert_eq!(history[1].message.content, "请说明审批要求");
     assert!(db.runs()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn approval_constraints_reach_implement_and_review_while_notes_stay_informational() -> Result<()> {
+    let mut work = implement();
+    work["reads"] = json!(["run.requirement", "plan.text", "approve.constraints"]);
+    let lab = Lab::new(json!([
+        {"id":"plan","title":"方案","kind":"agent","reads":["run.requirement"],"gives":{"text":"方案"}},
+        {"id":"approve","title":"确认","kind":"human","reads":["plan.text"],
+         "on_fail":{"goto":"plan","max":2,"send":["plan.text","approve.comment"]}},
+        work,
+        {"id":"check","title":"检查","kind":"command","reads":["implement.changes"],"run":["has-hello"],
+         "on_fail":{"goto":"implement","max":1,"send":["check.log"]}},
+        {"id":"review","title":"验收","kind":"agent",
+         "reads":["run.requirement","plan.text","approve.constraints","implement.changes","check.log"],
+         "gives":{
+             "verdict":{"choices":["pass","fail"],"about":"是否通过"},
+             "report":"验收报告"
+         },
+         "pass":{"verdict":"pass"},
+         "on_fail":{"goto":"implement","max":2,"send":["review.report"]}}
+    ]))?;
+    let plan = |text: &str| Reply::Call("deliver", json!({"text": text}));
+    let greet = |text: &str| {
+        [
+            Reply::Call("write", json!({"path": "greeting.txt", "content": text})),
+            deliver(),
+        ]
+    };
+    let verdict = |v: &str, report: &str| Reply::Call("deliver", json!({"verdict": v, "report": report}));
+    let asked = |index: usize| lab.requests.lock().unwrap()[index].to_string();
+
+    // Run #1: approval passes with a binding constraint AND an informational note.
+    lab.script([plan("实现打招呼")]);
+    assert_eq!(lab.start(3)?["run"]["wait"], "确认");
+
+    // Rejecting with --constraints must be denied to keep constraints pass-only.
+    lab.invoke(
+        &[
+            "decide",
+            "1",
+            "reject",
+            "--note",
+            "重做",
+            "--constraints",
+            "不能带约束打回",
+        ],
+        1,
+    )?;
+
+    // Attempt 1 misses the constraint -> review fails -> attempt 2 fixes it -> review passes.
+    lab.script(greet("hello\n"));
+    lab.script([verdict("fail", "未满足约束：缺少旧参数行为")]);
+    lab.script(greet("hello --legacy\n"));
+    lab.script([verdict("pass", "已核对旧参数行为")]);
+    let run1 = lab.invoke(
+        &[
+            "decide",
+            "1",
+            "pass",
+            "--constraints",
+            "保留旧参数行为",
+            "--note",
+            "以后优化文案",
+        ],
+        0,
+    )?;
+    assert_eq!(run1["run"]["status"], "完成");
+
+    // Both implement (req 1, 4) and review (req 3, 6) receive constraints, NOT the informational note.
+    for index in [1, 3, 4, 6] {
+        let prompt = asked(index);
+        assert!(prompt.contains("保留旧参数行为"), "req {index} missing constraint");
+        assert!(prompt.contains("approve#1"), "req {index} missing source attempt");
+        assert!(!prompt.contains("以后优化文案"), "req {index} leaked informational note");
+    }
+
+    // Verify show output carries exact source attempts and distinct fingerprints across retries.
+    let review_show = lab.invoke(&["show", "1", "review"], 0)?;
+    let steps = review_show["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    fn changes_fp(step: &Value) -> &Value {
+        step["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "implement.changes")
+            .unwrap()
+    }
+    let c1 = changes_fp(&steps[0]);
+    let c2 = changes_fp(&steps[1]);
+    assert_eq!(c1["from"], "implement#1");
+    assert_eq!(c2["from"], "implement#2");
+    assert_ne!(c1["fingerprint"], c2["fingerprint"]);
+    assert_eq!(c1["fingerprint"].as_str().unwrap().len(), 40);
+
+    // Informational note is still preserved on the approve step's comment output.
+    let approve_show = lab.invoke(&["show", "1", "approve"], 0)?;
+    let approve_outputs = approve_show["steps"][0]["outputs"].as_array().unwrap();
+    assert!(
+        approve_outputs
+            .iter()
+            .any(|o| o["name"] == "comment" && o["text"] == "以后优化文案")
+    );
+    assert!(
+        approve_outputs
+            .iter()
+            .any(|o| o["name"] == "constraints" && o["text"] == "保留旧参数行为")
+    );
+
+    // Run #2: approval passes with ONLY an informational note and no binding constraints.
+    let before_run2 = lab.requests.lock().unwrap().len();
+    lab.script([plan("第二轮方案")]);
+    assert_eq!(lab.start(3)?["run"]["wait"], "确认");
+    lab.script(greet("hello\n"));
+    lab.script([verdict("pass", "无额外约束，按方案通过")]);
+    let run2 = lab.invoke(&["decide", "2", "pass", "--note", "以后优化文案"], 0)?;
+    assert_eq!(run2["run"]["status"], "完成");
+    for offset in [1, 3] {
+        let prompt = asked(before_run2 + offset);
+        assert!(prompt.contains("本次确认未追加额外约束"));
+        assert!(!prompt.contains("以后优化文案"));
+    }
     Ok(())
 }

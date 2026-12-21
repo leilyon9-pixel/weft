@@ -281,36 +281,66 @@ impl App {
         let mut action = None;
         if waiting {
             let note = self.work.notes.entry(step).or_default();
-            ui.label(title(theme(ui.ctx()), "审批材料", 13.));
+            let constraints = self.work.constraints.entry(step).or_default();
+            let t = theme(ui.ctx());
+            ui.label(title(t, "审批材料", 13.));
             for input in &info.inputs {
-                file_button(ui, &input.name, &input.path, &mut self.detail);
+                let from = weft::flow::source_label(input, &self.work.steps);
+                let label = format!("{} · {from}", input.name);
+                let hover = format!(
+                    "来源：{from}\n指纹：{}\n路径：{}",
+                    input.fingerprint,
+                    input.path.display()
+                );
+                file_button(ui, &label, &input.path, &hover, &mut self.detail);
             }
+            ui.label(title(t, "生效约束（仅通过时生效）", 12.));
+            ui.add(
+                egui::TextEdit::multiline(constraints)
+                    .id_salt(("approval_constraints", step))
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("可选：通过时追加的新要求，实现与验收都会收到并核对"),
+            );
+            ui.label(title(t, "备注 / 打回意见", 12.));
             ui.add(
                 egui::TextEdit::multiline(note)
                     .id_salt(("approval", step))
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
-                    .hint_text("审批意见，打回时必填"),
+                    .hint_text("通过时仅为普通备注（不参与验收判定）；打回时必填修改要求"),
             );
             ui.horizontal_wrapped(|ui| {
-                for (pass, text, kind) in [
-                    (true, "通过并继续", ButtonKind::Primary),
-                    (false, "打回", ButtonKind::Secondary),
-                ] {
-                    if ui
-                        .add_enabled_ui(idle && (pass || !note.trim().is_empty()), |ui| {
-                            button(ui, text, kind)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        action = Some(Action::Decide {
-                            run: id,
-                            step,
-                            pass,
-                            note: note.clone(),
-                        });
-                    }
+                let can_reject = idle && !note.trim().is_empty() && constraints.trim().is_empty();
+                if ui
+                    .add_enabled_ui(idle, |ui| button(ui, "通过并继续", ButtonKind::Primary))
+                    .inner
+                    .clicked()
+                {
+                    action = Some(Action::Decide {
+                        run: id,
+                        step,
+                        pass: true,
+                        note: note.clone(),
+                        constraints: constraints.clone(),
+                    });
+                }
+                let reject_btn = ui
+                    .add_enabled_ui(can_reject, |ui| button(ui, "打回", ButtonKind::Secondary))
+                    .inner;
+                let reject_btn = if !constraints.trim().is_empty() {
+                    reject_btn.on_disabled_hover_text("打回时请清空「生效约束」，将要求写入意见框")
+                } else {
+                    reject_btn.on_disabled_hover_text("打回时需填写修改意见")
+                };
+                if reject_btn.clicked() {
+                    action = Some(Action::Decide {
+                        run: id,
+                        step,
+                        pass: false,
+                        note: note.clone(),
+                        constraints: String::new(),
+                    });
                 }
             });
             ui.separator();
@@ -321,7 +351,12 @@ impl App {
                 "log" => "查看命令日志",
                 _ => continue,
             };
-            file_button(ui, label, &output.path, &mut self.detail);
+            let hover = format!(
+                "指纹：{}\n路径：{}",
+                output.fingerprint,
+                output.path.display()
+            );
+            file_button(ui, label, &output.path, &hover, &mut self.detail);
         }
         if let Some(s) = self.work.steps.iter().find(|s| s.id == step) {
             if !s.reason.is_empty() {
@@ -421,11 +456,28 @@ impl App {
             }
         }
         for input in &info.inputs {
-            file_button(ui, &input.name, &input.path, &mut self.detail);
+            let from = weft::flow::source_label(input, &self.work.steps);
+            let fp = weft::flow::short_fingerprint(&input.fingerprint);
+            let suffix = if input.feedback { " · 打回" } else { "" };
+            let label = format!("{} ← {from}{suffix}", input.name);
+            let hover = format!(
+                "来源：{from}{suffix}\n指纹：{}\n路径：{}",
+                input.fingerprint,
+                input.path.display()
+            );
+            file_button(ui, &label, &input.path, &hover, &mut self.detail);
+            ui.weak(format!("  {fp}"));
         }
         ui.label(title(t, "产出", 12.));
         for output in &info.outputs {
-            file_button(ui, &output.name, &output.path, &mut self.detail);
+            let fp = weft::flow::short_fingerprint(&output.fingerprint);
+            let label = format!("{} · {fp}", output.name);
+            let hover = format!(
+                "指纹：{}\n路径：{}",
+                output.fingerprint,
+                output.path.display()
+            );
+            file_button(ui, &label, &output.path, &hover, &mut self.detail);
         }
         if info.outputs.is_empty() {
             for name in node.gives.keys() {
@@ -438,7 +490,8 @@ impl App {
                 ui.weak("log · 命令日志");
             }
             if node.kind == Kind::Human {
-                ui.weak("comment · 审批意见");
+                ui.weak("constraints · 生效约束");
+                ui.weak("comment · 备注 / 打回意见");
             }
         }
         if let Some(back) = &node.on_fail {
@@ -547,9 +600,15 @@ pub(super) fn entry(ui: &mut Ui, t: &Theme, body: impl FnOnce(&mut Ui)) -> Pos2 
     .inner
 }
 
-fn file_button(ui: &mut Ui, label: &str, path: &Path, detail: &mut Option<(String, String)>) {
-    if tag(ui, None, &short(label, 26))
-        .on_hover_text(path.display().to_string())
+fn file_button(
+    ui: &mut Ui,
+    label: &str,
+    path: &Path,
+    hover: &str,
+    detail: &mut Option<(String, String)>,
+) {
+    if tag(ui, None, &short(label, 34))
+        .on_hover_text(hover)
         .clicked()
     {
         let text = std::fs::read(path)

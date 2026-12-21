@@ -11,6 +11,7 @@ pub const REQUIREMENT: &str = "run.requirement";
 pub const CHANGES: &str = "changes";
 pub const LOG: &str = "log";
 pub const COMMENT: &str = "comment";
+pub const CONSTRAINTS: &str = "constraints";
 const CACHE: &str = "cache";
 const EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -118,7 +119,10 @@ impl Node {
         match self.kind {
             Kind::Agent => {}
             Kind::Command => names.push(LOG),
-            Kind::Human => names.push(COMMENT),
+            Kind::Human => {
+                names.push(COMMENT);
+                names.push(CONSTRAINTS);
+            }
         }
         if self.writes {
             names.push(CHANGES);
@@ -158,11 +162,13 @@ pub struct WorkflowView {
     pub edges: Vec<Edge>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Edge {
     pub from: String,
     pub to: String,
     pub back: bool,
+    #[serde(default)]
+    pub items: Vec<String>,
 }
 
 impl WorkflowView {
@@ -302,10 +308,20 @@ impl Workflow {
         let mut edges = Vec::new();
         for node in &self.nodes {
             for source in self.sources(node) {
+                let mut items = Vec::new();
+                for name in &node.reads {
+                    if let Some((from, output)) = split_ref(name)
+                        && from == source
+                        && !items.iter().any(|existing| existing == output)
+                    {
+                        items.push(output.to_owned());
+                    }
+                }
                 edges.push(Edge {
                     from: source.into(),
                     to: node.id.clone(),
                     back: false,
+                    items,
                 });
             }
             if let Some(back) = &node.on_fail {
@@ -313,6 +329,7 @@ impl Workflow {
                     from: node.id.clone(),
                     to: back.goto.clone(),
                     back: true,
+                    items: back.send.clone(),
                 });
             }
         }

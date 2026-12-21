@@ -45,7 +45,7 @@
       "id": "implement",
       "title": "实现",
       "kind": "agent",
-      "reads": ["run.requirement", "plan.plan", "approve.comment"],
+      "reads": ["run.requirement", "plan.plan", "approve.constraints"],
       "files": ["AGENTS.md", "docs/architecture.md"],
       "writes": true,
       "commands": ["build", "test"],
@@ -67,7 +67,7 @@
       "id": "review",
       "title": "验收",
       "kind": "agent",
-      "reads": ["run.requirement", "plan.plan", "implement.changes", "check.log"],
+      "reads": ["run.requirement", "plan.plan", "approve.constraints", "implement.changes", "check.log"],
       "files": ["AGENTS.md"],
       "gives": {
         "verdict": { "choices": ["pass", "fail"], "about": "是否通过" },

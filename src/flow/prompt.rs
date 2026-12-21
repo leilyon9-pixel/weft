@@ -2,8 +2,8 @@
 //! history and no rules from outside the workflow.
 
 use super::{
-    definition::{Node, Workflow},
-    store::Input,
+    definition::{CONSTRAINTS, Node, Workflow},
+    store::{Input, Step},
 };
 use anyhow::{Context, Result};
 use std::{fmt::Write, fs, path::Path};
@@ -35,40 +35,67 @@ pub fn system(node: &Node) -> String {
     text
 }
 
+pub fn source_label(input: &Input, steps: &[Step]) -> String {
+    match input.from_step {
+        None => "run".into(),
+        Some(step_id) => steps
+            .iter()
+            .find(|s| s.id == step_id)
+            .map(|s| format!("{}#{}", s.node, s.attempt))
+            .unwrap_or_else(|| format!("step#{step_id}")),
+    }
+}
+
+pub fn short_fingerprint(fp: &str) -> &str {
+    &fp[..fp.len().min(8)]
+}
+
 /// `notices` say why this is not the node's first attempt.
 pub fn task(
     workflow: &Workflow,
     node: &Node,
     product: &Path,
     inputs: &[Input],
+    steps: &[Step],
     notices: &[String],
 ) -> Result<String> {
     let mut text = workflow.instructions(node)?;
     text.push_str("\n# 输入\n");
     for input in inputs.iter().filter(|i| !i.feedback) {
-        material(&mut text, "input", &input.name, &input.path)?;
+        let from = source_label(input, steps);
+        let fp = short_fingerprint(&input.fingerprint);
+        input_material(&mut text, "input", &input.name, &from, fp, &input.path)?;
     }
     if !node.files.is_empty() {
         text.push_str("\n# 产品文件\n");
         for name in &node.files {
-            material(&mut text, "file", name, &product.join(name))?;
+            file_material(&mut text, name, &product.join(name))?;
         }
     }
     if !notices.is_empty() {
         let _ = writeln!(text, "\n# 这次为什么重做\n\n{}", notices.join("\n"));
         for input in inputs.iter().filter(|i| i.feedback) {
-            material(&mut text, "feedback", &input.name, &input.path)?;
+            let from = source_label(input, steps);
+            let fp = short_fingerprint(&input.fingerprint);
+            input_material(&mut text, "feedback", &input.name, &from, fp, &input.path)?;
         }
     }
     Ok(text)
 }
 
-fn material(text: &mut String, tag: &str, name: &str, path: &Path) -> Result<()> {
+fn input_material(
+    text: &mut String,
+    tag: &str,
+    name: &str,
+    from: &str,
+    fingerprint: &str,
+    path: &Path,
+) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
     let content = String::from_utf8_lossy(&bytes);
     let _ = writeln!(
         text,
-        "\n<{tag} name=\"{name}\" path=\"{}\">",
+        "\n<{tag} name=\"{name}\" from=\"{from}\" fingerprint=\"{fingerprint}\" path=\"{}\">",
         path.display()
     );
     let content = content.trim_end();
@@ -76,8 +103,27 @@ fn material(text: &mut String, tag: &str, name: &str, path: &Path) -> Result<()>
     if tail.len() < content.len() {
         text.push_str("（太长，只放结尾。完整内容按 path 读取）\n");
     }
-    text.push_str(if tail.is_empty() { "（空）" } else { tail });
+    let empty_hint = if name.ends_with(&format!(".{CONSTRAINTS}")) {
+        "（本次确认未追加额外约束）"
+    } else {
+        "（空）"
+    };
+    text.push_str(if tail.is_empty() { empty_hint } else { tail });
     let _ = writeln!(text, "\n</{tag}>");
+    Ok(())
+}
+
+fn file_material(text: &mut String, name: &str, path: &Path) -> Result<()> {
+    let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
+    let content = String::from_utf8_lossy(&bytes);
+    let _ = writeln!(text, "\n<file name=\"{name}\" path=\"{}\">", path.display());
+    let content = content.trim_end();
+    let tail = tail(content, CONTENT_LIMIT);
+    if tail.len() < content.len() {
+        text.push_str("（太长，只放结尾。完整内容按 path 读取）\n");
+    }
+    text.push_str(if tail.is_empty() { "（空）" } else { tail });
+    let _ = writeln!(text, "\n</file>");
     Ok(())
 }
 

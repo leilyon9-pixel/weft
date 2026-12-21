@@ -310,6 +310,34 @@ fn failed_manifest_replacement_rolls_back_markdown() -> Result<()> {
 }
 
 #[test]
+fn weft_dev_edges_carry_bound_outputs() -> Result<()> {
+    let view = Workflow::load(Path::new("workflows/weft-dev"))?.view();
+    let find = |from: &str, to: &str, back: bool| {
+        view.edges
+            .iter()
+            .find(|e| e.from == from && e.to == to && e.back == back)
+            .map(|e| e.items.clone())
+    };
+    assert_eq!(
+        find("approve", "implement", false),
+        Some(vec!["constraints".into()])
+    );
+    assert_eq!(
+        find("approve", "review", false),
+        Some(vec!["constraints".into()])
+    );
+    assert_eq!(
+        find("implement", "commit", false),
+        Some(vec!["changes".into(), "commit_message".into()])
+    );
+    assert_eq!(
+        find("approve", "plan", true),
+        Some(vec!["plan.plan".into(), "approve.comment".into()])
+    );
+    Ok(())
+}
+
+#[test]
 fn saving_a_stale_editor_cannot_overwrite_an_external_change() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let dir = folder.path();

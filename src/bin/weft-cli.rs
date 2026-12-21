@@ -39,8 +39,8 @@ const HELP: &str = "Weft 命令行
   flow save FILE [--dir PATH]      保存 view 的 JSON，默认写入工程 workflows/<名称>
   flow messages SCOPE [--append FILE]  按会话查询或追加消息，参数均为 JSON 文件
   flow todo                        所有等你处理的事
-  flow decide RUN pass|reject [--note TEXT] [--step ID]
-                                 处理人工确认，然后继续运行
+  flow decide RUN pass|reject [--note TEXT] [--constraints TEXT] [--step ID]
+                                 处理人工确认（通过时可附生效约束，打回时必填 --note）
   flow resume RUN [--more N] [--allow-extra-usage]
                                  中断、停止或回边用完后继续
   flow stop RUN                    停止运行，之后可用 resume 继续

@@ -11,11 +11,18 @@ const MAX_ZOOM: f32 = 1.90;
 use weft::flow::{self, Step, WorkflowView};
 use std::collections::HashMap;
 const ROW: f32 = 86.;
+struct Link {
+    from: usize,
+    to: usize,
+    items: Vec<String>,
+}
+
 struct ReturnLink {
     from: usize,
     to: usize,
     used: u64,
     max: u64,
+    items: Vec<String>,
 }
 
 struct Card {
@@ -36,7 +43,7 @@ impl Card {
 
 pub(super) struct Canvas {
     cards: Vec<Card>,
-    links: Vec<(usize, usize)>,
+    links: Vec<Link>,
     returns: Vec<ReturnLink>,
     glide: Option<(usize, f64, Vec2, f32)>,
     clicked: bool,
@@ -137,9 +144,14 @@ impl Canvas {
                     to,
                     used: 0,
                     max,
+                    items: edge.items.clone(),
                 });
             } else {
-                canvas.links.push((from, to));
+                canvas.links.push(Link {
+                    from,
+                    to,
+                    items: edge.items.clone(),
+                });
             }
         }
         canvas.fit = true;
@@ -200,7 +212,7 @@ impl Canvas {
         let skips = self
             .links
             .iter()
-            .filter(|&&(a, b)| self.cards[b].origin.y - self.cards[a].origin.y > ROW)
+            .filter(|link| self.cards[link.to].origin.y - self.cards[link.from].origin.y > ROW)
             .count();
         if skips > 0 {
             r.min.x -= 22. + skips as f32 * 13.;
@@ -379,23 +391,41 @@ impl Canvas {
         let mut lane = 0;
         let z = self.zoom;
         let world = screen.iter().fold(Rect::NOTHING, |r, c| r.union(*c));
-        for &(src, dst) in &self.links {
+        for link in &self.links {
+            let (src, dst) = (link.from, link.to);
             let from = screen[src].center_bottom();
             let to = screen[dst].center_top();
             let dimmed = dim(src) || dim(dst);
+            let direct = selected.is_some_and(|i| i == src || i == dst);
             let color = if selected.is_some() && !dimmed {
                 t.accent
             } else {
                 t.branch
             };
             let p = faded(dimmed);
-            if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
+            let label_at = if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
                 let x = world.left() - (22. + 13. * lane as f32) * z;
                 let pad = (10. + (lane % 4) as f32 * 4.) * z;
                 lane += 1;
                 routed(&p, from, to, x, pad, color, z, false);
+                pos2(x - 4. * z, (from.y + to.y) * 0.5)
             } else {
                 wire(&p, from, to, false, color, z, false);
+                pos2((from.x + to.x) * 0.5 + 6. * z, (from.y + to.y) * 0.5)
+            };
+            if direct && z >= 0.65 && !link.items.is_empty() {
+                let align = if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
+                    Align2::RIGHT_CENTER
+                } else {
+                    Align2::LEFT_CENTER
+                };
+                p.text(
+                    label_at,
+                    align,
+                    link.items.join(" · "),
+                    FontId::proportional((10.5 * z).clamp(9.5, 13.)),
+                    t.fg2,
+                );
             }
             ports.push((from, to, dimmed, color));
         }
@@ -435,10 +465,17 @@ impl Canvas {
                     world.right() + (22. + 14. * self.returns.len() as f32) * z,
                     a.center().y,
                 );
+                let detail = if selected.is_some_and(|s| s == edge.from || s == edge.to)
+                    && !edge.items.is_empty()
+                {
+                    format!("已用 {}/{} · {}", edge.used, edge.max, edge.items.join("、"))
+                } else {
+                    format!("已用 {}/{}", edge.used, edge.max)
+                };
                 p.text(
                     at,
                     Align2::LEFT_CENTER,
-                    format!("已用 {}/{}", edge.used, edge.max),
+                    detail,
                     FontId::proportional((11. * z).clamp(10., 14.)),
                     if edge.used > 0 { t.run } else { t.fg2 },
                 );
@@ -517,8 +554,12 @@ impl Canvas {
             let mut pending = vec![selected];
             while let Some(i) = pending.pop() {
                 if seen.insert(i) {
-                    for &(src, dst) in &self.links {
-                        let (from, to) = if reverse { (dst, src) } else { (src, dst) };
+                    for link in &self.links {
+                        let (from, to) = if reverse {
+                            (link.to, link.from)
+                        } else {
+                            (link.from, link.to)
+                        };
                         if from == i {
                             pending.push(to);
                         }
@@ -812,8 +853,13 @@ mod tests {
 
     #[test]
     fn selection_highlights_only_connected_paths() {
+        let link = |from, to| Link {
+            from,
+            to,
+            items: Vec::new(),
+        };
         let canvas = Canvas {
-            links: vec![(0, 1), (1, 2), (0, 3), (4, 2)],
+            links: vec![link(0, 1), link(1, 2), link(0, 3), link(4, 2)],
             ..Default::default()
         };
         assert_eq!(canvas.focus_path(1), HashSet::from([0, 1, 2]));
@@ -856,10 +902,17 @@ mod tests {
         let mut app = App::new(&cc, Some(repo.path().into()));
         assert!(app.last_error.is_none(), "{:?}", app.last_error);
         assert_eq!(app.canvas.cards.len(), 6);
-        assert_eq!(app.canvas.links.len(), 9);
+        assert_eq!(app.canvas.links.len(), 10);
         assert_eq!(app.canvas.returns.len(), 3);
-        for &(a, b) in &app.canvas.links {
-            assert!(app.canvas.cards[a].rect().bottom() < app.canvas.cards[b].origin.y);
+        let review_from_approve = app.canvas.links.iter().find(|link| {
+            app.canvas.cards[link.from].id == "approve" && app.canvas.cards[link.to].id == "review"
+        });
+        assert_eq!(
+            review_from_approve.map(|link| link.items.as_slice()),
+            Some(&["constraints".to_owned()][..])
+        );
+        for link in &app.canvas.links {
+            assert!(app.canvas.cards[link.from].rect().bottom() < app.canvas.cards[link.to].origin.y);
         }
         for palette in THEMES {
             apply_theme(&ctx, palette);
@@ -1012,7 +1065,11 @@ mod tests {
                 origin: pos2(x, 32.),
             });
         }
-        canvas.links.push((0, 1));
+        canvas.links.push(Link {
+            from: 0,
+            to: 1,
+            items: Vec::new(),
+        });
         let render = |canvas: &mut Canvas, width| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 360.))),

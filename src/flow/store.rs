@@ -121,7 +121,6 @@ pub struct Step {
 pub struct Output {
     pub name: String,
     pub path: PathBuf,
-    #[serde(skip)]
     pub fingerprint: String,
 }
 
@@ -133,7 +132,6 @@ pub struct Input {
     pub path: PathBuf,
     /// Sent along by the node that failed, rather than read by this one.
     pub feedback: bool,
-    #[serde(skip)]
     pub fingerprint: String,
 }
 

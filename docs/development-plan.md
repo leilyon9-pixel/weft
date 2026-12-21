@@ -1,0 +1,46 @@
+# Weft 分阶段开发计划与进度
+
+2026-12-21。本文档是 [整体架构与工作线规划](weft-roadmap.md) 的落地执行台账，记录战略边界、关键架构取舍、阶段任务与实际交付状态。每完成一个阶段即更新本文档并同步 [架构文档](architecture.md)。
+
+## 核心定位与关键取舍
+
+1. **聚焦核心铁三角**：先打透 **① 透明可追溯的产物交接** → **② 固定快照的单节点独立试跑** → **③ 角色与流程解耦复用** → **④ 多模态验收（截图 → 录屏）**。
+2. **纯单 Loop 优先，放弃黑盒派活**：已移除早期跨 8 个文件的 `agent.worker` / `dispatch` 支线。节点内部编排未来只按「白盒嵌套子流程（与单角色共享同一输入/产出合同）」方向演进，避免把交接依据藏进黑盒对话。
+3. **执行器分层原则（Pi vs 官方 CLI）**：
+   - 阶段 1–3 继续以现有受控 Pi 底座把交接、隔离、试跑和角色复用跑通，因为只读验收与独立试跑最需要硬隔离、无全局规则污染与统一 `deliver` 契约；
+   - 未来 `executor` 保持可插拔接口，重度编码实现节点可按需接入官方 CLI 的 Headless JSON 模式（如 Claude Code / Codex CLI / AGY CLI），共享同一套 Weft 的输入绑定、快照与试跑外壳。
+4. **显式克制范围**：暂不自建重型向量知识库（先用 Git 文件 + 版本指纹）；暂不做条件分支、并行编排与服务端；UI 聚焦「看清交接证据」与「试跑对比」，不做画布炫技。
+
+---
+
+## 阶段台账
+
+### 阶段 0：重命名 Weft 与代码轻装 — 已完成（`2e3d62b`）
+- 全仓由 `PiNode / pinode` 重命名为 `Weft / weft`（`weft.exe`、`weft-cli.exe`、`%LOCALAPPDATA%\Weft`、`WEFT_FLOW_HOME`、`weft/run-`、`workflows/weft-dev/`、`assets/weft-node.mjs`）。
+- 清理历史过时文档（`graph-engine.md`、`refactor-plan.md`）、UI 死代码、旧兼容分支、`Conversation::Architect` 死字段，并将 `store::Role` 重命名为 `Speaker` 为共享角色 `Role` 腾出命名空间。
+- 彻底移除 `agent.worker` / `dispatch` 主管派活模块，引擎收敛为纯单 Loop。
+
+### 阶段 1：先看清交接（路线图顺序 1）— 已完成
+- **审批约束与备注分离**：Human 节点拆出 `constraints`（通过时生效的新增要求）与 `comment`（普通备注 / 打回意见）；打回时拒绝传入 `--constraints`；通过时始终落盘本次尝试的 `constraints`（空值显式标明，不回退取旧值）。
+- **边携带具体材料**：`Edge` 新增 `items`，由 `reads` 与 `on_fail.send` 单一推导；画布聚焦节点时在连线上直接显示传递的具名产出。
+- **交接溯源与指纹**：`Input` / `Output` 公开 40 位 Git blob 指纹；`prompt.rs` 在 `<input>` 上附带 `from="节点#尝试"` 与短指纹；`flow show RUN NODE` 与桌面检查器同步展示来源尝试、打回标记与指纹。
+- **自举流程修正**：[workflows/weft-dev/workflow.json](../workflows/weft-dev/workflow.json) 中 `implement` 与 `review` 均显式读取 `approve.constraints`，消除审批补充要求漏传验收的风险。
+- **验收结果**：发布构建 0 warning，59/59 离线测试全部通过（含新增约束透传、备注隔离与新旧尝试指纹对比测试）。
+
+### 阶段 2：单节点独立试跑、隔离边界与能力矩阵（路线图顺序 2）— 进行中
+- **隔离边界加固**：在 `assets/weft-node.mjs` 区分产品源码与工作流控制文件（只读节点与试跑默认禁止主动读取 `workflows/*/nodes/*.md` 等其他节点提示词并在 `denied` 留痕）。
+- **分层上下文与预览（`flow preview`）**：`prompt.rs` 拆分 `system` / 角色正文 / 输入绑定三层，CLI `flow preview WORKFLOW NODE [--run RUN]` 与桌面详情页可直接展开查看实际送入内容（不调模型）。
+- **运行时能力矩阵（工作线 A）**：在 `src/runtime/mod.rs` 按提供方与调用路径标注文本、图片、工具、结构化交付、取消、用量事件四态（`verified` / `declared` / `unsupported` / `untested`），供 `auth status`、`flow check` 与模型选择器共用。
+- **固定快照样例导出与独立试跑（`src/flow/fixture.rs` + `src/flow/trial.rs`）**：
+  - `flow export-case RUN NODE [--attempt N] --out DIR`：从步骤前 Git 树快照导出完整可复验、可提交 Git 的脱敏样例目录（含产品快照、输入原件与指纹、基准产出）。
+  - `flow try --case DIR [--body FILE] [--model PROVIDER/MODEL]`：在隔离临时目录还原样例并单变量试跑，强制禁写与禁用外部提交/副作用命令，绝不改动原运行分支、工作副本与数据库，输出「基准 vs 试跑」结构化对比报告。
+- **离线验收标准**：同一验收样例比较两版方法；金丝雀隔离测试（提示词无串味 + 主动读其他节点正文被拦截留痕）；试跑中触发受限操作或运行时错误时明确报告失败层次且原运行不变。
+
+### 阶段 3：角色与流程解耦（路线图顺序 3）— 待开始
+- 建立仓库级共享角色目录 `roles/<role-id>/`（`role.json` + `role.md` + 版本号 + 抽象输入槽位 + 知识/工具声明），支持 `flow roles` 与 `flow extract-role`。
+- `Node` 支持可选 `role: "<id>@<ver>"`、`bind` 与 `knowledge`（Git 文档版本指纹绑定），完全向下兼容现有内嵌节点格式。
+- 提取「独立验收」角色并接入第二条工作流（不同输入来源与失败策略），验证单流程升级/回退及缺必填槽位拦截。
+
+### 阶段 4：多模态交接与真实场景落地（路线图顺序 4）— 待开始
+- 统一文本/JSON/文件/图片/视频交接资产模型（原件、MIME、大小、指纹、派生与时间码），命令和工具直接登记具名文件。
+- 按能力矩阵诚实处理图片与录屏（先走通界面截图 PNG 交接与指纹一致校验，再扩展至录屏抽帧与时间码定位），能力不足时明确报错或标明未验证。

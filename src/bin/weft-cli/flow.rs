@@ -197,8 +197,9 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             finished(&flow, id)
         }
         Some("decide") => {
-            let usage = "flow decide RUN pass|reject [--note TEXT]";
-            let (positional, [note, step]) = parse_command_args(rest, ["--note", "--step"])?;
+            let usage = "flow decide RUN pass|reject [--note TEXT] [--constraints TEXT]";
+            let (positional, [note, constraints, step]) =
+                parse_command_args(rest, ["--note", "--constraints", "--step"])?;
             let [run, verdict] = exact(positional, usage)?;
             let pass = match verdict.to_str() {
                 Some("pass") => true,
@@ -206,9 +207,17 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 _ => bail!("用法  weft-cli {usage}"),
             };
             let note = note.map(utf8).transpose()?.unwrap_or_default();
+            let constraints = constraints.map(utf8).transpose()?.unwrap_or_default();
             let id = run_id(run)?;
             let flow = Flow::open()?;
-            flow.decide_step(id, step.map(run_id).transpose()?, pass, note, &progress)?;
+            flow.decide_step(
+                id,
+                step.map(run_id).transpose()?,
+                pass,
+                note,
+                constraints,
+                &progress,
+            )?;
             finished(&flow, id)
         }
         Some("resume") => {
@@ -460,7 +469,8 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
     let node = workflow.node(node)?;
     let mut text = format!("{} {}\n", node.id, node.title);
     let mut shown = Vec::new();
-    for step in flow.steps(run)?.iter().filter(|s| s.node == node.id) {
+    let all_steps = flow.steps(run)?;
+    for step in all_steps.iter().filter(|s| s.node == node.id) {
         let dir = flow.step_dir(run, step.id);
         let _ = writeln!(
             text,
@@ -480,8 +490,20 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
             let _ = writeln!(text, "被拦 {}", call.as_str().unwrap_or_default());
         }
         let inputs = flow.inputs(step.id)?;
+        let mut shown_inputs = Vec::new();
         for input in &inputs {
-            let _ = writeln!(text, "输入 {} · {}", input.name, input.path.display());
+            let from = flow::source_label(input, &all_steps);
+            let fp = flow::short_fingerprint(&input.fingerprint);
+            let kind = if input.feedback { " · 打回材料" } else { "" };
+            let _ = writeln!(
+                text,
+                "输入 {} · 来源 {from} · 指纹 {fp}{kind} · {}",
+                input.name,
+                input.path.display()
+            );
+            let mut item = json!(input);
+            item["from"] = json!(from);
+            shown_inputs.push(item);
         }
         let mut outputs = Vec::new();
         for output in flow.outputs(step.id)? {
@@ -494,20 +516,21 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
             } else {
                 ""
             };
+            let fp = flow::short_fingerprint(&output.fingerprint);
             let _ = writeln!(
                 text,
-                "产出 {} · {}\n{cut}{preview}",
+                "产出 {} · 指纹 {fp} · {}\n{cut}{preview}",
                 output.name,
                 output.path.display()
             );
             outputs.push(json!({
-                "name": output.name, "path": output.path, "text": preview,
-                "truncated": !cut.is_empty(),
+                "name": output.name, "path": output.path, "fingerprint": output.fingerprint,
+                "text": preview, "truncated": !cut.is_empty(),
             }));
         }
         let mut value: Value = json!(step);
         value["dir"] = json!(dir);
-        value["inputs"] = json!(inputs);
+        value["inputs"] = json!(shown_inputs);
         value["outputs"] = json!(outputs);
         shown.push(value);
     }

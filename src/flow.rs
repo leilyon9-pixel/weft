@@ -34,11 +34,11 @@ mod store;
 mod tests;
 
 use code::{Code, fingerprint};
-use definition::{CHANGES, COMMENT, LOG, REQUIREMENT, fill, split_ref};
+use definition::{CHANGES, COMMENT, CONSTRAINTS, LOG, REQUIREMENT, fill, split_ref};
 use store::{Finish, NewStep, Store};
 
 pub use definition::{Edge, Kind, Node, Workflow, WorkflowEntry, WorkflowView, discover};
-pub use prompt::tail;
+pub use prompt::{short_fingerprint, source_label, tail};
 pub use store::{
     Conversation, Input, Message, Output, Run, RunStatus, SavedMessage, Speaker, Step, StepEvent,
     StepStatus, Trigger, Wait,
@@ -250,6 +250,7 @@ impl Flow {
         expected: Option<i64>,
         pass: bool,
         note: &str,
+        constraints: &str,
         report: &dyn Fn(&str),
     ) -> Result<()> {
         let _lock = self.store.lock()?;
@@ -260,6 +261,9 @@ impl Flow {
         if !pass && note.trim().is_empty() {
             bail!("打回时用 --note 写明要改什么");
         }
+        if !pass && !constraints.trim().is_empty() {
+            bail!("打回时不能设置生效约束，请将修改要求写入 --note");
+        }
         let steps = self.active_steps(id)?;
         let step = steps.last().context("运行没有记录")?;
         ensure!(
@@ -267,12 +271,15 @@ impl Flow {
                 && step.status == StepStatus::Waiting,
             "待审批的步骤已变化，请刷新后确认"
         );
-        let file = self
-            .step_dir(id, step.id)
-            .join("outputs")
-            .join(format!("{COMMENT}.md"));
-        fs::write(&file, note)?;
-        self.output(step.id, COMMENT, &file)?;
+        let outputs_dir = self.step_dir(id, step.id).join("outputs");
+        let comment_file = outputs_dir.join(format!("{COMMENT}.md"));
+        fs::write(&comment_file, note)?;
+        self.output(step.id, COMMENT, &comment_file)?;
+        if pass {
+            let constraints_file = outputs_dir.join(format!("{CONSTRAINTS}.md"));
+            fs::write(&constraints_file, constraints)?;
+            self.output(step.id, CONSTRAINTS, &constraints_file)?;
+        }
         self.store.finish_step(
             step.id,
             &Finish {
@@ -685,8 +692,15 @@ impl Flow {
 
         let mut agent = agent::Report::default();
         let result = if node.kind == Kind::Agent {
-            let prompt =
-                prompt::task(&session.workflow, node, &session.product, &inputs, &notices)?;
+            let all_steps = self.steps(run.id)?;
+            let prompt = prompt::task(
+                &session.workflow,
+                node,
+                &session.product,
+                &inputs,
+                &all_steps,
+                &notices,
+            )?;
             self.run_agent(session, node, step, &inputs, &prompt, &mut agent, report)
         } else {
             self.run_commands(session, node, step, &inputs, report)

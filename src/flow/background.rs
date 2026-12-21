@@ -22,6 +22,7 @@ pub enum Action {
         step: i64,
         pass: bool,
         note: String,
+        constraints: String,
     },
     Rerun(i64, String),
     Resume(i64, bool),
@@ -92,6 +93,7 @@ impl Job {
                 step,
                 pass,
                 note,
+                constraints,
             } => {
                 cmd.arg("decide")
                     .arg(run.to_string())
@@ -100,6 +102,9 @@ impl Job {
                     .arg(step.to_string())
                     .arg("--note")
                     .arg(note);
+                if !constraints.is_empty() {
+                    cmd.arg("--constraints").arg(constraints);
+                }
             }
             Action::Rerun(run, node) => {
                 cmd.arg("rerun").arg(run.to_string()).arg(node);

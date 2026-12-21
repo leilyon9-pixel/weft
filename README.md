@@ -2,7 +2,7 @@
 
 Weft 是 Windows 原生工作流工作台。你可以在 Git 仓库中通过对话建图、点击节点修改流程、观察每轮工具调用，并在独立工作副本里运行、审批和重跑。桌面端和 `weft-cli` 使用同一个 Rust 引擎。
 
-[当前架构](docs/architecture.md)说明已实现的行为。[整体架构与工作线规划（讨论稿）](docs/weft-roadmap.md)梳理角色节点、知识库、工具与工作流的关系，以及后续建设顺序。
+[当前架构](docs/architecture.md)说明已实现的行为。[整体架构与工作线规划（讨论稿）](docs/weft-roadmap.md)梳理角色节点、知识库、工具与工作流的关系，[分阶段开发计划与进度](docs/development-plan.md)记录实施阶段、架构决策与交付台账。
 
 ## 构建与启动
 
@@ -63,7 +63,7 @@ Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版�
 & $cli --project . --json flow todo
 ```
 
-`--requirement -` 可从标准输入读取。运行退出码 0 表示完成，1 表示失败或停止，3 表示需要处理。查看 `flow todo` 指示的材料，在桌面处理审批，或由审批人使用 `flow decide RUN pass|reject --note TEXT`。以下示例中的数字要换成实际返回的运行号。执行前逐条选择适用的命令。
+`--requirement -` 可从标准输入读取。运行退出码 0 表示完成，1 表示失败或停止，3 表示需要处理。查看 `flow todo` 指示的材料，在桌面处理审批，或由审批人使用 `flow decide RUN pass|reject [--note TEXT] [--constraints TEXT]`（通过时用 `--constraints` 写入实现与验收共同核对的生效约束，普通备注写 `--note` 不参与验收判定；打回时必填 `--note`）。以下示例中的数字要换成实际返回的运行号。执行前逐条选择适用的命令。
 
 ```powershell
 & $cli --project . --json flow list
