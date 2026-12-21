@@ -1,6 +1,6 @@
 use super::{Output, exact, parse_command_args, positionals, run_id, utf8};
 use anyhow::{Context, Result, bail};
-use pinode::flow::{self, Flow, RunStatus, Step, Wait, tail};
+use weft::flow::{self, Flow, RunStatus, Step, Wait, tail};
 use serde_json::{Value, json};
 use std::{ffi::OsString, fmt::Write, fs, path::Path};
 
@@ -10,23 +10,17 @@ const WAITING: u8 = 3;
 
 pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
     let Some((name, rest)) = args.split_first() else {
-        bail!("请查看 pinode-cli --help 中的 flow 用法");
+        bail!("请查看 weft-cli --help 中的 flow 用法");
     };
     match name.to_str() {
         Some("chat" | "architect") => {
             let (args, [run, model, message]) =
                 parse_command_args(rest, ["--run", "--model", "--message"])?;
-            let project = std::path::PathBuf::from(pinode::sys::git(
-                project,
-                &["rev-parse", "--show-toplevel"],
-            )?);
+            let project = weft::sys::git_root(project)?;
             let scope = if name == "architect" {
                 let [] = exact(args, "flow architect --model MODEL --message TEXT")?;
                 anyhow::ensure!(run.is_none(), "建图不指定 --run");
-                flow::Conversation::Architect {
-                    project,
-                    workflow: None,
-                }
+                flow::Conversation::Architect { project }
             } else {
                 let [path, node] = exact(
                     args,
@@ -71,10 +65,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 _ => bail!("请选择 workflow、rerun 或 ignore"),
             };
             let flow = Flow::open()?;
-            let root = std::path::PathBuf::from(pinode::sys::git(
-                project,
-                &["rev-parse", "--show-toplevel"],
-            )?);
+            let root = weft::sys::git_root(project)?;
             let result = flow.apply(&root, run_id(message)?, mode, &progress)?;
             if let Some(run) = result.run_id {
                 return finished(&flow, run);
@@ -212,7 +203,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             let pass = match verdict.to_str() {
                 Some("pass") => true,
                 Some("reject") => false,
-                _ => bail!("用法  pinode-cli {usage}"),
+                _ => bail!("用法  weft-cli {usage}"),
             };
             let note = note.map(utf8).transpose()?.unwrap_or_default();
             let id = run_id(run)?;
@@ -301,7 +292,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             let (id, node) = match args.as_slice() {
                 [run] => (run_id(run)?, None),
                 [run, node] => (run_id(run)?, Some(utf8(node)?)),
-                _ => bail!("用法  pinode-cli flow show RUN [NODE] [--events]"),
+                _ => bail!("用法  weft-cli flow show RUN [NODE] [--events]"),
             };
             let flow = Flow::open()?;
             let mut out = match node {
@@ -328,7 +319,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             }
             Ok(out)
         }
-        _ => bail!("请查看 pinode-cli --help 中的 flow 用法"),
+        _ => bail!("请查看 weft-cli --help 中的 flow 用法"),
     }
 }
 
@@ -483,16 +474,7 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
             dir.display()
         );
         if step.usage["cost"].is_number() {
-            let (own, workers) = flow::split(&step.usage);
-            let _ = writeln!(text, "用量 {}", usage_line(&own));
-            for (number, (model, worker)) in workers.iter().enumerate() {
-                let _ = writeln!(
-                    text,
-                    "  工人 {} · {model} · {}",
-                    number + 1,
-                    usage_line(worker)
-                );
-            }
+            let _ = writeln!(text, "用量 {}", usage_line(&flow::Total::of(&step.usage)));
         }
         for call in step.denied.as_array().into_iter().flatten() {
             let _ = writeln!(text, "被拦 {}", call.as_str().unwrap_or_default());

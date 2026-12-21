@@ -1,4 +1,4 @@
-use super::{Step, StepStatus, Trigger, Workflow, agent, split, total};
+use super::{Step, StepStatus, Trigger, Workflow, agent, total};
 use crate::runner::Limit;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -30,11 +30,11 @@ fn load(dir: &Path, nodes: Value) -> Result<Workflow> {
 }
 
 #[test]
-fn pinode_dev_uses_single_loops_and_keeps_human_approval() -> Result<()> {
-    let workflow = Workflow::load(Path::new("workflows/pinode-dev"))?;
+fn weft_dev_uses_single_loops_and_keeps_human_approval() -> Result<()> {
+    let workflow = Workflow::load(Path::new("workflows/weft-dev"))?;
     for node in &workflow.nodes {
         if node.kind == super::Kind::Agent {
-            assert!(workflow.agent(node)?.worker.is_none(), "{}", node.id);
+            assert!(workflow.agent(node).is_ok(), "{}", node.id);
             assert!(!workflow.instructions(node)?.contains("dispatch"));
         }
     }
@@ -76,43 +76,46 @@ fn every_definition_problem_is_listed_at_once() -> Result<()> {
 }
 
 #[test]
-fn a_worker_needs_a_valid_model_and_node_agents_replace_the_whole_default() -> Result<()> {
+fn node_agents_replace_the_whole_default() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let node = |agent: Value| json!({"id":"make","title":"做","kind":"agent","gives":{"text":"内容"},"agent":agent});
     let error = load(
         dir.path(),
         json!([node(json!({
-            "executor":"pi","model":"anthropic/claude-opus-5-5","effort":"medium",
-            "worker":{"model":"sonnet","effort":"huge"},
+            "executor":"pi","model":"sonnet","effort":"huge",
         }))]),
     )
     .err()
-    .context("写错的工人应被拒绝")?
+    .context("写错的 agent 应被拒绝")?
     .to_string();
-    for expected in ["工人：模型需要写成 提供方/模型", "工人：强度只能是"] {
+    for expected in ["模型需要写成 提供方/模型", "强度只能是"] {
         assert!(error.contains(expected), "缺少“{expected}”：\n{error}");
     }
 
-    let workflow = load(
-        dir.path(),
-        json!([node(json!({
-            "executor":"pi","model":"anthropic/claude-opus-5-5","effort":"medium",
-            "worker":{"model":"anthropic/claude-sonnet-5-5","effort":"medium"},
-        }))]),
-    )?;
-    let worker = workflow.agent(workflow.node("make")?)?.worker.as_ref();
-    assert_eq!(
-        worker.map(|w| w.model.as_str()),
-        Some("anthropic/claude-sonnet-5-5")
+    assert!(
+        load(
+            dir.path(),
+            json!([node(json!({
+                "executor":"pi","model":"anthropic/claude-opus-5-5","effort":"medium",
+                "worker":{"model":"anthropic/claude-sonnet-5-5","effort":"medium"},
+            }))]),
+        )
+        .is_err()
     );
-    // A node that writes its own agent without a worker has none.
+
     let workflow = load(
         dir.path(),
-        json!([node(
-            json!({"executor":"pi","model":"anthropic/claude-opus-5-5","effort":"medium"})
-        )]),
+        json!([
+            node(json!({"executor":"pi","model":"anthropic/claude-opus-5-5","effort":"medium"})),
+            {"id":"other","title":"继承","kind":"agent","gives":{"text":"内容"}},
+        ]),
     )?;
-    assert!(workflow.agent(workflow.node("make")?)?.worker.is_none());
+    let make = workflow.agent(workflow.node("make")?)?;
+    assert_eq!(make.model, "anthropic/claude-opus-5-5");
+    assert_eq!(make.effort, "medium");
+    let other = workflow.agent(workflow.node("other")?)?;
+    assert_eq!(other.model, "anthropic/claude-haiku-5-5");
+    assert_eq!(other.effort, "off");
     Ok(())
 }
 
@@ -180,25 +183,6 @@ fn totals_add_every_step_and_count_missing_figures_as_zero() {
 }
 
 #[test]
-fn a_steps_figures_split_into_the_agent_and_its_workers() {
-    let usage = json!({
-        "input": 300, "output": 30, "cache_read": 0, "cache_write": 0, "cost": 0.5,
-        "workers": [
-            {"model":"a/b","input":100,"output":10,"cache_read":0,"cache_write":0,"cost":0.125},
-            {"model":"a/c","input":50,"output":5,"cache_read":0,"cache_write":0,"cost":0.125},
-        ],
-    });
-    let (own, workers) = split(&usage);
-    assert_eq!((own.input, own.output, own.cost), (150, 15, 0.25));
-    assert_eq!(workers.len(), 2);
-    assert_eq!(workers[1].0, "a/c");
-    // Steps without workers, or without figures, have only the agent's own.
-    let (own, workers) = split(&json!({}));
-    assert_eq!(own.tokens(), 0);
-    assert!(workers.is_empty());
-}
-
-#[test]
 fn nothing_is_sent_unless_the_extension_answers() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let workflow = load(
@@ -211,7 +195,6 @@ fn nothing_is_sent_unless_the_extension_answers() -> Result<()> {
         emit: &|_, _| Ok(()),
         model: &setup.model,
         effort: &setup.effort,
-        worker: None,
         writes: false,
         schema: agent::schema(node),
         product: dir.path(),
@@ -298,7 +281,7 @@ fn concurrent_readers_never_mix_workflow_generations() -> Result<()> {
         writer.join().unwrap()
     })?;
     // Simulate a process exiting after one replacement.
-    let previous = dir.join(".pinode-previous");
+    let previous = dir.join(".weft-previous");
     fs::create_dir_all(previous.join("nodes"))?;
     for file in ["workflow.json", "nodes/a.md"] {
         fs::copy(dir.join(file), previous.join(file))?;
@@ -322,7 +305,7 @@ fn failed_manifest_replacement_rolls_back_markdown() -> Result<()> {
         .open(dir.join("workflow.json"))?;
     assert!(workflow.save(dir).is_err());
     assert_eq!(fs::read_to_string(dir.join("nodes/a.md"))?, "做事");
-    assert!(!dir.join(".pinode-previous").exists());
+    assert!(!dir.join(".weft-previous").exists());
     Ok(())
 }
 

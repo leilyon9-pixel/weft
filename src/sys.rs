@@ -20,6 +20,10 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output).trim_end().to_owned())
 }
 
+pub fn git_root(dir: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?))
+}
+
 /// Runs a prepared Git command and returns what it printed.
 pub fn git_output(cmd: &mut Command) -> Result<Vec<u8>> {
     let result = cmd.output().context("无法启动 Git")?;
@@ -36,7 +40,7 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(directories::BaseDirs::new()
         .context("找不到本地数据目录")?
         .data_local_dir()
-        .join("PiNode"))
+        .join("Weft"))
 }
 
 pub fn create_worktree(repo: &Path, dir: &Path, base: &str) -> Result<()> {

@@ -1,5 +1,5 @@
 use super::{App, egui};
-use pinode::view_control::{Command, POLL_INTERVAL, Pending, ViewState};
+use weft::view_control::{Command, POLL_INTERVAL, Pending, ViewState};
 
 impl App {
     pub(super) fn receive_view_command(&mut self, ctx: &egui::Context) -> Option<Pending> {

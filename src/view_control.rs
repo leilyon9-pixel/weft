@@ -1,4 +1,3 @@
-use crate::sys::git;
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -14,8 +13,8 @@ use tempfile::{Builder, NamedTempFile, TempDir};
 pub const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
 const RESPONSE_POLL: Duration = Duration::from_millis(30);
-const NO_GUI: &str = "当前工程没有正在运行的 PiNode 窗口";
-const NO_RESPONSE: &str = "等待 PiNode 窗口确认画布命令超时";
+const NO_GUI: &str = "当前工程没有正在运行的 Weft 窗口";
+const NO_RESPONSE: &str = "等待 Weft 窗口确认画布命令超时";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
@@ -43,9 +42,9 @@ type Reply = std::result::Result<ViewState, String>;
 
 fn bridge_dir(project: &Path) -> Result<PathBuf> {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let root = git(project, &["rev-parse", "--show-toplevel"])?;
+    let root = crate::sys::git_root(project)?;
     let mut key = DefaultHasher::new();
-    root.hash(&mut key);
+    root.to_string_lossy().hash(&mut key);
     Ok(crate::sys::data_dir()?
         .join("view-control")
         .join(format!("{:016x}", key.finish())))
@@ -276,7 +275,7 @@ mod tests {
     #[test]
     fn repository_without_a_window_is_not_a_live_view() -> Result<()> {
         let repo = tempfile::tempdir()?;
-        git(repo.path(), &["init"])?;
+        crate::sys::git(repo.path(), &["init"])?;
         let error = request(repo.path(), Command::Inspect).unwrap_err();
         assert_eq!(error.to_string(), NO_GUI);
         Ok(())

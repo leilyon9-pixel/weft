@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use pinode::{
+use weft::{
     auth::{self, Provider},
     view_control,
 };
@@ -12,13 +12,13 @@ use std::{
 };
 
 // Kept out of src/bin itself, where Cargo would build it as another program.
-#[path = "pinode-cli/flow.rs"]
+#[path = "weft-cli/flow.rs"]
 mod flow;
 
-const HELP: &str = "PiNode 命令行
+const HELP: &str = "Weft 命令行
 
-用法  pinode-cli [--project PATH] [--json] COMMAND
-      pinode-cli [--json] --version  显示包版本，无需工程或模型
+用法  weft-cli [--project PATH] [--json] COMMAND
+      weft-cli [--json] --version  显示包版本，无需工程或模型
 
 工作流 · WORKFLOW 是工作流目录，退出码 0 完成，1 出错，3 等你处理
   flow check WORKFLOW [--product PATH]  检查定义和前置条件，一次列出全部问题
@@ -47,6 +47,7 @@ const HELP: &str = "PiNode 命令行
 
 订阅登录
   auth status [claude|gpt|gemini]  检查订阅 OAuth 状态
+  auth models claude|gpt|gemini   列出订阅提供方的模型 ID
   auth login claude|gpt|gemini    打开订阅登录，完成后复检
 
 已打开的桌面窗口
@@ -140,7 +141,7 @@ fn positionals<'a, const N: usize>(args: &'a [OsString], usage: &str) -> Result<
 
 fn exact<'a, const N: usize>(args: Vec<&'a OsStr>, usage: &str) -> Result<[&'a OsStr; N]> {
     args.try_into()
-        .map_err(|_| anyhow::anyhow!("用法  pinode-cli {usage}"))
+        .map_err(|_| anyhow::anyhow!("用法  weft-cli {usage}"))
 }
 
 fn utf8(arg: &OsStr) -> Result<&str> {
@@ -180,7 +181,7 @@ fn execute(args: &Args) -> Result<Output> {
             let version = env!("CARGO_PKG_VERSION");
             Ok(Output::new(
                 json!({"version": version}),
-                format!("pinode-cli {version}"),
+                format!("weft-cli {version}"),
             ))
         }
         "flow" => flow::run(
@@ -212,6 +213,14 @@ fn execute(args: &Args) -> Result<Output> {
                     .join("\n");
                 Ok(Output::new(json!({"providers": providers}), text))
             }
+            [action, name] if action == "models" => {
+                let provider = Provider::parse(utf8(name)?)?;
+                let ids = auth::models(provider)?;
+                Ok(Output::new(
+                    json!({"provider":provider, "prefix":provider.model_prefix(), "models":ids}),
+                    ids.join("\n"),
+                ))
+            }
             [action, name] if action == "login" => {
                 let provider = Provider::parse(utf8(name)?)?;
                 let result = auth::launch_login(provider)?;
@@ -220,7 +229,7 @@ fn execute(args: &Args) -> Result<Output> {
                     format!("{} · 已连接", provider.name()),
                 ))
             }
-            _ => bail!("用法  pinode-cli auth status 或 auth login claude|gpt|gemini"),
+            _ => bail!("用法  weft-cli auth status 或 auth models|login claude|gpt|gemini"),
         },
         "view" | "fit" | "focus" => {
             use view_control::Command;
@@ -246,7 +255,7 @@ fn execute(args: &Args) -> Result<Output> {
             );
             Ok(Output::new(serde_json::to_value(state)?, text))
         }
-        _ => bail!("未知命令 {name}，请查阅 pinode-cli --help"),
+        _ => bail!("未知命令 {name}，请查阅 weft-cli --help"),
     }
 }
 
@@ -315,7 +324,7 @@ mod tests {
     #[test]
     fn version_text() -> Result<()> {
         let bytes = render_version(&["--version"])?;
-        let expected = format!("pinode-cli {}\n", env!("CARGO_PKG_VERSION"));
+        let expected = format!("weft-cli {}\n", env!("CARGO_PKG_VERSION"));
         assert_eq!(bytes.as_slice(), expected.as_bytes());
         Ok(())
     }
@@ -337,7 +346,7 @@ mod tests {
             &["--version", "--", "extra"],
         ] {
             let error = render_version(raw).unwrap_err();
-            assert_eq!(error.to_string(), "用法  pinode-cli [--json] --version");
+            assert_eq!(error.to_string(), "用法  weft-cli [--json] --version");
         }
     }
 }

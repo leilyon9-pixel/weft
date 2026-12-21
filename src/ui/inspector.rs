@@ -3,7 +3,7 @@ use egui::{FontId, Sense, Ui, pos2};
 
 use super::background::Action;
 use anyhow::Context;
-use pinode::flow::{Kind as NodeKind, RunStatus, StepStatus, Wait};
+use weft::flow::{Kind, RunStatus, StepStatus, Wait};
 
 /// Unsaved edits stay with the source node while browsing other nodes or runs.
 pub(super) struct Draft {
@@ -104,7 +104,7 @@ impl App {
         }
         ui.add_space(6.);
         let mut pick = None;
-        for (node, step) in pinode::flow::progress(&view.workflow, &self.work.steps) {
+        for (node, step) in weft::flow::progress(&view.workflow, &self.work.steps) {
             let status = step.map_or("未运行", |s| s.status.as_str());
             if row(
                 ui,
@@ -209,7 +209,7 @@ impl App {
             if run.status == RunStatus::Running {
                 if ui
                     .add_enabled_ui(self.stop_job.is_none(), |ui| {
-                        button(ui, "停止运行", Kind::Secondary)
+                        button(ui, "停止运行", ButtonKind::Secondary)
                     })
                     .inner
                     .clicked()
@@ -229,7 +229,7 @@ impl App {
                         } else {
                             "继续运行"
                         },
-                        Kind::Primary,
+                        ButtonKind::Primary,
                     )
                     .clicked()
                     {
@@ -238,7 +238,7 @@ impl App {
                 }
                 if active
                     .is_some_and(|s| s.status != StepStatus::Waiting && Some(s.id) == inspect.step)
-                    && button(ui, "从此节点重跑", Kind::Secondary).clicked()
+                    && button(ui, "从此节点重跑", ButtonKind::Secondary).clicked()
                 {
                     inspect.confirm_rerun = true;
                 }
@@ -247,11 +247,11 @@ impl App {
         if inspect.confirm_rerun && idle {
             ui.label("将还原运行副本并重做后续步骤。已发生的外部操作无法撤销。");
             ui.horizontal(|ui| {
-                if button(ui, "确认重跑", Kind::Primary).clicked() {
+                if button(ui, "确认重跑", ButtonKind::Primary).clicked() {
                     action = Some(Action::Rerun(id, node.id.clone()));
                     inspect.confirm_rerun = false;
                 }
-                if button(ui, "取消", Kind::Ghost).clicked() {
+                if button(ui, "取消", ButtonKind::Ghost).clicked() {
                     inspect.confirm_rerun = false;
                 }
             });
@@ -294,8 +294,8 @@ impl App {
             );
             ui.horizontal_wrapped(|ui| {
                 for (pass, text, kind) in [
-                    (true, "通过并继续", Kind::Primary),
-                    (false, "打回", Kind::Secondary),
+                    (true, "通过并继续", ButtonKind::Primary),
+                    (false, "打回", ButtonKind::Secondary),
                 ] {
                     if ui
                         .add_enabled_ui(idle && (pass || !note.trim().is_empty()), |ui| {
@@ -350,23 +350,20 @@ impl App {
         let mut edit = false;
         let path = self.work.dir.clone().unwrap();
         let key = (path.clone(), id.clone());
-        let agent = (node.kind == NodeKind::Agent).then(|| view.workflow.agent(node).unwrap());
+        let agent = (node.kind == Kind::Agent).then(|| view.workflow.agent(node).unwrap());
         let model = agent.map_or("", |a| a.model.as_str());
         let body = &view.bodies[&id];
         let mut save = false;
         let mut discard = false;
         if frozen {
             ui.weak("运行快照 · 只读");
-            edit = button(ui, "编辑源工作流", Kind::Secondary).clicked();
+            edit = button(ui, "编辑源工作流", ButtonKind::Secondary).clicked();
             if agent.is_some() {
                 ui.label(model);
             }
         }
         if let Some(agent) = agent {
             ui.weak(format!("思考强度 · {}", agent.effort));
-            if let Some(worker) = &agent.worker {
-                ui.weak(format!("工人 · {}", worker.model));
-            }
         }
         if frozen {
             ui.label(title(t, format!("nodes/{id}.md"), 12.));
@@ -380,7 +377,7 @@ impl App {
             });
             if agent.is_some() {
                 ui.label(title(t, "订阅模型", 12.));
-                model_editor(ui, &mut draft.model);
+                self.model_lists.editor(ui, &mut draft.model);
             }
             ui.label(title(t, format!("nodes/{id}.md"), 12.));
             ui.add(
@@ -393,13 +390,13 @@ impl App {
             let changed = draft.body != *body || draft.model != model;
             ui.horizontal_wrapped(|ui| {
                 save = ui
-                    .add_enabled_ui(changed && !conflict, |ui| {
-                        button(ui, "保存到工作流", Kind::Primary)
+                    .add_enabled_ui(changed && !conflict && !draft.model.ends_with('/'), |ui| {
+                        button(ui, "保存到工作流", ButtonKind::Primary)
                     })
                     .inner
                     .clicked();
                 if changed || conflict {
-                    discard = button(ui, "放弃草稿", Kind::Ghost).clicked();
+                    discard = button(ui, "放弃草稿", ButtonKind::Ghost).clicked();
                 }
             });
             if conflict {
@@ -437,10 +434,10 @@ impl App {
             if node.writes {
                 ui.weak("changes · 代码 diff");
             }
-            if node.kind == NodeKind::Command {
+            if node.kind == Kind::Command {
                 ui.weak("log · 命令日志");
             }
-            if node.kind == NodeKind::Human {
+            if node.kind == Kind::Human {
                 ui.weak("comment · 审批意见");
             }
         }
@@ -471,7 +468,7 @@ impl App {
         }
     }
 
-    fn tabs(&mut self, ui: &mut Ui, (events, sources): (Option<usize>, Option<usize>)) {
+    fn tabs(&mut self, ui: &mut Ui, (events, outputs): (Option<usize>, Option<usize>)) {
         let t = theme(ui.ctx());
         let narrow = ui.available_width() < 310.;
         ui.horizontal(|ui| {
@@ -480,7 +477,7 @@ impl App {
             let standard = [
                 (Tab::Chat, "对话", None),
                 (Tab::Process, "Loop 过程", events),
-                (Tab::Definition, "定义与产出", sources),
+                (Tab::Definition, "定义与产出", outputs),
             ];
             for (tab, name, count) in standard {
                 let on = self.tab == tab;
@@ -561,44 +558,4 @@ fn file_button(ui: &mut Ui, label: &str, path: &Path, detail: &mut Option<(Strin
             .unwrap_or_else(|e| format!("{e:#}"));
         *detail = Some((label.to_owned(), text));
     }
-}
-
-pub(super) fn model_editor(ui: &mut Ui, model: &mut String) {
-    let (provider, name) = model.split_once('/').unwrap_or(("", ""));
-    let mut provider = provider.to_owned();
-    let mut name = name.to_owned();
-    let items = [
-        ("anthropic", "Claude", "claude-opus-5-5"),
-        ("openai-codex", "GPT", "gpt-6.2-sol"),
-        ("google", "Gemini", ""),
-    ];
-    let label = match provider.as_str() {
-        "anthropic" | "claude" => "Claude",
-        "openai" | "openai-codex" | "gpt" => "GPT",
-        "google" | "gemini" | "google-gemini-cli" => "Gemini",
-        _ => provider.as_str(),
-    }
-    .to_owned();
-    egui::ComboBox::from_id_salt("provider")
-        .icon(caret)
-        .selected_text(label)
-        .show_ui(ui, |ui| {
-            for (key, title, default) in items {
-                if ui
-                    .selectable_value(&mut provider, key.into(), title)
-                    .changed()
-                {
-                    name = default.into();
-                }
-            }
-        });
-    ui.add(
-        egui::TextEdit::singleline(&mut name)
-            .hint_text("模型 ID")
-            .desired_width(f32::INFINITY),
-    );
-    if provider == "google" {
-        ui.weak("填写 agy models 列出的 Gemini 模型 ID");
-    }
-    *model = format!("{provider}/{name}");
 }

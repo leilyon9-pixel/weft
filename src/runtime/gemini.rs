@@ -9,9 +9,9 @@ use std::{path::PathBuf, process::Command};
 pub(super) struct Gemini;
 
 fn client() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("PINODE_AGY") {
+    if let Some(path) = std::env::var_os("WEFT_AGY") {
         let path = PathBuf::from(path);
-        ensure!(path.is_absolute(), "PINODE_AGY 需要绝对路径");
+        ensure!(path.is_absolute(), "WEFT_AGY 需要绝对路径");
         return Ok(path);
     }
     let runtime = data_dir()?.join("runtime/antigravity/antigravity.exe");
@@ -84,10 +84,25 @@ impl AuthAdapter for Gemini {
 }
 
 impl RuntimeAdapter for Gemini {
+    fn models(&self) -> Result<Vec<String>> {
+        ensure!(
+            matches!(self.status()?, AuthStatus::Ready(_)),
+            "请先连接 Gemini 的 Google OAuth"
+        );
+        let (status, text) = probe(agy()?.arg("models"))?;
+        ensure!(status.success(), "Antigravity 无法列出模型");
+        Ok(text
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|id| validate(id).is_ok())
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn configure(&self, model: &str) -> Result<ModelConfig> {
         validate(model)?;
         Ok(ModelConfig {
-            provider: "pinode-gemini",
+            provider: "weft-gemini",
             model: model.into(),
             client: Some(client()?),
         })

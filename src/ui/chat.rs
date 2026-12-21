@@ -2,7 +2,7 @@ use super::*;
 use anyhow::{Context, ensure};
 use background::{Action, Job};
 use egui::Ui;
-use pinode::flow::{self, Apply, Conversation, Role, SavedMessage};
+use weft::flow::{self, Apply, Conversation, SavedMessage, Speaker};
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -20,7 +20,7 @@ pub(super) struct Panel {
 impl Panel {
     pub fn poll(&mut self, ctx: &egui::Context) -> Result<()> {
         if let Some((job, _, _)) = &mut self.pending {
-            ctx.request_repaint_after(pinode::view_control::POLL_INTERVAL);
+            ctx.request_repaint_after(weft::view_control::POLL_INTERVAL);
             let result = job.finished();
             if matches!(result, Ok(false)) {
                 return Ok(());
@@ -99,10 +99,7 @@ impl App {
                 run_id: self.work.run_id,
             }
         } else {
-            Conversation::Architect {
-                project,
-                workflow: None,
-            }
+            Conversation::Architect { project }
         };
         self.chat.select(scope.clone(), model);
         let db = self.db.as_ref().context("运行库不可用")?;
@@ -192,9 +189,8 @@ impl App {
                         for m in &self.chat.messages {
                             ui.add_space(6.);
                             let name = match m.message.role {
-                                Role::User => "你",
-                                Role::Assistant => "助手",
-                                Role::System => "系统",
+                                Speaker::User => "你",
+                                Speaker::Assistant => "助手",
                             };
                             ui.label(title(t, name, 12.));
                             prose_block(ui, ("message", m.id), &m.message.content);
@@ -230,7 +226,7 @@ impl App {
                 let dock = ui.push_id(("chat_editor", &scope_id), |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().combo_width = ui.available_width();
-                    inspector::model_editor(ui, &mut self.chat.model);
+                    self.model_lists.editor(ui, &mut self.chat.model);
                     egui::ScrollArea::vertical()
                         .id_salt("chat_editor")
                         .max_height(136.)
@@ -381,7 +377,7 @@ fn proposal_card(
         return None;
     }
     if architect && !previewing {
-        return button(ui, "在画布中预览", Kind::Secondary)
+        return button(ui, "在画布中预览", ButtonKind::Secondary)
             .clicked()
             .then_some(Choice::Preview);
     }
@@ -391,7 +387,7 @@ fn proposal_card(
         } else {
             "应用到工作流"
         };
-        if button(ui, caption, Kind::Primary).clicked() {
+        if button(ui, caption, ButtonKind::Primary).clicked() {
             return Some(Choice::Decide(id, Apply::Workflow));
         }
         if !architect && can_replay && p["step"].is_i64() {
@@ -399,8 +395,8 @@ fn proposal_card(
                 ui.weak("将恢复运行副本并重做后续步骤，源工作流不变。");
                 let replay = ui
                     .horizontal_wrapped(|ui| {
-                        let yes = button(ui, "确认重跑", Kind::Primary).clicked();
-                        if button(ui, "取消", Kind::Ghost).clicked() {
+                        let yes = button(ui, "确认重跑", ButtonKind::Primary).clicked();
+                        if button(ui, "取消", ButtonKind::Ghost).clicked() {
                             *confirm = None;
                         }
                         yes
@@ -409,12 +405,12 @@ fn proposal_card(
                 if replay {
                     return Some(Choice::Decide(id, Apply::Rerun));
                 }
-            } else if button(ui, "仅应用到本次并重跑本节点", Kind::Secondary).clicked()
+            } else if button(ui, "仅应用到本次并重跑本节点", ButtonKind::Secondary).clicked()
             {
                 *confirm = Some(id);
             }
         }
-        button(ui, "忽略", Kind::Ghost)
+        button(ui, "忽略", ButtonKind::Ghost)
             .clicked()
             .then_some(Choice::Decide(id, Apply::Ignore))
     })
@@ -438,7 +434,6 @@ mod tests {
         let mut frame = eframe::Frame::_new_kittest();
         let scope = Conversation::Architect {
             project: app.project.clone().unwrap(),
-            workflow: None,
         };
         let draft = json!({"kind":"propose_workflow","status":"pending","diff":"workflow.json",
             "change":{"workflow":{"name":"测试流程","format":1,"nodes":[
@@ -450,7 +445,7 @@ mod tests {
         let id = db.append_message(
             &scope,
             &flow::Message {
-                role: Role::Assistant,
+                role: Speaker::Assistant,
                 content: "三步建图".into(),
                 proposal_json: Some(draft.clone()),
             },

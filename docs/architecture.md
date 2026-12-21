@@ -1,15 +1,15 @@
-# PiNode 架构
+# Weft 架构
 
-PiNode 把工作流定义、一次运行和对话分开保存。定义跟随目标 Git 仓库，运行固定代码起点与流程快照，对话先产生提案。桌面和命令行共用 [Rust 业务库](../src/lib.rs)。
+Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标 Git 仓库，运行固定代码起点与流程快照，对话先产生提案。桌面和命令行共用 [Rust 业务库](../src/lib.rs)。
 
 ## 桌面和 CLI
 
 [原生入口](../src/main.rs) 启动 eframe。[App](../src/ui.rs) 装配工作台，`ui/design.rs` 管理 ONE_DARK、WARM_INK、内嵌字体及控件，`ui/chrome.rs` 管理自绘窗口。`ui/canvas.rs` 对依赖分层布局，实线表示产出依赖，虚线表示失败回边。缩放范围 0.16 到 1.90，低于 0.90 切换概览，聚焦时突出关联路径。
 
-- [工作区](../src/ui/workspace.rs) 管理项目、工作流、运行与所选节点。左栏显示待办、流程和历史，右栏提供对话、Loop 过程、定义与产出。
-- [后台任务](../src/flow/background.rs) 启动同目录下的 `pinode-cli`，通过临时文件句柄传递输入和记录执行结果。关闭窗口不终止运行。CLI 持有执行锁并控制模型与命令的进程树。
-- [CLI 入口](../src/bin/pinode-cli.rs) 处理全局选项、版本、认证和窗口命令。[flow 子命令](../src/bin/pinode-cli/flow.rs) 调用同一套业务方法并输出文本或 JSON。运行结束时用退出码 3 表示等待，具体原因见 `flow todo`。
-- [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\PiNode\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。
+- [工作区](../src/ui/workspace.rs) 管理项目、工作流、运行与所选节点，[模型选择器](../src/ui/models.rs) 按订阅提供方加载可选模型。左栏显示待办、流程和历史，右栏提供对话、Loop 过程、定义与产出。
+- [后台任务](../src/flow/background.rs) 启动同目录下的 `weft-cli`，通过临时文件句柄传递输入和记录执行结果。关闭窗口不终止运行。CLI 持有执行锁并控制模型与命令的进程树。
+- [CLI 入口](../src/bin/weft-cli.rs) 处理全局选项、版本、认证和窗口命令。[flow 子命令](../src/bin/weft-cli/flow.rs) 调用同一套业务方法并输出文本或 JSON。运行结束时用退出码 3 表示等待，具体原因见 `flow todo`。
+- [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\Weft\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。
 
 ## 定义与调度
 
@@ -17,7 +17,7 @@ PiNode 把工作流定义、一次运行和对话分开保存。定义跟随目�
 
 [调度器](../src/flow.rs) 从 `reads` 推导拓扑顺序。`run.requirement` 是本次需求，`节点ID.产出名` 是上游材料。Agent 用 `deliver` 提交 `gives`，有写权限时另产出代码差异。Command 执行指定参数列表并记录日志，Human 等待审批意见。失败时 `on_fail` 指定回到哪个节点、允许次数和要带回的材料。
 
-[自举流程](../workflows/pinode-dev/workflow.json) 的主路径如下。
+[自举流程](../workflows/weft-dev/workflow.json) 的主路径如下。
 
 ```mermaid
 flowchart LR
@@ -33,15 +33,15 @@ flowchart LR
 
 ## 节点 Loop 与认证
 
-[认证服务](../src/auth.rs) 负责登录、状态查询和复检。[运行时适配](../src/runtime/mod.rs) 把 Claude、GPT 分别映射到 Pi 1.6.1 的 `anthropic`、`openai-codex`。Gemini 通过 [Google OAuth 适配](../src/runtime/gemini.rs) 检查 Antigravity CLI 登录，由 [Gemini 扩展](../assets/gemini.mjs) 在临时目录请求结构化动作。Pi 负责校验和执行工具。OAuth 准备就绪并不保证请求有剩余额度。
+[认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检。[运行时适配](../src/runtime/mod.rs) 把 Claude、GPT 分别映射到 Pi 1.6.1 的 `anthropic`、`openai-codex`。Gemini 通过 [Google OAuth 适配](../src/runtime/gemini.rs) 检查 Antigravity CLI 登录，由 [Gemini 扩展](../assets/gemini.mjs) 在临时目录请求结构化动作。Pi 负责校验和执行工具。OAuth 准备就绪并不保证请求有剩余额度。
 
-[执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理 RPC、超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 启动独立 Pi 会话，等待 [Pi 扩展](../assets/pi-node.mjs) 确认实际模型与认证路径后才发送任务。扩展限制文件路径与工具，检查 Anthropic 额外用量响应头。工作流命令使用本机用户权限，运行前必须审阅命令及其输入。
+[执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理 RPC、超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 启动独立 Pi 会话，等待 [Pi 扩展](../assets/weft-node.mjs) 确认实际模型与认证路径后才发送任务。扩展限制文件路径与工具，检查 Anthropic 额外用量响应头。工作流命令使用本机用户权限，运行前必须审阅命令及其输入。
 
-每个 Agent 默认一个 Loop。显式配置 `agent.worker` 时才开放 `dispatch`。工人的写权限和命令权限受所在节点限制，工人的事件与用量归入同一步。节点级 `agent` 完整替代工作流默认配置。
+每个 Agent 节点为纯单 Loop 执行（节点内编排留待未来白盒子流程方向）。节点级 `agent` 完整替代工作流默认配置。
 
 ## 持久化、观测与重跑
 
-[存储层](../src/flow/store.rs) 默认使用 `%LOCALAPPDATA%\PiNode\flow.sqlite`。`PINODE_FLOW_HOME` 可指定隔离的运行库目录。单库执行锁 `flow.lock` 在等待时释放，异常退出后可识别遗留的运行状态。
+[存储层](../src/flow/store.rs) 默认使用 `%LOCALAPPDATA%\Weft\flow.sqlite`。`WEFT_FLOW_HOME` 可指定隔离的运行库目录。单库执行锁 `flow.lock` 在等待时释放，异常退出后可识别遗留的运行状态。
 
 | 表 | 保存内容 |
 | --- | --- |
@@ -53,7 +53,7 @@ flowchart LR
 
 工作区轮询 SQLite `data_version`，按步骤序号增量加载事件。[时间线](../src/ui/timeline.rs) 合并连续片段。`flow show RUN NODE --events` 可独立检查同一批事件。
 
-[系统工具](../src/sys.rs) 负责创建 Git worktree。每次运行从产品 HEAD 建立 `pinode/run-<编号>` 分支，`runs/<编号>/` 下保存需求、初始工作流、`product` 副本与 `steps` 文件。[代码快照](../src/flow/code.rs) 用独立 Git 索引和 `refs/pinode/` 保留树。重跑前校验分支、工作副本和复用材料，恢复目标步骤前的代码与索引，保留此前产出，重新执行后续步骤。外部系统的变更无法由 Git 撤销。
+[系统工具](../src/sys.rs) 负责创建 Git worktree。每次运行从产品 HEAD 建立 `weft/run-<编号>` 分支，`runs/<编号>/` 下保存需求、初始工作流、`product` 副本与 `steps` 文件。[代码快照](../src/flow/code.rs) 用独立 Git 索引和 `refs/weft/` 保留树。重跑前校验分支、工作副本和复用材料，恢复目标步骤前的代码与索引，保留此前产出，重新执行后续步骤。外部系统的变更无法由 Git 撤销。
 
 ## 对话与提案
 

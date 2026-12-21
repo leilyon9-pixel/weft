@@ -10,8 +10,7 @@ use std::{fmt::Write, fs, path::Path};
 
 const CONTENT_LIMIT: usize = 30_000;
 
-/// `with_worker` says the node's agent has a worker to hand jobs to.
-pub fn system(node: &Node, with_worker: bool) -> String {
+pub fn system(node: &Node) -> String {
     let mut text = format!(
         "你执行一条工作流中的一个节点：{}。\n\n\
          - 当前目录是产品代码的一份独立副本。\n\
@@ -32,42 +31,7 @@ pub fn system(node: &Node, with_worker: bool) -> String {
             node.commands.join("、")
         );
     }
-    if with_worker {
-        text.push_str(
-            "- 需要思考和决策的事自己做。定好具体要写的代码或要查的资料后，用 dispatch 交给工人。\n\
-             - 工人看不到你的上下文，task 要写全目标、涉及的文件、完成标准，以及要不要改文件、要用哪些命令。\n\
-             - 工人一次只做一件事，做完把结果交回给你。他没做成时，你会收到原因，由你决定重派还是自己做。\n",
-        );
-    }
     text.push_str("- 完成后调用 deliver 交出全部产出。没有交付就等于没有完成。\n");
-    text
-}
-
-/// What a worker is told. It sees only the job it is handed.
-pub fn worker_system<'a>(writes: bool, commands: impl Iterator<Item = &'a str>) -> String {
-    let mut text = String::from(
-        "你是工人，只做交给你的这一件事。\n\n\
-         - 当前目录是产品代码的一份独立副本。\n\
-         - 只依据任务给出的内容和当前目录里的内容工作。\n",
-    );
-    text.push_str(if writes {
-        "- 可以读、搜索和修改当前目录里的文件。\n"
-    } else {
-        "- 可以读和搜索当前目录里的文件，不能修改。\n"
-    });
-    let commands: Vec<_> = commands.collect();
-    if commands.is_empty() {
-        text.push_str("- 没有可以运行的命令。\n");
-    } else {
-        let _ = writeln!(
-            text,
-            "- 可以用 run_command 运行这些命令：{}。",
-            commands.join("、")
-        );
-    }
-    text.push_str(
-        "- 做完调用 deliver，在 result 里写做了什么、结果如何、遇到的问题。做不成就如实写原因。\n",
-    );
     text
 }
 

@@ -1,7 +1,7 @@
 use super::background::{Action, Job};
 use super::*;
 use anyhow::{Context, ensure};
-use pinode::flow::{self, Flow, Run, RunStatus, Step, Workflow, WorkflowEntry, WorkflowView};
+use weft::flow::{self, Flow, Run, RunStatus, Step, Workflow, WorkflowEntry, WorkflowView};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -214,7 +214,7 @@ impl App {
             return Ok(());
         };
         let now = Instant::now();
-        let interval = pinode::view_control::POLL_INTERVAL;
+        let interval = weft::view_control::POLL_INTERVAL;
         ctx.request_repaint_after(interval);
         if self.work.poll_at.is_some_and(|at| now < at) {
             return Ok(());

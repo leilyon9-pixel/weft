@@ -1,22 +1,24 @@
-# PiNode
+# Weft
 
-PiNode 是 Windows 原生工作流工作台。你可以在 Git 仓库中通过对话建图、点击节点修改流程、观察每轮工具调用，并在独立工作副本里运行、审批和重跑。桌面端和 `pinode-cli` 使用同一个 Rust 引擎。
+Weft 是 Windows 原生工作流工作台。你可以在 Git 仓库中通过对话建图、点击节点修改流程、观察每轮工具调用，并在独立工作副本里运行、审批和重跑。桌面端和 `weft-cli` 使用同一个 Rust 引擎。
+
+[当前架构](docs/architecture.md)说明已实现的行为。[整体架构与工作线规划（讨论稿）](docs/weft-roadmap.md)梳理角色节点、知识库、工具与工作流的关系，以及后续建设顺序。
 
 ## 构建与启动
 
-准备 Git、Rust stable（支持 2024 edition）和 Node.js 22.19+。执行模型节点和运行离线假模型测试都需要 Pi 1.6.1。推荐按以下方式安装到 PiNode 的本地运行时目录。
+准备 Git、Rust stable（支持 2024 edition）和 Node.js 22.19+。执行模型节点和运行离线假模型测试都需要 Pi 1.6.1。推荐按以下方式安装到 Weft 的本地运行时目录。
 
 ```powershell
-npm.cmd install --prefix "$env:LOCALAPPDATA\PiNode\runtime" @earendil-works/pi-coding-agent@1.6.1
+npm.cmd install --prefix "$env:LOCALAPPDATA\Weft\runtime" @earendil-works/pi-coding-agent@1.6.1
 ./build.ps1
 ./build.ps1 -Test
-$cli = './target/release/pinode-cli.exe'
+$cli = './target/release/weft-cli.exe'
 & $cli --version
 & $cli --help
-./target/release/pinode.exe .
+./target/release/weft.exe .
 ```
 
-首次安装依赖可能需要联网。离线模型测试使用回环服务器和模拟客户端，无需真实订阅。桌面程序与同版本的 `pinode-cli.exe` 要放在一起。开发时可用 `./dev.ps1 -Build` 启动预览副本，避免占用发布文件。
+首次安装依赖可能需要联网。离线模型测试使用回环服务器和模拟客户端，无需真实订阅。桌面程序与同版本的 `weft-cli.exe` 要放在一起。开发时可用 `./dev.ps1 -Build` 启动预览副本，避免占用发布文件。
 
 打开至少有一次提交的本地 Git 仓库。省略路径时先尝试当前目录，也可在欢迎页打开最近项目。
 
@@ -30,7 +32,7 @@ $cli = './target/release/pinode-cli.exe'
 | GPT | Pi 的 ChatGPT OAuth | `openai-codex/gpt-6.2-sol` |
 | Gemini | Antigravity CLI 的 Google OAuth，Pi 负责工具循环 | `google/gemini-4-neon-low` |
 
-Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版本。可使用 PATH 上的 `agy`、`%LOCALAPPDATA%\agy\bin\agy.exe` 或 `%LOCALAPPDATA%\PiNode\runtime\antigravity\antigravity.exe`。模型 ID 以该账号的 `agy models` 输出为准。
+Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版本。可使用 PATH 上的 `agy`、`%LOCALAPPDATA%\agy\bin\agy.exe` 或 `%LOCALAPPDATA%\Weft\runtime\antigravity\antigravity.exe`。模型 ID 以该账号的 `agy models` 输出为准。
 
 ```powershell
 & $cli --project . --json auth status
@@ -46,18 +48,18 @@ Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版�
 1. **选图或建图。** 左栏列出待办、工作流和运行记录。仓库无工作流时直接进入「对话建图」，也可以点「+ 对话新建工作流」或打开外部共享目录。描述需求后核对预览拓扑、节点正文、命令和写入权限。确认后保存到 `workflows/<name>/`，不会覆盖同名目录或自动提交。
 2. **微调节点。** 单击节点打开「对话」，可以切换本轮对话模型。模型只读浏览项目，参考上游产出、运行结果和日志。核对提案差异和下游影响后，可写回源工作流、仅应用到当前运行并重跑，或忽略。选择对话模型本身不会修改节点。也可在「定义与产出」编辑正文和模型。
 3. **运行与审批。** 在画布底部填写需求，按 Ctrl+Enter 执行。「Loop 过程」显示事件、工具调用、日志和代码差异。点「等我处理」中的待办查看材料，人工节点由你通过或打回。关闭桌面窗口不会停止后台运行。
-4. **审阅结果。** 运行从产品仓库 HEAD 开始，未提交的产品改动不会带入。产物留在独立工作副本中。含提交步骤的工作流将成果提交到 `pinode/run-<编号>`，审阅后再合并。运行前确保你信任工作流中的命令。
+4. **审阅结果。** 运行从产品仓库 HEAD 开始，未提交的产品改动不会带入。产物留在独立工作副本中。含提交步骤的工作流将成果提交到 `weft/run-<编号>`，审阅后再合并。运行前确保你信任工作流中的命令。
 
 拖动画布空白处平移，滚轮围绕指针缩放，双击节点或按 Ctrl+0 聚焦。Ctrl+B 和 Ctrl+J 切换两侧面板。顶栏中间可以切换工程、工作流和运行。
 
-## 用 PiNode 开发自身
+## 用 Weft 开发自身
 
-[pinode-dev](workflows/pinode-dev/workflow.json) 依次执行方案、人工确认、实现、构建和测试、验收、提交。默认使用 Claude 单 Loop，也可为不同节点选择不同订阅模型。工作流由 `workflow.json` 和 `nodes/<id>.md` 组成，`reads` 声明输入并形成连线，`on_fail` 指定打回目标与次数。显式配置 `agent.worker` 才会启用 `dispatch`，节点级 `agent` 整组覆盖默认配置。
+[weft-dev](workflows/weft-dev/workflow.json) 依次执行方案、人工确认、实现、构建和测试、验收、提交。每个 Agent 节点为纯单 Loop 执行，默认使用 Claude，也可为不同节点选择不同订阅模型。工作流由 `workflow.json` 和 `nodes/<id>.md` 组成，`reads` 声明输入并形成连线，`on_fail` 指定打回目标与次数，节点级 `agent` 整组覆盖默认配置。
 
 ```powershell
 & $cli --project . --json flow workflows
-& $cli --project . --json flow check workflows/pinode-dev --product .
-& $cli --project . --json flow start workflows/pinode-dev --product . --requirement 需求.md
+& $cli --project . --json flow check workflows/weft-dev --product .
+& $cli --project . --json flow start workflows/weft-dev --product . --requirement 需求.md
 & $cli --project . --json flow todo
 ```
 
@@ -78,7 +80,7 @@ Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版�
 
 ```powershell
 & $cli --project . --json flow architect --model google/gemini-4-neon-low --message '设计三步检查流程，先和我确认需求'
-& $cli --project . --json flow chat workflows/pinode-dev implement --run 1 --model openai-codex/gpt-6.2-sol --message '解释上次失败原因，提出节点修改建议'
+& $cli --project . --json flow chat workflows/weft-dev implement --run 1 --model openai-codex/gpt-6.2-sol --message '解释上次失败原因，提出节点修改建议'
 ```
 
 对话返回的 `id` 是助手消息号。只有待处理提案可以应用。同一提案的三种处理方式互斥。
@@ -91,10 +93,10 @@ Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版�
 
 `flow view DIR` 导出 `workflow`、`bodies` 和推导的 `edges`。`flow save FILE` 校验后保存至项目工作流目录，用 `--dir PATH` 指定原目录或共享目录。`flow edit DIR NODE` 支持 `--body FILE` 和 `--model PROVIDER/MODEL`。
 
-`flow messages SCOPE [--append FILE]` 读写本地历史，文件为 UTF-8 JSON。建图范围示例为 `{"scope":"architect","project":"."}`，节点范围示例为 `{"scope":"node","project":".","workflow":"workflows/pinode-dev","node_id":"implement","run_id":1}`。省略 `run_id` 时单独保存。手动追加的记录不能用作可执行提案。
+`flow messages SCOPE [--append FILE]` 读写本地历史，文件为 UTF-8 JSON。建图范围示例为 `{"scope":"architect","project":"."}`，节点范围示例为 `{"scope":"node","project":".","workflow":"workflows/weft-dev","node_id":"implement","run_id":1}`。省略 `run_id` 时单独保存。手动追加的记录不能用作可执行提案。
 
 ## 本地数据与诊断
 
-运行记录和对话在 `%LOCALAPPDATA%\PiNode\flow.sqlite`，工作副本与步骤文件在 `runs\<编号>\`，构建缓存位于 `cache`。记录可能含代码和日志，按项目敏感数据保管。工作流源文件随仓库进行 Git 版本管理。
+运行记录和对话在 `%LOCALAPPDATA%\Weft\flow.sqlite`，工作副本与步骤文件在 `runs\<编号>\`，构建缓存位于 `cache`。记录可能含代码和日志，按项目敏感数据保管。工作流源文件随仓库进行 Git 版本管理。
 
 桌面打开同一工程时，使用 `& $cli --project . --json view` 查询画布，用 `focus implement` 聚焦节点，用 `fit` 显示全图。更多实现细节见[架构文档](docs/architecture.md)和[开发约定](AGENTS.md)。

@@ -170,7 +170,6 @@ pub struct StepEvent {
 pub enum Conversation {
     Architect {
         project: PathBuf,
-        workflow: Option<PathBuf>,
     },
     Node {
         project: PathBuf,
@@ -180,12 +179,12 @@ pub enum Conversation {
     },
 }
 
-text_enum!(Role { User="user", Assistant="assistant", System="system" });
+text_enum!(Speaker { User="user", Assistant="assistant" });
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
-    pub role: Role,
+    pub role: Speaker,
     pub content: String,
     pub proposal_json: Option<Value>,
 }
@@ -216,10 +215,10 @@ impl Conversation {
                 .to_owned())
         };
         Ok(match self {
-            Self::Architect { project, workflow } => ConversationKey {
+            Self::Architect { project } => ConversationKey {
                 scope: "architect",
                 project: absolute(project)?,
-                workflow: workflow.as_ref().map(absolute).transpose()?,
+                workflow: None,
                 run_id: None,
                 node_id: None,
             },
@@ -395,7 +394,7 @@ impl Store {
         self.append_message(
             scope,
             &Message {
-                role: Role::User,
+                role: Speaker::User,
                 content: user.into(),
                 proposal_json: None,
             },
@@ -434,7 +433,7 @@ impl Store {
                     let project = PathBuf::from(r.get::<_, String>("project")?);
                     let workflow = r.get::<_, Option<String>>("workflow")?.map(PathBuf::from);
                     let scope = if r.get::<_, String>("scope")? == "architect" {
-                        Conversation::Architect { project, workflow }
+                        Conversation::Architect { project }
                     } else {
                         Conversation::Node {
                             project,

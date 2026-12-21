@@ -39,7 +39,7 @@ async function request(client, model, context, options) {
     "--model", model.id, "--settings", JSON.stringify(settings), "--disable-slash-commands",
     "--input-format", "stream-json", "--output-format", "stream-json", "--json-schema", JSON.stringify(schema),
   ];
-  const cwd = await mkdtemp(join(tmpdir(), "pinode-gemini-"));
+  const cwd = await mkdtemp(join(tmpdir(), "weft-gemini-"));
   try {
     const payload = { event: "user", message: { content } };
     const data = await options.onPayload?.(payload, model) ?? payload;
@@ -64,8 +64,8 @@ async function request(client, model, context, options) {
 }
 
 export function registerGemini(pi, id, client) {
-  const provider = "pinode-gemini";
-  const api = "pinode-agy";
+  const provider = "weft-gemini";
+  const api = "weft-agy";
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   function stream(model, context, options = {}) {
     const events = createAssistantMessageEventStream();

@@ -10,7 +10,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "PiNode",
+        "Weft",
         options,
         Box::new(move |cc| Ok(Box::new(ui::App::new(cc, start)))),
     )

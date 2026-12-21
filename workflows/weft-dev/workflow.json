@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "name": "PiNode 开发",
+  "name": "Weft 开发",
   "agent": {
     "executor": "pi",
     "model": "anthropic/claude-opus-5-5",

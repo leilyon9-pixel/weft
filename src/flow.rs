@@ -40,7 +40,7 @@ use store::{Finish, NewStep, Store};
 pub use definition::{Edge, Kind, Node, Workflow, WorkflowEntry, WorkflowView, discover};
 pub use prompt::tail;
 pub use store::{
-    Conversation, Input, Message, Output, Role, Run, RunStatus, SavedMessage, Step, StepEvent,
+    Conversation, Input, Message, Output, Run, RunStatus, SavedMessage, Speaker, Step, StepEvent,
     StepStatus, Trigger, Wait,
 };
 
@@ -104,7 +104,7 @@ impl Verdict {
 
 impl Flow {
     pub fn open() -> Result<Self> {
-        let home = match std::env::var_os("PINODE_FLOW_HOME") {
+        let home = match std::env::var_os("WEFT_FLOW_HOME") {
             Some(home) => PathBuf::from(home),
             None => data_dir()?,
         };
@@ -210,7 +210,7 @@ impl Flow {
     ) -> Result<i64> {
         let source = std::path::absolute(workflow)?;
         let definition = check(&source, Some(product))?;
-        let product = PathBuf::from(git(product, &["rev-parse", "--show-toplevel"])?);
+        let product = crate::sys::git_root(product)?;
         let base = git(&product, &["rev-parse", "HEAD"])?;
         let summary = text
             .lines()
@@ -220,7 +220,7 @@ impl Flow {
 
         let _lock = self.store.lock()?;
         let id = self.store.next_run_id()?;
-        let branch = format!("pinode/run-{id}");
+        let branch = format!("weft/run-{id}");
         git(&product, &["branch", &branch, &base])?;
         let dir = self.run_dir(id);
         definition.save(&dir.join("workflow"))?;
@@ -242,11 +242,6 @@ impl Flow {
         }
         self.advance(id, StartAt::Next, report)?;
         Ok(id)
-    }
-
-    /// Answers the node waiting for the user, then executes the run further.
-    pub fn decide(&self, id: i64, pass: bool, note: &str, report: &dyn Fn(&str)) -> Result<()> {
-        self.decide_step(id, None, pass, note, report)
     }
 
     pub fn decide_step(
@@ -425,7 +420,7 @@ impl Flow {
             git(&product, &["symbolic-ref", "HEAD"])? == branch,
             "运行副本分支已改变"
         );
-        let checkpoint = format!("refs/pinode/run-{id}/{}-before", index + 1);
+        let checkpoint = format!("refs/weft/run-{id}/{}-before", index + 1);
         ensure!(
             git(&product, &["rev-parse", "--verify", &checkpoint])? == target.before,
             "节点开始快照不匹配"
@@ -435,14 +430,14 @@ impl Flow {
         } else {
             "after"
         };
-        let latest = format!("refs/pinode/run-{id}/{}-{end}", last_index + 1);
+        let latest = format!("refs/weft/run-{id}/{}-{end}", last_index + 1);
         let head = git(&product, &["rev-parse", "HEAD"])?;
         let staged = git(&product, &["write-tree"])?;
         ensure!(
-            git_state(&product, &latest, &run.base)? == (head.clone(), staged.clone()),
+            git_state(&product, &latest)? == (head.clone(), staged.clone()),
             "运行副本提交或暂存区已改变，无法安全重跑"
         );
-        let (old_head, old_index) = git_state(&product, &checkpoint, &run.base)?;
+        let (old_head, old_index) = git_state(&product, &checkpoint)?;
         let index_file = self.run_dir(id).join("index");
         let code = Code {
             dir: &product,
@@ -763,12 +758,11 @@ impl Flow {
                 emit: &|kind, payload| self.store.event(step, kind, payload),
                 model: &setup.model,
                 effort: &setup.effort,
-                worker: setup.worker.as_ref(),
                 writes: node.writes,
                 schema: agent::schema(node),
                 product: &session.product,
                 dir: &dir,
-                system: &prompt::system(node, setup.worker.is_some()),
+                system: &prompt::system(node),
                 prompt,
                 commands,
                 env: &session.env()?,
@@ -906,26 +900,18 @@ fn record_git_state(dir: &Path, name: &str) -> Result<()> {
     let index = git(dir, &["write-tree"])?;
     git(
         dir,
-        &["update-ref", &format!("refs/pinode/{name}-index"), &index],
+        &["update-ref", &format!("refs/weft/{name}-index"), &index],
     )?;
     git(
         dir,
-        &["update-ref", &format!("refs/pinode/{name}-head"), "HEAD"],
+        &["update-ref", &format!("refs/weft/{name}-head"), "HEAD"],
     )?;
     Ok(())
 }
 
-fn git_state(dir: &Path, prefix: &str, base: &str) -> Result<(String, String)> {
-    let head_ref = format!("{prefix}-head");
-    // Legacy runs have only file trees. Only accept an untouched branch and index.
-    if git(dir, &["for-each-ref", "--format=%(refname)", &head_ref])?.is_empty() {
-        return Ok((
-            base.to_owned(),
-            git(dir, &["rev-parse", &format!("{base}^{{tree}}")])?,
-        ));
-    }
+fn git_state(dir: &Path, prefix: &str) -> Result<(String, String)> {
     Ok((
-        git(dir, &["rev-parse", "--verify", &head_ref])?,
+        git(dir, &["rev-parse", "--verify", &format!("{prefix}-head")])?,
         git(dir, &["rev-parse", "--verify", &format!("{prefix}-index")])?,
     ))
 }
@@ -984,7 +970,7 @@ fn missing_in(workflow: &Workflow, product: &Path) -> Result<Vec<String>> {
         missing.push("产品目录需要是至少有一次提交的 Git 仓库".into());
         return Ok(missing);
     }
-    let root = PathBuf::from(git(product, &["rev-parse", "--show-toplevel"])?);
+    let root = crate::sys::git_root(product)?;
     let files: BTreeSet<_> = workflow.nodes.iter().flat_map(|n| &n.files).collect();
     for name in files {
         if files::target(&root, name).is_err()
@@ -1059,7 +1045,7 @@ impl Total {
     }
 
     /// The figures stored for one step, zero where they are missing.
-    fn of(usage: &Value) -> Self {
+    pub fn of(usage: &Value) -> Self {
         Self {
             input: usage["input"].as_u64().unwrap_or(0),
             output: usage["output"].as_u64().unwrap_or(0),
@@ -1081,31 +1067,6 @@ pub fn total(steps: &[Step]) -> Total {
         total.cost += usage.cost;
     }
     total
-}
-
-/// A step's figures split into what its agent used itself and what each of
-/// its workers used. The stored figures are the sum of both.
-pub fn split(usage: &Value) -> (Total, Vec<(String, Total)>) {
-    let workers: Vec<_> = usage["workers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|w| {
-            (
-                w["model"].as_str().unwrap_or_default().to_owned(),
-                Total::of(w),
-            )
-        })
-        .collect();
-    let mut own = Total::of(usage);
-    for (_, w) in &workers {
-        own.input = own.input.saturating_sub(w.input);
-        own.output = own.output.saturating_sub(w.output);
-        own.cache_read = own.cache_read.saturating_sub(w.cache_read);
-        own.cache_write = own.cache_write.saturating_sub(w.cache_write);
-        own.cost -= w.cost;
-    }
-    (own, workers)
 }
 
 /// What the recorded steps would have cost at API list prices.

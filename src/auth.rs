@@ -2,6 +2,11 @@
 use crate::runtime;
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
+use std::{
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, RecvTimeoutError},
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,6 +34,18 @@ impl Provider {
             "gemini" => Ok(Self::Gemini),
             _ => bail!("请选择 claude、gpt 或 gemini"),
         }
+    }
+
+    pub fn model_prefix(self) -> &'static str {
+        match self {
+            Self::Claude => "anthropic",
+            Self::Gpt => "openai-codex",
+            Self::Gemini => "google",
+        }
+    }
+
+    pub fn from_model_prefix(prefix: &str) -> Option<Self> {
+        runtime::provider(prefix).ok()
     }
 
     pub fn mode(self) -> &'static str {
@@ -86,6 +103,19 @@ pub fn check(provider: Provider) -> AuthStatus {
     }
 }
 
+/// Model IDs for the provider selector. Execution still checks OAuth separately.
+pub fn models(provider: Provider) -> Result<Vec<String>> {
+    let mut ids = runtime::adapter(provider).models()?;
+    let mut seen = std::collections::BTreeSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    ensure!(
+        !ids.is_empty(),
+        "{} 未返回可选模型，请检查订阅连接",
+        provider.name()
+    );
+    Ok(ids)
+}
+
 pub fn status_all() -> Vec<Connection> {
     Provider::ALL
         .into_iter()
@@ -96,11 +126,9 @@ pub fn status_all() -> Vec<Connection> {
         .collect()
 }
 
-/// Run on a background thread in the desktop. A successful exit alone is not proof of OAuth.
-pub fn launch_login(provider: Provider) -> Result<Connection> {
-    let cmd = runtime::adapter(provider).login()?;
+fn spawn_login(cmd: Command) -> Result<Child> {
     #[cfg(windows)]
-    let exit = {
+    let child = {
         // CREATE_NEW_CONSOLE alone can inherit pipes from CLI --json. ShellExecute
         // gives the login program its own TTY, including when launched from egui.
         let mut launcher = crate::sys::command("powershell.exe");
@@ -116,25 +144,155 @@ pub fn launch_login(provider: Provider) -> Result<Connection> {
             .map(|s| format!("\"{}\"", s.to_string_lossy()))
             .collect::<Vec<_>>()
             .join(" ");
-        launcher.env("PINODE_LOGIN_EXE", cmd.get_program())
-            .env("PINODE_LOGIN_ARGS", args)
+        // A lingering login must not hold a CLI caller's output pipes open.
+        launcher.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .env("WEFT_LOGIN_EXE", cmd.get_program())
+            .env("WEFT_LOGIN_ARGS", args)
             .current_dir(std::env::temp_dir())
             .args(["-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath $env:PINODE_LOGIN_EXE -ArgumentList $env:PINODE_LOGIN_ARGS -WindowStyle Normal -PassThru; $p.WaitForExit(); exit $p.ExitCode"])
-            .status()?
+                "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath $env:WEFT_LOGIN_EXE -ArgumentList $env:WEFT_LOGIN_ARGS -WindowStyle Normal -PassThru; $p.WaitForExit(); exit $p.ExitCode"])
+            .spawn()?
     };
     #[cfg(not(windows))]
-    let exit = {
+    let child = {
         let mut cmd = cmd;
-        cmd.stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()?
+        cmd.stdout(Stdio::from(std::io::stderr())).spawn()?
     };
-    ensure!(exit.success(), "{} 登录已取消或未完成", provider.name());
-    let state = check(provider);
-    ensure!(
-        matches!(state, AuthStatus::Ready(_)),
-        "{} 登录后未通过 OAuth 复检",
-        provider.name()
-    );
-    Ok(Connection { provider, state })
+    Ok(child)
+}
+
+/// The browser can keep Pi's callback socket open after credentials are saved.
+/// Wait for process exit separately so the desktop can publish a verified login.
+pub fn launch_login(provider: Provider) -> Result<Connection> {
+    let adapter = runtime::adapter(provider);
+    let cmd = adapter.login()?;
+    let already_connected = matches!(check(provider), AuthStatus::Ready(_));
+    let previous = adapter.login_revision();
+    let mut child = spawn_login(cmd)?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait().map(|status| status.success()));
+    });
+    let start = Instant::now();
+    wait_for_oauth(
+        provider,
+        already_connected,
+        || {
+            adapter
+                .login_revision()
+                .is_some_and(|stamp| Some(stamp) != previous)
+        },
+        || check(provider),
+        || {
+            ensure!(
+                start.elapsed() < Duration::from_secs(900),
+                "登录超时，请刷新连接状态"
+            );
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(exit) => Ok(Some(exit?)),
+                Err(RecvTimeoutError::Timeout) => Ok(None),
+                Err(RecvTimeoutError::Disconnected) => bail!("登录进程监测中断"),
+            }
+        },
+    )
+}
+
+fn wait_for_oauth(
+    provider: Provider,
+    mut already_connected: bool,
+    changed: impl Fn() -> bool,
+    mut probe: impl FnMut() -> AuthStatus,
+    mut next_exit: impl FnMut() -> Result<Option<bool>>,
+) -> Result<Connection> {
+    loop {
+        let exit = next_exit()?;
+        ensure!(
+            exit != Some(false),
+            "{} 登录已取消或未完成",
+            provider.name()
+        );
+        // Sample the revision *before* probing so an old result cannot confirm a new save.
+        let fresh = exit.is_some() || !already_connected || changed();
+        if !fresh && matches!(provider, Provider::Gpt | Provider::Claude) {
+            continue;
+        }
+        let state = probe();
+        if fresh && matches!(state, AuthStatus::Ready(_)) {
+            return Ok(Connection { provider, state });
+        }
+        if matches!(state, AuthStatus::NotLoggedIn) {
+            already_connected = false;
+        }
+        ensure!(
+            exit.is_none(),
+            "{} 登录后未通过 OAuth 复检",
+            provider.name()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready() -> AuthStatus {
+        AuthStatus::Ready(AccountSummary {
+            mode: Provider::Gpt.mode(),
+            runtime: "openai-codex",
+        })
+    }
+
+    #[test]
+    fn oauth_becomes_ready_while_the_login_process_is_still_running() -> Result<()> {
+        let mut states = [
+            AuthStatus::NotLoggedIn,
+            AuthStatus::Error("暂不可用".into()),
+            ready(),
+        ]
+        .into_iter();
+        let row = wait_for_oauth(
+            Provider::Gpt,
+            false,
+            || false,
+            || states.next().expect("must stop probing once ready"),
+            || Ok(None),
+        )?;
+        assert!(matches!(row.state, AuthStatus::Ready(_)));
+        assert!(states.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn relogin_waits_for_a_new_save_and_verifies_oauth_before_exit() -> Result<()> {
+        let tick = std::cell::Cell::new(0);
+        let mut states = [AuthStatus::NotLoggedIn, ready()].into_iter();
+        let row = wait_for_oauth(
+            Provider::Gpt,
+            true,
+            || tick.get() >= 2,
+            || states.next().unwrap(),
+            || {
+                tick.set(tick.get() + 1);
+                assert!(tick.get() <= 3);
+                Ok(None)
+            },
+        )?;
+        assert_eq!(tick.get(), 3);
+        assert!(matches!(row.state, AuthStatus::Ready(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_and_exit_without_oauth_are_not_success() {
+        let cancelled = wait_for_oauth(Provider::Gpt, true, || false, ready, || Ok(Some(false)));
+        assert!(cancelled.unwrap_err().to_string().contains("取消"));
+        let no_oauth = wait_for_oauth(
+            Provider::Gpt,
+            false,
+            || true,
+            || AuthStatus::NotLoggedIn,
+            || Ok(Some(true)),
+        );
+        assert!(no_oauth.unwrap_err().to_string().contains("复检"));
+    }
 }

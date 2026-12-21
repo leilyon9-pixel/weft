@@ -1,15 +1,12 @@
-use pinode::flow::background;
+use weft::flow::background;
 mod canvas;
 mod chat;
 #[cfg(windows)]
 mod chrome;
 mod composer;
-#[expect(
-    dead_code,
-    reason = "Preserve the shared design controls, including the legacy wire drawing helper"
-)]
 mod design;
 mod inspector;
+mod models;
 mod sidebar;
 mod timeline;
 mod title_bar;
@@ -20,7 +17,7 @@ use anyhow::Result;
 use canvas::Canvas;
 use design::*;
 use eframe::egui::{self, Pos2, Rect, RichText, Stroke, vec2};
-use pinode::{sys, view_control::Server};
+use weft::{sys, view_control::Server};
 use std::path::{Path, PathBuf};
 
 const FONT_SETTING: &str = "ui-font.txt";
@@ -53,7 +50,7 @@ enum Tab {
 pub struct App {
     project: Option<PathBuf>,
     recent: Vec<PathBuf>,
-    db: Option<pinode::flow::Flow>,
+    db: Option<weft::flow::Flow>,
     #[cfg(test)]
     _isolated: tempfile::TempDir,
     work: workspace::Workspace,
@@ -66,6 +63,7 @@ pub struct App {
     open_error: Option<String>,
     font: String,
     connections: title_bar::Connections,
+    model_lists: models::ModelLists,
     canvas: Canvas,
     composer: Option<composer::Composer>,
     show_left: bool,
@@ -93,11 +91,11 @@ impl App {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         #[cfg(not(test))]
-        let db = pinode::flow::Flow::open();
+        let db = weft::flow::Flow::open();
         #[cfg(test)]
         let isolated = tempfile::tempdir().unwrap();
         #[cfg(test)]
-        let db = pinode::flow::Flow::open_in(isolated.path().into());
+        let db = weft::flow::Flow::open_in(isolated.path().into());
         let db_error = db.as_ref().err().map(|e| format!("{e:#}"));
         let mut app = Self {
             db: db.ok(),
@@ -115,6 +113,7 @@ impl App {
             open_error: None,
             font,
             connections: Default::default(),
+            model_lists: Default::default(),
             canvas: Canvas::default(),
             composer: None,
             show_left: true,
@@ -144,12 +143,12 @@ impl App {
     }
 
     fn open(&mut self, path: &Path) -> Result<()> {
-        let root = PathBuf::from(sys::git(path, &["rev-parse", "--show-toplevel"])?);
+        let root = sys::git_root(path)?;
         let mut workspace = workspace::Workspace::default();
         if let Some(db) = &self.db {
             workspace.reload_runs(db, &root)?;
         }
-        workspace.definitions = pinode::flow::discover(&root)?;
+        workspace.definitions = weft::flow::discover(&root)?;
         if self.project.as_ref() != Some(&root) {
             self.view_control = None;
             self.view_control = Server::start(&root).ok();
@@ -169,7 +168,7 @@ impl App {
             .work
             .runs
             .iter()
-            .find(|r| r.status == pinode::flow::RunStatus::Running)
+            .find(|r| r.status == weft::flow::RunStatus::Running)
             .map(|r| r.id);
         if let Some(id) = active {
             self.show_run(id)?;
@@ -226,7 +225,9 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(windows)]
         chrome::resize_border(ctx);
-        self.connections.poll();
+        if self.connections.poll() {
+            self.model_lists = Default::default();
+        }
         let result = self.chat.poll(ctx);
         self.report(result);
         let polled = self.poll_workspace(ctx);
@@ -246,7 +247,7 @@ impl eframe::App for App {
                             if icon_button(ui, icon::X, "关闭错误提示").clicked() {
                                 self.last_error = None;
                             }
-                            if button(ui, "查看详情", Kind::Secondary).clicked() {
+                            if button(ui, "查看详情", ButtonKind::Secondary).clicked() {
                                 self.detail = Some(("操作未完成".into(), message.clone()));
                             }
                             ui.add(egui::Label::new(first_line(&message)).truncate())

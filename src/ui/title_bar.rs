@@ -1,7 +1,7 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Ui, pos2};
 
-use pinode::auth::{self, AuthStatus, Connection, Provider};
+use weft::auth::{self, AuthStatus, Connection, Provider};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[derive(Default)]
@@ -23,28 +23,42 @@ impl Connections {
         self.error = None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let error = login
-                .and_then(|p| auth::launch_login(p).err())
-                .map(|e| e.to_string());
-            let _ = tx.send((auth::status_all(), error));
+            let result = match login {
+                None => (auth::status_all(), None),
+                Some(provider) => match auth::launch_login(provider) {
+                    Ok(row) => (vec![row], None),
+                    Err(e) => {
+                        let row = Connection {
+                            provider,
+                            state: auth::check(provider),
+                        };
+                        (vec![row], Some(e.to_string()))
+                    }
+                },
+            };
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
 
-    pub(super) fn poll(&mut self) {
+    pub(super) fn poll(&mut self) -> bool {
         let Some(rx) = &self.pending else {
-            return;
+            return false;
         };
         match rx.try_recv() {
             Ok((rows, error)) => {
-                self.rows = rows;
+                for row in rows {
+                    self.rows.retain(|old| old.provider != row.provider);
+                    self.rows.push(row);
+                }
                 self.error = error;
             }
             Err(TryRecvError::Disconnected) => self.error = Some("认证检查已中断".into()),
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return false,
         }
         self.pending = None;
         self.signing_in = None;
+        true
     }
 
     fn menu(&mut self, ui: &mut Ui) {
@@ -59,7 +73,7 @@ impl Connections {
             ui.label(title(t, "订阅连接", 14.));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled_ui(idle, |ui| button(ui, "刷新", Kind::Ghost))
+                    .add_enabled_ui(idle, |ui| button(ui, "刷新", ButtonKind::Ghost))
                     .inner
                     .clicked()
                 {
@@ -103,9 +117,9 @@ impl Connections {
                     let ready = matches!(state, Some(AuthStatus::Ready(_)));
                     let caption = if ready { "重新登录" } else { "登录" };
                     let kind = if ready {
-                        Kind::Secondary
+                        ButtonKind::Secondary
                     } else {
-                        Kind::Primary
+                        ButtonKind::Primary
                     };
                     if ui
                         .add_enabled_ui(idle, |ui| button(ui, caption, kind))
@@ -173,20 +187,20 @@ impl App {
                     });
                 });
                 if workspace {
-                    self.command_box(ui, bar);
+                    self.workspace_switcher(ui, bar);
                 }
             });
     }
 
     /// Project name in the middle of the title bar; clicking switches project.
-    fn command_box(&mut self, ui: &mut Ui, bar: Rect) {
+    fn workspace_switcher(&mut self, ui: &mut Ui, bar: Rect) {
         let project = self.project.as_deref();
         let t = theme(ui.ctx());
         let rect = Rect::from_center_size(
             bar.center(),
             vec2((bar.width() - 560.).clamp(160., 440.), 24.),
         );
-        let response = ui.interact(rect, ui.id().with("command_box"), Sense::click());
+        let response = ui.interact(rect, ui.id().with("workspace_switcher"), Sense::click());
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "切换工程"));
         let p = ui.painter();
@@ -371,6 +385,43 @@ fn theme_card(ui: &mut Ui, candidate: &Theme, selected: bool) -> egui::Response 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_gpt_login_replaces_only_the_pending_row() {
+        let (tx, rx) = mpsc::channel();
+        let mut menu = Connections {
+            rows: Provider::ALL
+                .into_iter()
+                .map(|provider| Connection {
+                    provider,
+                    state: AuthStatus::NotLoggedIn,
+                })
+                .collect(),
+            pending: Some(rx),
+            signing_in: Some(Provider::Gpt),
+            ..Default::default()
+        };
+        tx.send((
+            vec![Connection {
+                provider: Provider::Gpt,
+                state: AuthStatus::Ready(auth::AccountSummary {
+                    mode: Provider::Gpt.mode(),
+                    runtime: "openai-codex",
+                }),
+            }],
+            None,
+        ))
+        .unwrap();
+        menu.poll();
+        assert!(menu.pending.is_none() && menu.signing_in.is_none());
+        assert_eq!(menu.rows.len(), 3);
+        for row in menu.rows {
+            assert_eq!(
+                matches!(row.state, AuthStatus::Ready(_)),
+                row.provider == Provider::Gpt
+            );
+        }
+    }
 
     #[test]
     fn login_result_updates_the_connections_menu_in_both_themes() {

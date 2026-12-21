@@ -132,9 +132,9 @@ impl App {
                     format!("{state}  {elapsed}")
                 };
                 let dot = match item.status {
-                    pinode::flow::RunStatus::Done => "通过",
-                    pinode::flow::RunStatus::Waiting
-                        if item.wait != Some(pinode::flow::Wait::Confirm) =>
+                    weft::flow::RunStatus::Done => "通过",
+                    weft::flow::RunStatus::Waiting
+                        if item.wait != Some(weft::flow::Wait::Confirm) =>
                     {
                         "中断"
                     }

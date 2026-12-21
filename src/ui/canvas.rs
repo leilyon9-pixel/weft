@@ -1,14 +1,14 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Vec2, pos2};
-use pinode::flow::Kind as NodeKind;
-use pinode::view_control::ViewState;
+use weft::flow::Kind;
+use weft::view_control::ViewState;
 use std::collections::HashSet;
 
 const MIN_ZOOM: f32 = 0.16;
 const READABLE_ZOOM: f32 = 0.60;
 const MAX_ZOOM: f32 = 1.90;
 
-use pinode::flow::{self, Step, WorkflowView};
+use weft::flow::{self, Step, WorkflowView};
 use std::collections::HashMap;
 const ROW: f32 = 86.;
 struct ReturnLink {
@@ -21,7 +21,7 @@ struct ReturnLink {
 struct Card {
     id: String,
     title: String,
-    kind: NodeKind,
+    kind: Kind,
     status: String,
     caption: String,
     activity: String,
@@ -94,7 +94,7 @@ impl Canvas {
             layers[layer].push(i);
             indices.insert(node.id.as_str(), i);
             let caption = match node.kind {
-                NodeKind::Agent => workflow
+                Kind::Agent => workflow
                     .agent(node)
                     .map(|a| {
                         a.model
@@ -103,8 +103,8 @@ impl Canvas {
                             .to_owned()
                     })
                     .unwrap_or_default(),
-                NodeKind::Command => node.run.join(" · "),
-                NodeKind::Human => "人工审批".into(),
+                Kind::Command => node.run.join(" · "),
+                Kind::Human => "人工审批".into(),
             };
             canvas.cards.push(Card {
                 id: node.id.clone(),
@@ -625,9 +625,9 @@ fn draw_card(
     }
     let at = |x, y| r.min + vec2(x, y) * zoom;
     let symbol = match node.kind {
-        NodeKind::Agent => icon::ROBOT,
-        NodeKind::Command => icon::TERMINAL,
-        NodeKind::Human => icon::USER,
+        Kind::Agent => icon::ROBOT,
+        Kind::Command => icon::TERMINAL,
+        Kind::Human => icon::USER,
     };
     glyph(&clipped, at(16., 17.), symbol, 16. * zoom, t.fg2, false);
     let size = 13. * zoom;
@@ -789,21 +789,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vertical_dependencies_render_with_bounded_geometry() {
+    fn vertical_wire_renders_with_bounded_geometry() {
         let ctx = egui::Context::default();
         let frame = ctx.run(egui::RawInput::default(), |ctx| {
-            let cards = [
-                Rect::from_min_size(pos2(32., 56.), CARD),
-                Rect::from_min_size(pos2(32., 164.), CARD),
-            ];
-            draw_connections(
-                &ctx.debug_painter(),
-                &cards,
-                &[(0, 1)],
-                Some(0),
-                theme(ctx),
-                1.,
-            );
+            let from = pos2(140., 120.);
+            let to = pos2(140., 228.);
+            wire(&ctx.debug_painter(), from, to, false, theme(ctx).branch, 1., true);
         });
         assert!((2..32).contains(&frame.shapes.len()));
     }
@@ -853,13 +844,13 @@ mod tests {
     }
 
     #[test]
-    fn pinode_dev_layout_and_string_focus_work_in_both_themes() -> Result<()> {
-        use pinode::view_control::{self, Command};
+    fn weft_dev_layout_and_string_focus_work_in_both_themes() -> Result<()> {
+        use weft::view_control::{self, Command};
         use std::time::{Duration, Instant};
         let repo = tempfile::tempdir()?;
         sys::git(repo.path(), &["init"])?;
-        let source = flow::Workflow::load(Path::new("workflows/pinode-dev"))?;
-        source.save(&repo.path().join("workflows/pinode-dev"))?;
+        let source = flow::Workflow::load(Path::new("workflows/weft-dev"))?;
+        source.save(&repo.path().join("workflows/weft-dev"))?;
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, Some(repo.path().into()));
@@ -905,7 +896,7 @@ mod tests {
             assert_eq!(state.node_id.as_deref(), Some("approve"));
             assert_eq!(state.tab.as_deref(), Some("chat"));
             assert_eq!(state.nodes.len(), 6);
-            assert!(state.workflow.unwrap().ends_with("workflows/pinode-dev"));
+            assert!(state.workflow.unwrap().ends_with("workflows/weft-dev"));
         }
         Ok(())
     }
@@ -1014,7 +1005,7 @@ mod tests {
             canvas.cards.push(Card {
                 id: id.into(),
                 title: id.into(),
-                kind: NodeKind::Command,
+                kind: Kind::Command,
                 status: "未运行".into(),
                 caption: String::new(),
                 activity: String::new(),

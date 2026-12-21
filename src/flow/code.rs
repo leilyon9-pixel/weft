@@ -1,5 +1,5 @@
 //! Product code as a run sees it: snapshots, restoring one, and the changes a
-//! run has made. Snapshots are bare trees under `refs/pinode/`, so the branch
+//! run has made. Snapshots are bare trees under `refs/weft/`, so the branch
 //! to be delivered keeps only the commits the workflow makes.
 
 use crate::sys::{command, git_output};
@@ -41,7 +41,7 @@ impl Code<'_> {
         }
         self.run(&["add", "-A"])?;
         let tree = self.run(&["write-tree"])?;
-        self.run(&["update-ref", &format!("refs/pinode/{name}"), &tree])?;
+        self.run(&["update-ref", &format!("refs/weft/{name}"), &tree])?;
         Ok(tree)
     }
 

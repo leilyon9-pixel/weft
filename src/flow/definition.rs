@@ -37,16 +37,6 @@ pub struct Agent {
     executor: String,
     pub model: String,
     pub effort: String,
-    /// Takes the concrete jobs the node's agent hands out. Without one the
-    /// agent does everything itself.
-    pub worker: Option<Worker>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Worker {
-    pub model: String,
-    pub effort: String,
 }
 
 /// What is wrong with a model and its effort, if anything.
@@ -202,7 +192,7 @@ fn definition_lock(write: bool) -> Result<fs::File> {
     Ok(lock)
 }
 
-const PREVIOUS: &str = ".pinode-previous";
+const PREVIOUS: &str = ".weft-previous";
 
 #[derive(Serialize)]
 pub struct WorkflowEntry {
@@ -240,7 +230,7 @@ pub fn discover(project: &Path) -> Result<Vec<WorkflowEntry>> {
 }
 
 impl Workflow {
-    /// Edit the source only. Preserve inherited effort and optional worker.
+    /// Edit the source only. Preserve inherited effort.
     pub fn edit_node(&mut self, id: &str, body: Option<String>, model: Option<&str>) -> Result<()> {
         let node = self.node(id)?;
         if let Some(model) = model {
@@ -420,7 +410,7 @@ impl Workflow {
             }
             changes.push((name, file, exists));
         }
-        // An atomic rename switches PiNode readers to the old snapshot until
+        // An atomic rename switches Weft readers to the old snapshot until
         // every replacement has succeeded. This also covers process termination.
         fs::rename(&originals, &previous)?;
         let mut applied = 0;
@@ -626,11 +616,6 @@ impl Workflow {
                         }
                         for problem in model_problems(&agent.model, &agent.effort) {
                             report(problem);
-                        }
-                        if let Some(worker) = &agent.worker {
-                            for problem in model_problems(&worker.model, &worker.effort) {
-                                report(format!("工人：{problem}"));
-                            }
                         }
                     }
                     Err(e) => report(format!("{e:#}")),

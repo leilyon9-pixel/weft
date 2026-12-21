@@ -115,7 +115,7 @@ pub(super) const RIGHT_WIDTH: f32 = 264.;
 pub(super) const DOCK_WIDTH: f32 = 720.;
 
 fn theme_id() -> egui::Id {
-    egui::Id::new("pinode-theme")
+    egui::Id::new("weft-theme")
 }
 
 pub(super) fn theme(ctx: &egui::Context) -> &'static Theme {
@@ -417,22 +417,6 @@ pub(super) fn caret(
     );
 }
 
-/// Chevron for collapsible sections, pointing down once open.
-pub(super) fn disclosure(ui: &mut Ui, openness: f32, response: &Response) {
-    glyph(
-        ui.painter(),
-        response.rect.center(),
-        if openness > 0.5 {
-            icon::CARET_DOWN
-        } else {
-            icon::CARET_RIGHT
-        },
-        14.,
-        ui.style().interact(response).fg_stroke.color,
-        false,
-    );
-}
-
 pub(super) fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
     icon_button_with(ui, icon, tip, 28., false)
 }
@@ -487,18 +471,18 @@ pub(super) fn focus_ring(ui: &Ui, response: &Response) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(super) enum ButtonKind {
     Primary,
     Secondary,
     Ghost,
 }
 
-pub(super) fn button(ui: &mut Ui, text: &str, kind: Kind) -> Response {
+pub(super) fn button(ui: &mut Ui, text: &str, kind: ButtonKind) -> Response {
     let t = theme(ui.ctx());
     let (fill, color) = match kind {
-        Kind::Primary => (Some(t.btn), t.btnfg),
-        Kind::Secondary => (Some(t.chip), t.fg),
-        Kind::Ghost => (None, t.fg),
+        ButtonKind::Primary => (Some(t.btn), t.btnfg),
+        ButtonKind::Secondary => (Some(t.chip), t.fg),
+        ButtonKind::Ghost => (None, t.fg),
     };
     let mut b = egui::Button::new(RichText::new(text).color(color))
         .stroke(Stroke::NONE)
@@ -689,101 +673,11 @@ pub(super) fn port(p: &Painter, center: Pos2, t: &Theme, color: Color32, zoom: f
     );
 }
 
-pub(super) fn kind_name(kind: pinode::flow::Kind) -> &'static str {
-    use pinode::flow::Kind;
+pub(super) fn kind_name(kind: weft::flow::Kind) -> &'static str {
+    use weft::flow::Kind;
     match kind {
         Kind::Agent => "Agent",
         Kind::Command => "Command",
         Kind::Human => "Human",
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Side {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-fn facing(a: Rect, b: Rect) -> Side {
-    let delta = b.center() - a.center();
-    if delta.x.abs() >= a.width() || (delta.y.abs() < a.height() && delta.x.abs() > delta.y.abs()) {
-        if delta.x >= 0. {
-            Side::Right
-        } else {
-            Side::Left
-        }
-    } else if delta.y >= 0. {
-        Side::Bottom
-    } else {
-        Side::Top
-    }
-}
-
-// Node dependencies. Spread the incident edges in their neighbours' visual
-// order so forks remain distinguishable when a card moves from one side of its
-// parent to the other.
-pub(super) fn draw_connections(
-    p: &Painter,
-    cards: &[Rect],
-    links: &[(usize, usize)],
-    selected: Option<usize>,
-    theme: &Theme,
-    zoom: f32,
-) {
-    use std::collections::HashMap;
-    let mut sides = HashMap::<(usize, Side), Vec<(usize, usize, f32)>>::new();
-    let mut ends = vec![[Pos2::ZERO; 2]; links.len()];
-    for (edge, &(src, dst)) in links.iter().enumerate() {
-        for (end, (node, peer)) in [(src, dst), (dst, src)].into_iter().enumerate() {
-            let side = facing(cards[node], cards[peer]);
-            let center = cards[peer].center();
-            let order = match side {
-                Side::Left | Side::Right => center.y,
-                _ => center.x,
-            };
-            sides
-                .entry((node, side))
-                .or_default()
-                .push((edge, end, order));
-        }
-    }
-    for ((node, side), mut group) in sides {
-        let r = cards[node];
-        group.sort_by(|a, b| a.2.total_cmp(&b.2));
-        let slots = (group.len() + 1) as f32;
-        for (i, (edge, end, _)) in group.into_iter().enumerate() {
-            let f = (i + 1) as f32 / slots;
-            ends[edge][end] = match side {
-                Side::Right => r.right_top().lerp(r.right_bottom(), f),
-                Side::Left => r.left_top().lerp(r.left_bottom(), f),
-                Side::Top => r.left_top().lerp(r.right_top(), f),
-                Side::Bottom => r.left_bottom().lerp(r.right_bottom(), f),
-            };
-        }
-    }
-    for (&[from, to], &(src, dst)) in ends.iter().zip(links) {
-        let color = match selected {
-            Some(id) if id == src => theme.accent,
-            Some(id) if id != dst => theme.branch.gamma_multiply(0.44),
-            _ => theme.branch,
-        };
-        let horizontal = matches!(facing(cards[src], cards[dst]), Side::Left | Side::Right);
-        wire(p, from, to, horizontal, color, zoom, true);
-        let direction = match facing(cards[dst], cards[src]) {
-            Side::Left => Vec2::RIGHT,
-            Side::Right => Vec2::LEFT,
-            Side::Top => Vec2::DOWN,
-            Side::Bottom => Vec2::UP,
-        };
-        let tip = to - direction * zoom;
-        let base = tip - direction * (8. * zoom);
-        let wing = direction.rot90() * (4. * zoom);
-        p.add(egui::Shape::convex_polygon(
-            vec![tip, base + wing, base - wing],
-            color,
-            Stroke::NONE,
-        ));
     }
 }

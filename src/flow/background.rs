@@ -37,7 +37,7 @@ pub struct Job {
 impl Job {
     pub fn launch(project: &Path, action: Action) -> Result<Self> {
         let cli = std::env::current_exe()?
-            .with_file_name(format!("pinode-cli{}", std::env::consts::EXE_SUFFIX));
+            .with_file_name(format!("weft-cli{}", std::env::consts::EXE_SUFFIX));
         Self::spawn(sys::command(&cli), project, action)
     }
 

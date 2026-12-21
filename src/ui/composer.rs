@@ -126,7 +126,7 @@ impl Composer {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         send |= ui
                             .add_enabled_ui(ready, |ui| {
-                                button(ui, &format!("{}  {action}", icon::ARROW_UP), Kind::Primary)
+                                button(ui, &format!("{}  {action}", icon::ARROW_UP), ButtonKind::Primary)
                             })
                             .inner
                             .on_hover_text(format!("{action} · Ctrl+Enter"))

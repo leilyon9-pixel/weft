@@ -2,7 +2,7 @@
 //! scripted server on this machine, so nothing here needs a login or network.
 
 use anyhow::{Context, Result, bail, ensure};
-use pinode::sys::git;
+use weft::sys::git;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -69,9 +69,9 @@ impl Lab {
             &product,
             &[
                 "-c",
-                "user.name=PiNode",
+                "user.name=Weft",
                 "-c",
-                "user.email=pinode@localhost",
+                "user.email=weft@localhost",
                 "-c",
                 "commit.gpgsign=false",
                 "commit",
@@ -131,11 +131,11 @@ impl Lab {
     }
 
     fn command_with(&self, front: [&str; 2], args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pinode-cli"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_weft-cli"));
         cmd.args(front)
             .args(args)
             .current_dir(self.root.path())
-            .env("PINODE_FLOW_HOME", self.path("home"))
+            .env("WEFT_FLOW_HOME", self.path("home"))
             .env("PI_CODING_AGENT_DIR", self.path("profile"))
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_OAUTH_TOKEN");
@@ -356,7 +356,7 @@ fn agent_changes_the_copy_within_its_limits_and_a_command_checks_it() -> Result<
     // The branch to deliver holds no snapshot commits.
     let range = git(
         &lab.path("product"),
-        &["rev-list", "--count", "HEAD..pinode/run-1"],
+        &["rev-list", "--count", "HEAD..weft/run-1"],
     )?;
     assert_eq!(range, "0");
     Ok(())
@@ -428,16 +428,6 @@ fn list_shows_zero_usage_for_runs_without_agents() -> Result<()> {
     Ok(())
 }
 
-/// An implement node whose agent hands concrete jobs to a worker.
-fn supervised() -> Value {
-    let mut node = implement();
-    node["agent"] = json!({
-        "executor": "pi", "model": "local/scripted", "effort": "off",
-        "worker": {"model": "local/scripted", "effort": "off"},
-    });
-    node
-}
-
 fn tool_names(request: &Value) -> Vec<&str> {
     request["tools"]
         .as_array()
@@ -445,140 +435,6 @@ fn tool_names(request: &Value) -> Vec<&str> {
         .flatten()
         .filter_map(|tool| tool["name"].as_str())
         .collect()
-}
-
-#[test]
-fn the_agent_hands_a_job_to_a_worker_and_both_are_counted() -> Result<()> {
-    let lab = Lab::new(json!([supervised()]))?;
-    lab.script([
-        Reply::Call(
-            "dispatch",
-            json!({"task": "把 greeting.txt 改成 hello", "writes": true, "commands": ["version"]}),
-        ),
-        // The worker's turn.
-        Reply::Call(
-            "write",
-            json!({"path": "greeting.txt", "content": "hello\n"}),
-        ),
-        Reply::Call("deliver", json!({"result": "改好了"})),
-        deliver(),
-    ]);
-    let run = lab.start(0)?;
-    let worktree = PathBuf::from(run["worktree"].as_str().unwrap());
-    assert_eq!(
-        fs::read_to_string(worktree.join("greeting.txt"))?,
-        "hello\n"
-    );
-
-    let requests = lab.requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
-    assert!(tool_names(&requests[0]).contains(&"dispatch"));
-    // The worker gets the job, its limits and nothing else, and cannot hand on.
-    let worker = requests[1].to_string();
-    assert!(worker.contains("把 greeting.txt 改成 hello"));
-    assert!(worker.contains("你是工人"));
-    assert!(!worker.contains("按需求做"));
-    let names = tool_names(&requests[1]);
-    for expected in ["write", "run_command", "deliver"] {
-        assert!(names.contains(&expected), "{names:?}");
-    }
-    assert!(!names.contains(&"dispatch"));
-    // The agent hears what the worker made of it.
-    assert!(requests[3].to_string().contains("改好了"));
-    drop(requests);
-
-    let step = &lab.invoke(&["show", "1", "implement"], 0)?["steps"][0];
-    let usage = &step["usage"];
-    assert_eq!(usage["input"], 4000);
-    assert_eq!(usage["workers"].as_array().unwrap().len(), 1);
-    assert_eq!(usage["workers"][0]["model"], "local/scripted");
-    assert_eq!(usage["workers"][0]["input"], 2000);
-    assert!(usage["cost"].as_f64().unwrap() > usage["workers"][0]["cost"].as_f64().unwrap());
-    let dir = PathBuf::from(step["dir"].as_str().unwrap()).join("workers/1");
-    assert_eq!(
-        fs::read_to_string(dir.join("task.md"))?,
-        "把 greeting.txt 改成 hello"
-    );
-    assert_eq!(fs::read_to_string(dir.join("result.md"))?, "改好了");
-
-    // The run's total counts the worker too, and the text lists it apart.
-    assert_eq!(lab.invoke(&["list"], 0)?["runs"][0]["usage"]["input"], 4000);
-    let text = lab.text(&["show", "1", "implement"])?;
-    assert!(text.contains("  工人 1 · local/scripted · 2,0"), "{text}");
-    Ok(())
-}
-
-#[test]
-fn a_worker_gets_no_more_than_its_node_allows() -> Result<()> {
-    // The node cannot write and may only run `version`.
-    let mut node = supervised();
-    node["writes"] = json!(false);
-    let lab = Lab::new(json!([node]))?;
-    lab.script([
-        Reply::Call("dispatch", json!({"task": "改文件", "writes": true})),
-        Reply::Call(
-            "dispatch",
-            json!({"task": "跑命令", "commands": ["has-hello"]}),
-        ),
-        deliver(),
-    ]);
-    lab.start(0)?;
-    let requests = lab.requests.lock().unwrap();
-    // Neither job reached a worker: only the agent asked the model.
-    assert_eq!(requests.len(), 3);
-    assert!(requests[1].to_string().contains("不能修改文件"));
-    // A command outside the node's list is already refused by the tool's own
-    // argument check.
-    assert!(
-        requests[2]
-            .to_string()
-            .contains("expected one of [\\\"version\\\"]")
-    );
-    Ok(())
-}
-
-#[test]
-fn a_failed_worker_tells_the_agent_why_and_extra_usage_ends_the_step() -> Result<()> {
-    let lab = Lab::new(json!([supervised()]))?;
-    lab.script([
-        Reply::Call("dispatch", json!({"task": "改问候"})),
-        Reply::Refuse,
-        deliver(),
-    ]);
-    let run = lab.start(0)?;
-    assert_eq!(run["run"]["status"], "完成");
-    {
-        let requests = lab.requests.lock().unwrap();
-        let answer = requests[2].to_string();
-        assert!(
-            answer.contains("工人没有完成") && answer.contains("scripted refusal"),
-            "{answer}"
-        );
-    }
-    let usage = &lab.invoke(&["show", "1", "implement"], 0)?["steps"][0]["usage"];
-    assert_eq!(usage["workers"].as_array().unwrap().len(), 1);
-
-    lab.script([
-        Reply::Call("dispatch", json!({"task": "改问候"})),
-        Reply::Extra(
-            "write",
-            json!({"path": "greeting.txt", "content": "hello\n"}),
-        ),
-    ]);
-    let run = lab.start(3)?;
-    assert_eq!(run["run"]["wait"], "额外用量");
-    Ok(())
-}
-
-#[test]
-fn without_a_worker_the_agent_has_no_dispatch() -> Result<()> {
-    let lab = Lab::new(json!([implement()]))?;
-    lab.script([deliver()]);
-    lab.start(0)?;
-    let requests = lab.requests.lock().unwrap();
-    assert!(!tool_names(&requests[0]).contains(&"dispatch"));
-    assert!(!requests[0].to_string().contains("dispatch"));
-    Ok(())
 }
 
 #[test]
@@ -715,29 +571,26 @@ fn killed_and_stopped_runs_end_their_processes_and_can_continue() -> Result<()> 
 }
 
 #[test]
-fn stopping_a_run_ends_the_command_its_worker_is_running() -> Result<()> {
-    let mut node = supervised();
+fn stopping_a_run_ends_the_command_its_agent_is_running() -> Result<()> {
+    let mut node = implement();
     node["commands"] = json!(["slow"]);
     let lab = Lab::new(json!([node]))?;
-    lab.script([
-        Reply::Call("dispatch", json!({"task": "慢慢做", "commands": ["slow"]})),
-        Reply::Call("run_command", json!({"name": "slow"})),
-    ]);
-    let mut child = lab.start_slow("1", "工人 1 · run_command slow")?;
+    lab.script([Reply::Call("run_command", json!({"name": "slow"}))]);
+    let mut child = lab.start_slow("1", "run_command slow")?;
     let trace = lab.invoke(&["show", "1", "--events"], 0)?;
     assert!(
         trace["events"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["kind"] == "tool_start" && e["payload"]["worker"] == 1)
+            .any(|e| e["kind"] == "tool_start" && e["payload"]["toolName"] == "run_command")
     );
     lab.invoke(&["stop", "1"], 0)?;
     assert_eq!(child.wait()?.code(), Some(1));
     assert_eq!(lab.invoke(&["show", "1"], 0)?["run"]["status"], "已停止");
     write(&lab.path("release"), "")?;
     thread::sleep(Duration::from_secs(1));
-    assert!(!lab.path("late.txt").exists(), "工人的命令还在运行");
+    assert!(!lab.path("late.txt").exists(), "agent 运行的命令还在运行");
     Ok(())
 }
 
@@ -751,7 +604,7 @@ fn missing_conditions_are_listed_together_and_nothing_starts() -> Result<()> {
     let mut workflow: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
     workflow["requires"] = json!([
         {"name":"工具甲","run":["no-such-program"],"fix":"安装甲"},
-        {"name":"设置乙","run":["git","config","pinode.missing"],"fix":"设置乙的值"},
+        {"name":"设置乙","run":["git","config","weft.missing"],"fix":"设置乙的值"},
         {"name":"有的","run":["git","--version"],"fix":"不该出现"},
     ]);
     write(&file, &workflow.to_string())?;
@@ -805,7 +658,7 @@ fn gemini_uses_google_login_and_pi_tools_without_keys() -> Result<()> {
     )?;
     let output = lab
         .command(&START)
-        .env("PINODE_AGY", &client)
+        .env("WEFT_AGY", &client)
         .env("ANTHROPIC_API_KEY", "test")
         .env("OPENAI_API_KEY", "test")
         .env("GOOGLE_API_KEY", "test")
@@ -839,6 +692,90 @@ fn gemini_uses_google_login_and_pi_tools_without_keys() -> Result<()> {
 }
 
 #[test]
+fn gpt_models_merge_visible_codex_ids_without_changing_the_oauth_route() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    let home = lab.path("codex");
+    fs::create_dir_all(&home)?;
+    write(
+        &home.join("models_cache.json"),
+        r#"{"models":[
+        {"slug":"gpt-6.3-astra","visibility":"list","base_url":"ignored"},
+        {"slug":"gpt-hidden","visibility":"hide"},
+        {"slug":"other/model","visibility":"list"},
+        {"slug":"gpt-invalid:high","visibility":"list"}
+    ]}"#,
+    )?;
+    write(
+        &home.join("models_cache.codex_work_desktop.json"),
+        r#"{"models":[
+        {"slug":"gpt-6.3-astra","visibility":"list"},
+        {"slug":"gpt-new","visibility":"list"}
+    ]}"#,
+    )?;
+    let result = lab
+        .command_with(["--json", "auth"], &["models", "gpt"])
+        .env("CODEX_HOME", &home)
+        .env("OPENAI_API_KEY", "blocked")
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let response: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(response["prefix"], "openai-codex");
+    let ids = response["models"].as_array().unwrap();
+    assert_eq!(ids[0], "gpt-6.3-astra");
+    assert_eq!(ids[1], "gpt-new");
+    assert_eq!(ids.iter().filter(|id| **id == "gpt-6.3-astra").count(), 1);
+    for bad in ["gpt-hidden", "other/model", "gpt-invalid:high"] {
+        assert!(!ids.contains(&json!(bad)));
+    }
+    Ok(())
+}
+
+#[test]
+fn gemini_model_choices_require_oauth_and_filter_the_cli_output() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    let client = lab.path("models.mjs");
+    write(
+        &client,
+        r#"
+        import assert from "node:assert/strict";
+        for (const key of ["ANTHROPIC_API_KEY","OPENAI_API_KEY","GOOGLE_API_KEY","GEMINI_API_KEY"]) {
+            assert.equal(process.env[key], undefined);
+        }
+        switch (process.argv.slice(2).join(" ")) {
+            case "--version": console.log("1.6.0"); break;
+            case "login --status": console.log(process.env.TEST_LOGIN); break;
+            case "models": console.log("Fetching models...\ngemini-one\tFirst\nother-model\ngemini-one\ngemini-two Second\ngemini-bad/key"); break;
+            default: process.exit(2);
+        }
+    "#,
+    )?;
+    let list = |login: &str| {
+        lab.command_with(["--json", "auth"], &["models", "gemini"])
+            .env("WEFT_AGY", &client)
+            .env("TEST_LOGIN", login)
+            .env("OPENAI_API_KEY", "blocked")
+            .env("GEMINI_API_KEY", "blocked")
+            .env("GOOGLE_API_KEY", "blocked")
+            .output()
+    };
+    let result = list("Signed in as fake (Google OAuth).")?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let response: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(response["models"], json!(["gemini-one", "gemini-two"]));
+    assert_eq!(response["prefix"], "google");
+    assert_eq!(list("unknown")?.status.code(), Some(1));
+    Ok(())
+}
+
+#[test]
 fn google_requires_confirmed_oauth_even_when_a_key_exists() -> Result<()> {
     let mut node = implement();
     node["agent"] = json!({"executor":"pi","model":"gemini/gemini-test","effort":"off"});
@@ -855,14 +792,14 @@ fn google_requires_confirmed_oauth_even_when_a_key_exists() -> Result<()> {
     )?;
     let status = lab
         .command_with(["--json", "auth"], &["status", "gemini"])
-        .env("PINODE_AGY", &client)
+        .env("WEFT_AGY", &client)
         .output()?;
     assert!(status.status.success());
     let state: Value = serde_json::from_slice(&status.stdout)?;
     assert_eq!(state["providers"][0]["status"], "error");
     let run = lab
         .command(&START)
-        .env("PINODE_AGY", &client)
+        .env("WEFT_AGY", &client)
         .env("GEMINI_API_KEY", "must-not-leak")
         .output()?;
     assert_eq!(run.status.code(), Some(1));
@@ -871,7 +808,7 @@ fn google_requires_confirmed_oauth_even_when_a_key_exists() -> Result<()> {
     assert_eq!(lab.invoke(&["list"], 0)?["runs"], json!([]));
     let missing = lab
         .command_with(["--json", "auth"], &["status", "gemini"])
-        .env("PINODE_AGY", lab.path("missing.exe"))
+        .env("WEFT_AGY", lab.path("missing.exe"))
         .output()?;
     let state: Value = serde_json::from_slice(&missing.stdout)?;
     assert_eq!(state["providers"][0]["status"], "missing_runtime");
@@ -879,7 +816,7 @@ fn google_requires_confirmed_oauth_even_when_a_key_exists() -> Result<()> {
 }
 
 #[test]
-fn m2_stream_is_visible_before_the_tool_finishes() -> Result<()> {
+fn stream_is_visible_before_the_tool_finishes() -> Result<()> {
     let mut node = implement();
     node["commands"] = json!(["slow"]);
     let lab = Lab::new(json!([node]))?;
@@ -923,7 +860,7 @@ fn m2_stream_is_visible_before_the_tool_finishes() -> Result<()> {
 }
 
 #[test]
-fn m2_workflow_roundtrip_validates_before_replacing_files() -> Result<()> {
+fn workflow_roundtrip_validates_before_replacing_files() -> Result<()> {
     let lab = Lab::new(
         json!([implement(),{"id":"check","title":"检查","kind":"command","reads":["implement.summary","implement.changes"],"run":["version"],"on_fail":{"goto":"implement","max":1}}]),
     )?;
@@ -967,7 +904,7 @@ fn m2_workflow_roundtrip_validates_before_replacing_files() -> Result<()> {
 }
 
 #[test]
-fn m2_messages_are_persistent_and_scoped() -> Result<()> {
+fn messages_are_persistent_and_scoped() -> Result<()> {
     let lab = Lab::new(json!([implement()]))?;
     let scope = lab.path("scope.json");
     let architect = json!({"scope":"architect","project":"product"});
@@ -1002,7 +939,7 @@ fn m2_messages_are_persistent_and_scoped() -> Result<()> {
 }
 
 #[test]
-fn m2_rerun_restores_code_and_reuses_prior_outputs() -> Result<()> {
+fn rerun_restores_code_and_reuses_prior_outputs() -> Result<()> {
     let mut edit = implement();
     edit["reads"] = json!(["plan.summary"]);
     let lab = Lab::new(json!([
@@ -1016,9 +953,9 @@ fn m2_rerun_restores_code_and_reuses_prior_outputs() -> Result<()> {
     workflow["commands"]["commit"] = json!([
         "git",
         "-c",
-        "user.name=PiNode",
+        "user.name=Weft",
         "-c",
-        "user.email=pinode@localhost",
+        "user.email=weft@localhost",
         "-c",
         "commit.gpgsign=false",
         "commit",
@@ -1088,7 +1025,7 @@ fn m2_rerun_restores_code_and_reuses_prior_outputs() -> Result<()> {
     assert_eq!(fs::read_to_string(tree.join("greeting.txt"))?.trim(), "new");
     assert_eq!(git(&tree, &["rev-parse", "HEAD^"])?, run["run"]["base"]);
     assert_eq!(
-        git(&tree, &["rev-parse", "refs/pinode/run-1/3-after-head"])?,
+        git(&tree, &["rev-parse", "refs/weft/run-1/3-after-head"])?,
         old
     );
     assert_eq!(git(&tree, &["status", "--porcelain"])?, "");
@@ -1179,7 +1116,7 @@ fn desktop_start_from_stdin_and_guarded_approval_use_frozen_definition() -> Resu
 
 #[test]
 fn background_cli_keeps_running_without_a_desktop_handle() -> Result<()> {
-    use pinode::flow::background::{Action, Job};
+    use weft::flow::background::{Action, Job};
     let mut node = implement();
     node["commands"] = json!(["slow"]);
     let lab = Lab::new(
@@ -1187,11 +1124,11 @@ fn background_cli_keeps_running_without_a_desktop_handle() -> Result<()> {
     )?;
     lab.script([Reply::Stream, deliver()]);
     let spawn = |action| {
-        let mut command = pinode::sys::command(env!("CARGO_BIN_EXE_pinode-cli"));
+        let mut command = weft::sys::command(env!("CARGO_BIN_EXE_weft-cli"));
         command
             .current_dir(lab.root.path())
             .env("PI_CODING_AGENT_DIR", lab.path("profile"))
-            .env("PINODE_FLOW_HOME", lab.path("home"));
+            .env("WEFT_FLOW_HOME", lab.path("home"));
         Job::spawn(command, &lab.path("product"), action)
     };
     let mut job = spawn(Action::Start(lab.path("workflow"), "后台运行".into()))?;
@@ -1203,18 +1140,18 @@ fn background_cli_keeps_running_without_a_desktop_handle() -> Result<()> {
         );
         thread::sleep(Duration::from_millis(80));
     }
-    let db = pinode::flow::Flow::open_in(lab.path("home"))?;
+    let db = weft::flow::Flow::open_in(lab.path("home"))?;
     let steps = db.steps(1)?;
     assert_eq!(steps[0].activity, "run_command slow");
     let events = db.events(steps[0].id, 0)?;
     assert!(events.iter().any(|e| e.kind == "text_delta"));
     drop(job);
     write(&lab.path("release"), "")?;
-    while db.run(1)?.status == pinode::flow::RunStatus::Running {
+    while db.run(1)?.status == weft::flow::RunStatus::Running {
         ensure!(start.elapsed() < Duration::from_secs(45), "后台运行超时");
         thread::sleep(Duration::from_millis(80));
     }
-    assert_eq!(db.run(1)?.wait, Some(pinode::flow::Wait::Confirm));
+    assert_eq!(db.run(1)?.wait, Some(weft::flow::Wait::Confirm));
     assert!(
         db.events(steps[0].id, events.last().unwrap().seq)?
             .iter()
@@ -1230,12 +1167,12 @@ fn background_cli_keeps_running_without_a_desktop_handle() -> Result<()> {
     while !job.finished()? {
         thread::sleep(Duration::from_millis(80));
     }
-    assert_eq!(db.run(1)?.status, pinode::flow::RunStatus::Done);
+    assert_eq!(db.run(1)?.status, weft::flow::RunStatus::Done);
     let mut replay = spawn(Action::Rerun(1, "approve".into()))?;
     while !replay.finished()? {
         thread::sleep(Duration::from_millis(80));
     }
-    assert_eq!(db.run(1)?.wait, Some(pinode::flow::Wait::Confirm));
+    assert_eq!(db.run(1)?.wait, Some(weft::flow::Wait::Confirm));
     assert_eq!(db.steps(1)?.last().unwrap().attempt, 2);
     Ok(())
 }
@@ -1245,7 +1182,7 @@ impl Lab {
         let mut command = self.command_with(["--project", "product"], &["--json", "flow"]);
         let output = command
             .args(args)
-            .env("PINODE_AGY", self.path("agy.mjs"))
+            .env("WEFT_AGY", self.path("agy.mjs"))
             .env("GEMINI_API_KEY", "must-not-reach-client")
             .env("ANTHROPIC_API_KEY", "must-not-reach-client")
             .env("OPENAI_API_KEY", "must-not-reach-client")
@@ -1262,7 +1199,7 @@ impl Lab {
 }
 
 #[test]
-fn m4_architect_aligns_previews_and_creates_a_runnable_bundle() -> Result<()> {
+fn architect_aligns_previews_and_creates_a_runnable_bundle() -> Result<()> {
     let lab = Lab::new(json!([implement()]))?;
     let proposal = json!({"summary":"三步检查","workflow":{"format":1,"name":"demo",
         "commands":{"version":["git","--version"]},
@@ -1337,7 +1274,7 @@ fn m4_architect_aligns_previews_and_creates_a_runnable_bundle() -> Result<()> {
 }
 
 #[test]
-fn m4_node_chat_switches_to_oauth_and_replays_only_the_selected_run() -> Result<()> {
+fn node_chat_switches_to_oauth_and_replays_only_the_selected_run() -> Result<()> {
     let mut node = implement();
     node["reads"] = json!(["plan.log"]);
     let lab = Lab::new(json!([
@@ -1406,7 +1343,7 @@ fn m4_node_chat_switches_to_oauth_and_replays_only_the_selected_run() -> Result<
         fs::read_to_string(lab.path("home/runs/1/workflow/nodes/implement.md"))?,
         "按需求做"
     );
-    let active = pinode::flow::Flow::open_in(lab.path("home"))?.workflow(1)?;
+    let active = weft::flow::Flow::open_in(lab.path("home"))?.workflow(1)?;
     assert_eq!(active.bodies["implement"], "本次新说明");
     let source = |text| {
         lab.project_flow(
@@ -1441,12 +1378,16 @@ fn m4_node_chat_switches_to_oauth_and_replays_only_the_selected_run() -> Result<
     for value in ["可修改实现节点", "git version", "改好了", "按需求做"] {
         assert!(prompt.contains(value), "缺少 {value}");
     }
-    assert!(!tool_names(&requests[2]).contains(&"dispatch"));
+    assert!(
+        tool_names(&requests[2])
+            .iter()
+            .all(|n| matches!(*n, "ls" | "read" | "reply" | "propose_node"))
+    );
     Ok(())
 }
 
 #[test]
-fn m4_invalid_stale_and_unconfirmed_changes_cannot_modify_sources() -> Result<()> {
+fn invalid_stale_and_unconfirmed_changes_cannot_modify_sources() -> Result<()> {
     let lab = Lab::new(json!([implement()]))?;
     lab.script([
         Reply::Call(
@@ -1495,8 +1436,8 @@ fn m4_invalid_stale_and_unconfirmed_changes_cannot_modify_sources() -> Result<()
 }
 
 #[test]
-fn m4_google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()> {
-    use pinode::flow::{
+fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()> {
+    use weft::flow::{
         Conversation, Flow,
         background::{Action, Job},
     };
@@ -1523,11 +1464,11 @@ fn m4_google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<
         }
     "#,
     )?;
-    let mut cmd = pinode::sys::command(env!("CARGO_BIN_EXE_pinode-cli"));
+    let mut cmd = weft::sys::command(env!("CARGO_BIN_EXE_weft-cli"));
     cmd.current_dir(lab.root.path())
-        .env("PINODE_FLOW_HOME", lab.path("home"))
+        .env("WEFT_FLOW_HOME", lab.path("home"))
         .env("PI_CODING_AGENT_DIR", lab.path("profile"))
-        .env("PINODE_AGY", client)
+        .env("WEFT_AGY", client)
         .env("ANTHROPIC_API_KEY", "blocked")
         .env("OPENAI_API_KEY", "blocked")
         .env("GOOGLE_API_KEY", "blocked")
@@ -1535,7 +1476,6 @@ fn m4_google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<
     let project = lab.path("product");
     let scope = Conversation::Architect {
         project: project.clone(),
-        workflow: None,
     };
     let mut job = Job::spawn(
         cmd,

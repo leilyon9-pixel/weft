@@ -1,7 +1,7 @@
 //! Coalesce consecutive chunks only for display. SQLite keeps every event.
 use super::*;
 use egui::Ui;
-use pinode::flow::{Flow, Input, Output, Step, StepEvent, StepStatus, WorkflowView};
+use weft::flow::{Flow, Input, Output, Step, StepEvent, StepStatus, WorkflowView};
 use std::io::{Read, Seek, SeekFrom};
 
 struct Item {
@@ -9,7 +9,6 @@ struct Item {
     time: String,
     label: String,
     kind: String,
-    worker: Option<u64>,
     text: String,
     failed: bool,
 }
@@ -92,7 +91,6 @@ impl Inspection {
         self.seq = e.seq;
         self.count += 1;
         let p = &e.payload;
-        let worker = p["worker"].as_u64();
         let field = |key: &str| p[key].as_str().unwrap_or("");
         let tool = field("toolName");
         let pretty = |key: &str| serde_json::to_string_pretty(&p[key]).unwrap_or_default();
@@ -105,7 +103,6 @@ impl Inspection {
             "text_delta" | "thinking_delta" => {
                 if let Some(last) = self.items.last_mut()
                     && last.kind == e.kind
-                    && last.worker == worker
                 {
                     last.text.push_str(field("delta"));
                     return;
@@ -148,7 +145,6 @@ impl Inspection {
             time: e.created.get(11..19).unwrap_or_default().into(),
             label,
             kind: e.kind,
-            worker,
             text,
             failed,
         });
@@ -163,12 +159,8 @@ impl Inspection {
         for item in &self.items {
             let center = super::inspector::entry(ui, t, |ui| {
                 ui.set_width(ui.available_width());
-                let heading = match item.worker {
-                    Some(n) => format!("工人 {n} · {}", item.label),
-                    None => item.label.clone(),
-                };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&heading).size(12.).color(if item.failed {
+                    ui.label(RichText::new(&item.label).size(12.).color(if item.failed {
                         t.fail
                     } else {
                         t.strong
@@ -194,7 +186,7 @@ impl Inspection {
                         .clicked()
                         || tag(ui, None, "展开详情").clicked()
                     {
-                        *detail = Some((heading, item.text.clone()));
+                        *detail = Some((item.label.clone(), item.text.clone()));
                     }
                 } else if !item.text.is_empty() {
                     prose_block(ui, (self.step, item.seq), &item.text);
@@ -219,7 +211,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn chunks_group_by_kind_and_worker_and_keep_their_sequence() {
+    fn chunks_group_by_kind_and_keep_their_sequence() {
         let mut inspection = Inspection::default();
         for (i, (kind, payload)) in [
             ("thinking_delta", json!({"delta":"摘要"})),
@@ -227,13 +219,13 @@ mod tests {
             ("text_delta", json!({"delta":"检查"})),
             (
                 "tool_start",
-                json!({"toolName":"dispatch","args":{"task":"检查"}}),
+                json!({"toolName":"read","args":{"path":"README.md"}}),
             ),
-            ("text_delta", json!({"delta":"检查中","worker":1})),
-            ("text_delta", json!({"delta":"检查完毕","worker":2})),
+            ("text_delta", json!({"delta":"检查中"})),
+            ("text_delta", json!({"delta":"检查完毕"})),
             (
                 "tool_end",
-                json!({"toolName":"dispatch","isError":true,"result":{"content":"失败"}}),
+                json!({"toolName":"read","isError":true,"result":{"content":"失败"}}),
             ),
         ]
         .into_iter()
@@ -251,11 +243,10 @@ mod tests {
         }
         assert_eq!(inspection.count, 7);
         assert_eq!(inspection.seq, 7);
-        assert_eq!(inspection.items.len(), 6);
+        assert_eq!(inspection.items.len(), 5);
         assert_eq!(inspection.items[1].text, "开始检查");
-        assert_eq!(inspection.items[3].worker, Some(1));
-        assert_eq!(inspection.items[4].worker, Some(2));
-        assert!(inspection.items[5].failed);
-        assert!(inspection.items[5].text.contains("失败"));
+        assert_eq!(inspection.items[3].text, "检查中检查完毕");
+        assert!(inspection.items[4].failed);
+        assert!(inspection.items[4].text.contains("失败"));
     }
 }

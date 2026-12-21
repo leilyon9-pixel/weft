@@ -13,6 +13,9 @@ use std::{fs, path::PathBuf, process::Command};
 pub(crate) trait AuthAdapter {
     fn status(&self) -> Result<AuthStatus>;
     fn login(&self) -> Result<Command>;
+    fn login_revision(&self) -> Option<std::time::SystemTime> {
+        None
+    }
 }
 
 #[derive(Serialize)]
@@ -23,6 +26,7 @@ pub(crate) struct ModelConfig {
 }
 
 pub(crate) trait RuntimeAdapter: AuthAdapter {
+    fn models(&self) -> Result<Vec<String>>;
     fn configure(&self, model: &str) -> Result<ModelConfig>;
 }
 
@@ -64,6 +68,14 @@ impl AuthAdapter for Pi {
         }
     }
 
+    // Only observe the save time. Pi remains the sole reader of credentials.
+    fn login_revision(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(pi_profile().ok()?.join("auth.json"))
+            .ok()?
+            .modified()
+            .ok()
+    }
+
     fn login(&self) -> Result<Command> {
         require_pi()?;
         let mut cmd = packaged("pi")?;
@@ -73,6 +85,23 @@ impl AuthAdapter for Pi {
 }
 
 impl RuntimeAdapter for Pi {
+    fn models(&self) -> Result<Vec<String>> {
+        require_pi()?;
+        let (status, text) = probe(packaged("pi")?.current_dir(std::env::temp_dir()).args([
+            "--no-extensions",
+            "--list-models",
+            self.1,
+        ]))?;
+        ensure!(status.success(), "Pi 无法列出模型");
+        let mut ids = if self.0 == Provider::Gpt {
+            codex_models()
+        } else {
+            Vec::new()
+        };
+        ids.extend(pi_models(&text, self.1));
+        Ok(ids)
+    }
+
     fn configure(&self, model: &str) -> Result<ModelConfig> {
         Ok(ModelConfig {
             provider: self.1,
@@ -126,7 +155,7 @@ pub(crate) fn preflight(name: &str) -> Result<()> {
                 ""
             };
             bail!(
-                "{} 未登录订阅 OAuth，请运行 pinode-cli auth login {}{hint}",
+                "{} 未登录订阅 OAuth，请运行 weft-cli auth login {}{hint}",
                 p.name(),
                 p.name().to_lowercase()
             )
@@ -145,7 +174,61 @@ pub(crate) fn configure(model: &str) -> Result<ModelConfig> {
             client: None,
         });
     }
-    // This path also runs on resume and dispatch, even without flow check.
+    // This path also runs on resume, even without flow check.
     preflight(name)?;
     adapter(provider(name)?).configure(id)
+}
+
+// Pi's bundled list can lag the ChatGPT catalog. Only take visible IDs from
+// Codex, never endpoints, credentials or instructions. Pi still owns inference.
+fn codex_models() -> Vec<String> {
+    let home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".codex")));
+    let Some(home) = home else { return Vec::new() };
+    ["models_cache.json", "models_cache.codex_work_desktop.json"]
+        .iter()
+        .filter_map(|name| fs::read(home.join(name)).ok())
+        .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .flat_map(|catalog| {
+            catalog["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["visibility"] == "list")
+                .filter_map(|row| row["slug"].as_str())
+                .filter(|id| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+// Pi's search is fuzzy. Only use rows for the exact subscription provider.
+fn pi_models(text: &str, provider: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            let (key, id) = (columns.next()?, columns.next()?);
+            (key == provider && !id.contains(['/', ':'])).then(|| id.to_owned())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_choices_only_include_the_exact_oauth_provider() {
+        let listing = "provider model context\nopenai gpt-other 1M\nopenai-codex gpt-test 1M\nanthropic claude-test 1M\nopenai-codex other/model";
+        assert_eq!(pi_models(listing, "openai-codex"), ["gpt-test"]);
+        assert_eq!(pi_models(listing, "anthropic"), ["claude-test"]);
+    }
 }

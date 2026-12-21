@@ -33,11 +33,11 @@ function usesExtra(headers) {
 }
 
 export default async function (pi) {
-  const config = JSON.parse(readFileSync(process.env.PINODE_NODE_CONFIG, "utf8"));
-  const deny = (text) => ({ block: true, reason: `PINODE_DENIED ${text}` });
+  const config = JSON.parse(readFileSync(process.env.WEFT_NODE_CONFIG, "utf8"));
+  const deny = (text) => ({ block: true, reason: `WEFT_DENIED ${text}` });
 
   const { provider, model, client } = config.adapter;
-  if (provider === "pinode-gemini") {
+  if (provider === "weft-gemini") {
     const { registerGemini } = await import("./gemini.mjs");
     registerGemini(pi, model, client);
   }
@@ -47,17 +47,17 @@ export default async function (pi) {
     if (ctx.model?.provider !== provider || ctx.model.id !== model) return;
     if (provider === "local") {
       if (!/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(ctx.model.baseUrl)) return;
-    } else if (provider === "pinode-gemini") {
-      if (ctx.model.api !== "pinode-agy") return;
+    } else if (provider === "weft-gemini") {
+      if (ctx.model.api !== "weft-agy") return;
     } else if (!ctx.modelRegistry.isUsingOAuth(ctx.model)) {
       return;
     }
-    ctx.ui.setStatus("pinode", "ready");
+    ctx.ui.setStatus("weft", "ready");
   });
 
   pi.on("after_provider_response", (event, ctx) => {
     if (config.allow_extra_usage || !usesExtra(event.headers)) return;
-    ctx.ui.setStatus("pinode", "extra_usage");
+    ctx.ui.setStatus("weft", "extra_usage");
     ctx.abort();
   });
 
@@ -137,39 +137,6 @@ export default async function (pi) {
     });
   }
 
-  // The engine starts the worker and answers the dialog with its result.
-  if (config.dispatch) {
-    pi.registerTool({
-      name: "dispatch",
-      label: "dispatch",
-      description:
-        "把一件定好内容的具体活交给工人，返回他的结果。工人看不到你的上下文，task 要写全目标、文件和完成标准。一次只能派一件。",
-      parameters: {
-        type: "object",
-        properties: {
-          task: { type: "string", description: "交给工人的完整说明" },
-          writes: { type: "boolean", description: "工人是否可以修改文件，默认不可以" },
-          commands: {
-            type: "array",
-            items: { type: "string", enum: Object.keys(config.commands) },
-            description: "工人可以运行的命令，默认没有",
-          },
-        },
-        required: ["task"],
-        additionalProperties: false,
-      },
-      executionMode: "sequential",
-      async execute(_id, params, _signal, _update, ctx) {
-        const reply = await ctx.ui.editor("pinode-dispatch", JSON.stringify(params));
-        if (reply === undefined) {
-          return { content: [{ type: "text", text: "派活被取消" }], details: {}, isError: true };
-        }
-        const { ok, text } = JSON.parse(reply);
-        return { content: [{ type: "text", text }], details: {}, isError: !ok };
-      },
-    });
-  }
-
   let delivered = false;
   let reminded = false;
   pi.registerTool({
@@ -192,7 +159,7 @@ export default async function (pi) {
     reminded = true;
     const content = "还没有交付。现在调用 deliver 交出全部产出。";
     return {
-      entries: [...event.entries, { type: "custom_message", customType: "pinode", content, display: false }],
+      entries: [...event.entries, { type: "custom_message", customType: "weft", content, display: false }],
       continue: true,
     };
   });
