@@ -2,7 +2,7 @@
 
 Weft 是 Windows 原生工作流工作台。你可以在 Git 仓库中通过对话建图、点击节点修改流程、观察每轮工具调用，并在独立工作副本里运行、审批和重跑。桌面端和 `weft-cli` 使用同一个 Rust 引擎。
 
-[当前架构](docs/architecture.md)说明已实现的行为。[整体架构与工作线规划（讨论稿）](docs/weft-roadmap.md)梳理角色节点、知识库、工具与工作流的关系，[分阶段开发计划与进度](docs/development-plan.md)记录实施阶段、架构决策与交付台账。
+[当前架构](docs/architecture.md)说明已实现的行为。[整体架构与工作线规划（讨论稿）](docs/weft-roadmap.md)梳理角色节点、知识库、工具与工作流的关系，[版本计划](docs/version-plan.md)说明接下来做什么，[分阶段开发计划与进度](docs/development-plan.md)记录实施阶段、架构决策与交付台账。
 
 ## 构建与启动
 

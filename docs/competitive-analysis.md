@@ -151,4 +151,4 @@ Archon 与 Orca 是极佳的对比学习参照，但不必为了避开它们而�
 - Vibe Kanban: `BloopAI/vibe-kanban`（GitHub 开源）
 - Crystal / Nimbalyst: `stravu/crystal`（GitHub 开源）
 - GitHub Spec Kit: `github/spec-kit`（GitHub 开源）
-- Weft 内部规划对照：[docs/weft-roadmap.md](weft-roadmap.md)、[docs/development-plan.md](development-plan.md)、[docs/v0.2-usable-plan.md](v0.2-usable-plan.md)、[docs/architecture.md](architecture.md)
+- Weft 内部规划对照：[docs/weft-roadmap.md](weft-roadmap.md)、[docs/development-plan.md](development-plan.md)、[docs/version-plan.md](version-plan.md)、[docs/architecture.md](architecture.md)
