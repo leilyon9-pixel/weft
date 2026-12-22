@@ -34,7 +34,7 @@ $cli = './target/release/weft-cli.exe'
 
 Agent 节点只能做工作流声明的事：只读节点不能改文件，写入节点只能改产品副本；命令只能按名称运行 `commands` 里声明的那几条，参数不可改；其他节点和共享角色的正文读不到，`files` 列出的除外。越权的调用被拒绝并记在步骤的 `denied` 里。`auth status` 和 `flow check` 中的能力状态只在 `src/runtime/verified.json` 有本机 CLI 版本的真实账号记录时才显示「已实测」，否则显示「待验证」。
 
-Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版本。可使用 PATH 上的 `agy`、`%LOCALAPPDATA%\agy\bin\agy.exe` 或 `%LOCALAPPDATA%\Weft\runtime\antigravity\antigravity.exe`。模型 ID 以该账号的 `agy models` 输出为准。
+Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版本。可使用 PATH 上的 `agy`、`%LOCALAPPDATA%\agy\bin\agy.exe` 或 `%LOCALAPPDATA%\Weft\runtime\antigravity\antigravity.exe`。模型 ID 以该账号的 `agy models` 输出为准；模型选择器去掉其中的强度后缀，强度单独选。带后缀的 ID 仍可用，强度固定为后缀那一档。
 
 ```powershell
 & $cli --project . --json auth status
@@ -54,12 +54,24 @@ cargo test --release --test flow -- --ignored real_cli::codex
 
 其中 `_simulated_`（真实 CLI 对本机假服务）和 `_not_logged_in` 不耗额度。通过后把版本、日期、通过项和测试名写入 `src/runtime/verified.json`，重新构建。
 
+## 推理强度
+
+对话输入区、节点定义、新建工作流和试跑都在模型旁边选强度；CLI 的 `flow edit`、`flow chat`、`flow architect`、`flow try` 用 `--effort LEVEL`。可选值随模型而定：
+
+| 模型 | 可选值 |
+| --- | --- |
+| Claude | `low` `medium` `high` `xhigh` `max`；Opus / Sonnet 4.6 没有 `xhigh`；Haiku 4.5 及更早的模型只有 `off` |
+| GPT（Codex） | `low` `medium` `high` `xhigh` `max` |
+| Gemini（Antigravity） | 按模型族给 `low` 到 `high` 或 `xhigh`；带后缀的 ID 固定为后缀值；Orchestrator 只有 `off` |
+
+`off` 表示不传参数，沿用客户端自己的设置。省略 `--effort` 时：`edit` 和 `try` 保留原值，节点对话跟随节点（换了不支持该强度的模型时取默认值），建图对话用 `medium`。换模型不会改写已保存的强度；不受支持时 `flow check` 和界面会指出，改选后才能运行。
+
 `ready` 表示通过凭据检查。模型可用性和剩余额度仍以实际请求为准。若出现 HTTP 429，查看「Loop 过程」中的错误，等额度恢复后再继续。模型进程和工作流命令拿不到能改走按量计费或别的服务商的环境变量（密钥、令牌、服务商开关、接口地址），Claude 报告额外用量时默认中断。用量和估算费用供排查，实际扣费以提供方为准。
 
 ## 从画布开始
 
 1. **选图或建图。** 左栏列出待办、工作流和运行记录。仓库无工作流时直接进入「对话建图」，也可以点「+ 对话新建工作流」或打开外部共享目录。描述需求后核对预览拓扑、节点正文、命令和写入权限。确认后保存到 `workflows/<name>/`，不会覆盖同名目录或自动提交。
-2. **微调节点。** 单击节点打开「对话」，可以切换本轮对话模型。模型只读浏览项目，参考上游产出、运行结果和日志。核对提案差异和下游影响后，可写回源工作流、仅应用到当前运行并重跑，或忽略。选择对话模型本身不会修改节点。也可在「定义与产出」编辑正文和模型。
+2. **微调节点。** 单击节点打开「对话」，可以切换本轮对话的模型和强度。模型只读浏览项目，参考上游产出、运行结果和日志。核对提案差异和下游影响后，可写回源工作流、仅应用到当前运行并重跑，或忽略。选择对话模型本身不会修改节点。也可在「定义与产出」编辑正文、模型和强度。
 3. **运行与审批。** 在画布底部填写需求，按 Ctrl+Enter 执行。「Loop 过程」显示事件、工具调用、日志和代码差异。点「等我处理」中的待办查看材料，人工节点由你通过或打回。关闭桌面窗口不会停止后台运行。
 4. **审阅结果。** 运行从产品仓库 HEAD 开始，未提交的产品改动不会带入。产物留在独立工作副本中。含提交步骤的工作流将成果提交到 `weft/run-<编号>`，审阅后再合并。运行前确保你信任工作流中的命令。
 
@@ -92,7 +104,7 @@ cargo test --release --test flow -- --ignored real_cli::codex
 ## 对话与定义的命令行接口
 
 ```powershell
-& $cli --project . --json flow architect --model google/gemini-4-neon-low --message '设计三步检查流程，先和我确认需求'
+& $cli --project . --json flow architect --model google/gemini-4-neon --effort high --message '设计三步检查流程，先和我确认需求'
 & $cli --project . --json flow chat workflows/weft-dev implement --run 1 --model openai-codex/gpt-6.2-sol --message '解释上次失败原因，提出节点修改建议'
 ```
 
@@ -104,7 +116,7 @@ cargo test --release --test flow -- --ignored real_cli::codex
 | `flow apply ID rerun` | 仅替换指定运行的有效定义并局部重跑，保留源文件和初始快照 |
 | `flow apply ID ignore` | 忽略提案，之后不可再应用 |
 
-`flow workflows` 列出工程工作流；`flow roles` 列出 `roles/` 下的共享角色、版本及引用它的工作流；`flow extract-role DIR NODE --as ROLE_ID` 可从已有内嵌节点提取共享角色。`flow view DIR` 导出 `workflow`、`bodies` 和推导的 `edges`。`flow preview DIR NODE [--run RUN]` 展开预览实际送入模型的三层上下文（引擎约束、角色正文、输入绑定）且不调用模型。`flow export-case RUN NODE --out DIR` 从指定步骤导出含步骤前代码快照、输入原件指纹与基准产出的可复验样例目录；`flow try --case DIR [--body FILE] [--model PROVIDER/MODEL]` 在临时隔离目录单变量独立试跑并输出基准对比报告，强制禁写与禁用提交类副作用命令，不触碰原运行。`flow save FILE` 校验后保存至项目工作流目录，用 `--dir PATH` 指定原目录或共享目录。`flow edit DIR NODE` 支持 `--body FILE` 和 `--model PROVIDER/MODEL`。
+`flow workflows` 列出工程工作流；`flow roles` 列出 `roles/` 下的共享角色、版本及引用它的工作流；`flow extract-role DIR NODE --as ROLE_ID` 可从已有内嵌节点提取共享角色。`flow view DIR` 导出 `workflow`、`bodies` 和推导的 `edges`。`flow preview DIR NODE [--run RUN]` 展开预览实际送入模型的三层上下文（引擎约束、角色正文、输入绑定）且不调用模型。`flow export-case RUN NODE --out DIR` 从指定步骤导出含步骤前代码快照、输入原件指纹与基准产出的可复验样例目录；`flow try --case DIR [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL]` 在临时隔离目录单变量独立试跑并输出基准对比报告，强制禁写与禁用提交类副作用命令，不触碰原运行。`flow save FILE` 校验后保存至项目工作流目录，用 `--dir PATH` 指定原目录或共享目录。`flow edit DIR NODE` 支持 `--body FILE`、`--model PROVIDER/MODEL` 和 `--effort LEVEL`。
 
 `flow messages SCOPE [--append FILE]` 读写本地历史，文件为 UTF-8 JSON。建图范围示例为 `{"scope":"architect","project":"."}`，节点范围示例为 `{"scope":"node","project":".","workflow":"workflows/weft-dev","node_id":"implement","run_id":1}`。省略 `run_id` 时单独保存。手动追加的记录不能用作可执行提案。
 

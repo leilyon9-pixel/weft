@@ -258,6 +258,7 @@ impl App {
             self.editors.new_workflow = Some(roles::NewWorkflowDialog {
                 name: String::new(),
                 model: "anthropic/claude-sonnet-5-5".into(),
+                effort: "medium".into(),
             });
         } else if new_role {
             self.open_new_role_editor();

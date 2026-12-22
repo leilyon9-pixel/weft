@@ -36,6 +36,8 @@ flowchart LR
 
 [认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检，并向 CLI、流程预检与模型选择器暴露统一的能力矩阵（文本、图片、工具、只读、命令、结构化交付、取消、用量事件、限流、登录过期、额外用量的 `verified` / `declared` / `unsupported` / `untested` 状态，名称与字段只在运行时适配的一张表里定义）。Codex 的 `exec --json` 不给额度信号，额外用量固定为 `unsupported`。[运行时适配](../src/runtime/mod.rs) 按节点的 `executor` 与模型解析出实际运行时（`claude-cli`、`codex-cli`、`antigravity-cli` 或过渡期的 `pi`），`flow check` 按解析结果报告。`verified` 只来自 [实测记录](../src/runtime/verified.json)：记录含运行时、CLI 版本、日期和通过项，与本机 `--version` 一致才生效，否则为 `untested`。OAuth 准备就绪并不保证请求有剩余额度。
 
+[推理强度](../src/runtime/effort.rs) 是强度档位和各模型可选值的唯一定义，界面、CLI、校验和 `flow check` 共用；三个官方 CLI 按原值接收（Claude、Antigravity 用 `--effort`，Codex 用 `model_reasoning_effort`），`off` 不传。不受支持的值在启动节点和对话前报错，不做降级。
+
 [执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 每次新起无会话的官方 CLI，权限按节点声明收紧：
 
 - 命令只经 Weft 自己的 MCP 服务器 [node-tools](../src/runtime/tools.rs)（`weft-cli node-tools CONFIG`）按名称运行，argv 由引擎展开、不可改，输出写入步骤的 `commands/`，未声明的名字被拒。Claude 用 `--restricted`，内置工具只有 Read/Glob/Grep（写入节点加 Edit/Write），没有 Bash；Codex 关闭 shell、连接器、插件和网页工具，读文件也走 node-tools；子代理会绕开 node-tools，所以除关闭相关特性外，还传入去掉 `multi_agent_version` 的模型目录。

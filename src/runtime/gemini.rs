@@ -1,7 +1,7 @@
 //! Antigravity CLI auth and direct headless stream-json driver for Google OAuth.
 
 use super::{
-    AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
+    AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter, effort,
     executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
 };
 use crate::{
@@ -116,12 +116,19 @@ impl RuntimeAdapter for Gemini {
         );
         let (status, text) = probe(agy()?.arg("models"))?;
         ensure!(status.success(), "Antigravity 无法列出模型");
-        Ok(text
+        // `agy` lists a family once per level; the level is picked separately.
+        let mut ids: Vec<String> = Vec::new();
+        for id in text
             .lines()
             .filter_map(|line| line.split_whitespace().next())
             .filter(|id| validate(id).is_ok())
-            .map(str::to_owned)
-            .collect())
+            .map(effort::gemini_family)
+        {
+            if !ids.iter().any(|known| known == id) {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
     }
 
     fn configure(&self, model: &str) -> Result<ModelConfig> {
@@ -148,18 +155,6 @@ pub(super) fn validate(model: &str) -> Result<()> {
         "请使用 agy models 列出的 Gemini 模型 ID"
     );
     Ok(())
-}
-
-fn map_effort(effort: &str) -> &'static str {
-    match effort {
-        "off" => "none",
-        "minimal" | "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" => "xhigh",
-        "max" => "max",
-        _ => "medium",
-    }
 }
 
 struct ConversationGuard(Option<String>);
@@ -208,8 +203,6 @@ pub(crate) fn run(
     cmd.args([
         "--model",
         req.model,
-        "--effort",
-        map_effort(req.effort),
         "--sandbox",
         "--no-server",
         "--disable-slash-commands",
@@ -222,6 +215,9 @@ pub(crate) fn run(
         "--json-schema",
         &schema_arg,
     ]);
+    if req.effort != "off" {
+        cmd.args(["--effort", req.effort]);
+    }
 
     let content = format!("{}\n\n{}", req.system, req.prompt);
     let payload = format!(

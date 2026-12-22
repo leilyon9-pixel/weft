@@ -1,4 +1,4 @@
-use crate::files;
+use crate::{effort, files};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +13,6 @@ pub const LOG: &str = "log";
 pub const COMMENT: &str = "comment";
 pub const CONSTRAINTS: &str = "constraints";
 const CACHE: &str = "cache";
-const EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -54,8 +53,9 @@ fn model_problems(model: &str, effort: &str) -> Vec<String> {
     {
         problems.push("模型需要写成 提供方/模型".into());
     }
-    if !EFFORTS.contains(&effort) {
-        problems.push(format!("强度只能是 {}", EFFORTS.join("、")));
+    if !effort::ALL.iter().any(|(level, _)| *level == effort) {
+        let known = effort::ALL.map(|(level, _)| level);
+        problems.push(format!("强度只能是 {}", known.join("、")));
     }
     problems
 }
@@ -277,6 +277,7 @@ pub struct NodeEdit {
     pub title: Option<String>,
     pub body: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub writes: Option<bool>,
     pub gives: Option<BTreeMap<String, Give>>,
     pub pass: Option<BTreeMap<String, String>>,
@@ -286,7 +287,8 @@ pub struct NodeEdit {
 
 impl Workflow {
     /// Creates a minimal valid editable workflow under `<project>/workflows/<name>/`.
-    pub fn create_blank(project: &Path, name: &str, model: &str) -> Result<PathBuf> {
+    pub fn create_blank(project: &Path, name: &str, model: &str, effort: &str) -> Result<PathBuf> {
+        effort::check("auto", model, effort)?;
         ensure!(
             !name.trim().is_empty()
                 && !name.contains(['/', '\\', ':'])
@@ -324,7 +326,7 @@ impl Workflow {
             agent: Some(Agent {
                 executor: "auto".into(),
                 model: model.to_owned(),
-                effort: "medium".into(),
+                effort: effort.to_owned(),
             }),
             env: BTreeMap::new(),
             commands: BTreeMap::new(),
@@ -452,7 +454,7 @@ impl Workflow {
                     .unwrap_or(Agent {
                         executor: "auto".into(),
                         model: m.to_owned(),
-                        effort: "medium".into(),
+                        effort: effort::default_for("auto", m).into(),
                     });
                 a.model = m.to_owned();
                 if !m.starts_with("local/") && a.executor == "pi" {
@@ -549,11 +551,11 @@ impl Workflow {
 
     /// Freely edits node metadata, prompt body, model, permissions and outputs.
     pub fn edit_node_full(&mut self, id: &str, edit: NodeEdit) -> Result<()> {
-        if let Some(model) = edit.model.as_deref() {
-            self.edit_node(id, None, Some(model))?;
+        if edit.model.is_some() || edit.effort.is_some() {
+            self.edit_node(id, None, edit.model.as_deref(), edit.effort.as_deref())?;
         }
         if let Some(body) = edit.body {
-            self.edit_node(id, Some(body), None)?;
+            self.edit_node(id, Some(body), None, None)?;
         }
         let node = self
             .nodes
@@ -653,8 +655,15 @@ impl Workflow {
         self.validate()
     }
 
-    /// Edit the source only. Preserve inherited effort.
-    pub fn edit_node(&mut self, id: &str, body: Option<String>, model: Option<&str>) -> Result<()> {
+    /// Edit the source only. A new model keeps the saved effort, which
+    /// `flow check` reports if the model does not take it.
+    pub fn edit_node(
+        &mut self,
+        id: &str,
+        body: Option<String>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
         let node = self.node(id)?;
         if let Some(model) = model {
             ensure!(node.kind == Kind::Agent, "只有 agent 节点可以更换模型");
@@ -671,6 +680,14 @@ impl Workflow {
             }
             let mut agent = self.agent(node)?.clone();
             agent.model = model.into();
+            self.nodes.iter_mut().find(|n| n.id == id).unwrap().agent = Some(agent);
+        }
+        if let Some(effort) = effort {
+            let node = self.node(id)?;
+            ensure!(node.kind == Kind::Agent, "只有 agent 节点可以调节强度");
+            let mut agent = self.agent(node)?.clone();
+            effort::check(&agent.executor, &agent.model, effort)?;
+            agent.effort = effort.into();
             self.nodes.iter_mut().find(|n| n.id == id).unwrap().agent = Some(agent);
         }
         if let Some(text) = body {

@@ -14,17 +14,20 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
     };
     match name.to_str() {
         Some("chat" | "architect") => {
-            let (args, [run, model, message]) =
-                parse_command_args(rest, ["--run", "--model", "--message"])?;
+            let (args, [run, model, effort, message]) =
+                parse_command_args(rest, ["--run", "--model", "--effort", "--message"])?;
             let project = weft::sys::git_root(project)?;
             let scope = if name == "architect" {
-                let [] = exact(args, "flow architect --model MODEL --message TEXT")?;
+                let [] = exact(
+                    args,
+                    "flow architect --model MODEL [--effort LEVEL] --message TEXT",
+                )?;
                 anyhow::ensure!(run.is_none(), "建图不指定 --run");
                 flow::Conversation::Architect { project }
             } else {
                 let [path, node] = exact(
                     args,
-                    "flow chat WORKFLOW NODE [--run RUN] --model MODEL --message TEXT",
+                    "flow chat WORKFLOW NODE [--run RUN] --model MODEL [--effort LEVEL] --message TEXT",
                 )?;
                 flow::Conversation::Node {
                     project,
@@ -39,7 +42,12 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             } else {
                 message.into()
             };
-            let saved = Flow::open()?.chat(&scope, utf8(model.context("缺少 --model")?)?, &text)?;
+            let saved = Flow::open()?.chat(
+                &scope,
+                utf8(model.context("缺少 --model")?)?,
+                effort.map(utf8).transpose()?,
+                &text,
+            )?;
             let mut display = saved.message.content.clone();
             let mut out = json!(saved);
             if let Some(p) = &saved.message.proposal_json {
@@ -154,14 +162,15 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             ))
         }
         Some("edit") => {
-            let (positional, [body, model]) = parse_command_args(rest, ["--body", "--model"])?;
+            let (positional, [body, model, effort]) =
+                parse_command_args(rest, ["--body", "--model", "--effort"])?;
             let [path, node] = exact(
                 positional,
-                "flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL]",
+                "flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL]",
             )?;
             anyhow::ensure!(
-                body.is_some() || model.is_some(),
-                "请指定 --body 或 --model"
+                body.is_some() || model.is_some() || effort.is_some(),
+                "请指定 --body、--model 或 --effort"
             );
             let path = Path::new(path);
             let original = flow::Workflow::load(path)?;
@@ -170,6 +179,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 utf8(node)?,
                 body.map(fs::read_to_string).transpose()?,
                 model.map(utf8).transpose()?,
+                effort.map(utf8).transpose()?,
             )?;
             updated.save_checked(path, Some(&original))?;
             Ok(Output::new(json!(updated.view()), "工作流已保存".into()))
@@ -286,15 +296,17 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             ))
         }
         Some("try") => {
-            let usage = "flow try --case DIR [--body FILE] [--model PROVIDER/MODEL]";
-            let (positional, [case_dir, body_file, model]) =
-                parse_command_args(rest, ["--case", "--body", "--model"])?;
+            let usage =
+                "flow try --case DIR [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL]";
+            let (positional, [case_dir, body_file, model, effort]) =
+                parse_command_args(rest, ["--case", "--body", "--model", "--effort"])?;
             let [] = exact(positional, usage)?;
             let case_dir = std::path::PathBuf::from(case_dir.context("缺少 --case DIR")?);
             let options = flow::TrialOptions {
                 case_dir,
                 body_file: body_file.map(std::path::PathBuf::from),
                 model: model.map(|v| Ok::<_, anyhow::Error>(utf8(v)?.to_owned())).transpose()?,
+                effort: effort.map(utf8).transpose()?.map(str::to_owned),
                 timeout_minutes: None,
             };
             let report = flow::run_trial(&options, &progress)?;
@@ -304,10 +316,11 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 report.changed.join("、")
             };
             let mut text = format!(
-                "试跑 {} · 节点 {} · 模型 {}\n替换变量：{changed}\n基准：{}（{}）\n试跑：{}（{}）",
+                "试跑 {} · 节点 {} · 模型 {} · 强度 {}\n替换变量：{changed}\n基准：{}（{}）\n试跑：{}（{}）",
                 report.case_name,
                 report.node,
                 report.model,
+                weft::effort::label(&report.effort),
                 report.baseline.status.as_str(),
                 if report.baseline.reason.is_empty() {
                     "通过"
@@ -921,7 +934,7 @@ fn run_node(args: &[OsString], project: &Path) -> Result<Output> {
                 node.writes = writes;
                 updated.add_node(node, body_text)?;
                 if let Some(m) = model {
-                    updated.edit_node(node_id, None, Some(utf8(m)?))?;
+                    updated.edit_node(node_id, None, Some(utf8(m)?), None)?;
                 }
             }
             updated.save_checked(wf_path, Some(&original))?;

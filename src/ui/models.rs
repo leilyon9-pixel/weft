@@ -1,6 +1,9 @@
 use super::*;
 use egui::Ui;
-use weft::auth::{self, Provider};
+use weft::{
+    auth::{self, Provider},
+    effort,
+};
 use std::{
     collections::BTreeMap,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -48,7 +51,19 @@ impl ModelLists {
         list
     }
 
-    pub(super) fn editor(&mut self, ui: &mut Ui, model: &mut String) {
+    /// Picks the model and, next to it, how hard it thinks.
+    pub(super) fn editor(
+        &mut self,
+        ui: &mut Ui,
+        executor: &str,
+        model: &mut String,
+        level: &mut String,
+    ) {
+        self.model_picker(ui, model);
+        effort_picker(ui, executor, model, level);
+    }
+
+    fn model_picker(&mut self, ui: &mut Ui, model: &mut String) {
         let (prefix, _) = model.split_once('/').unwrap_or(("", ""));
         let original = Provider::from_model_prefix(prefix);
         let mut selected = original;
@@ -84,7 +99,7 @@ impl ModelLists {
                     let preferred = match provider {
                         Provider::Claude => "claude-opus-5-5",
                         Provider::Gpt => "gpt-6.2-sol",
-                        Provider::Gemini => "gemini-4-neon-low",
+                        Provider::Gemini => "gemini-4-neon",
                     };
                     if ids.iter().any(|id| id == preferred) {
                         name = preferred.into();
@@ -136,6 +151,44 @@ impl ModelLists {
             *model = format!("{prefix}/{name}");
         }
         ui.weak(auth::capabilities(provider).summary());
+    }
+}
+
+/// A saved level the model does not take stays as it is until the user picks
+/// another one.
+fn effort_picker(ui: &mut Ui, executor: &str, model: &str, level: &mut String) {
+    if model.ends_with('/') {
+        return;
+    }
+    let levels = effort::levels(executor, model);
+    let supported = levels.contains(&level.as_str());
+    if supported && levels.len() == 1 {
+        ui.weak(if level == "off" {
+            "推理强度 · 此模型不支持调节".to_owned()
+        } else {
+            format!("推理强度 · {} · 由模型 ID 固定", effort::label(level))
+        });
+        return;
+    }
+    egui::ComboBox::from_id_salt("effort")
+        .width(ui.available_width())
+        .icon(caret)
+        .selected_text(format!("推理强度 · {}", effort::label(level)))
+        .show_ui(ui, |ui| {
+            for &option in levels {
+                if ui
+                    .selectable_label(level == option, effort::label(option))
+                    .clicked()
+                {
+                    *level = option.to_owned();
+                }
+            }
+        });
+    if !supported {
+        ui.colored_label(
+            theme(ui.ctx()).fail,
+            format!("此模型不支持强度 {level}，请改选"),
+        );
     }
 }
 
@@ -249,7 +302,7 @@ mod tests {
                                 ui.add_space(height - 208.);
                                 let id = ui.make_persistent_id(("model", "anthropic"));
                                 ui.memory_mut(|mem| mem.open_popup(id));
-                                lists.editor(ui, &mut model);
+                                lists.editor(ui, "auto", &mut model, &mut "medium".into());
                             });
                         },
                     );
@@ -298,6 +351,154 @@ mod tests {
         assert!(last_visible);
     }
 
+    fn texts(out: egui::FullOutput) -> Vec<String> {
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn effort_choices_follow_the_model_and_keep_an_unsupported_one() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, CODE_FONTS[0]);
+        for palette in THEMES {
+            apply_theme(&ctx, palette);
+            for (model, saved, shown, hidden) in [
+                (
+                    "anthropic/claude-opus-5-5",
+                    "medium",
+                    "超高（xhigh）",
+                    "不设置（off）",
+                ),
+                (
+                    "anthropic/claude-sonnet-4-6",
+                    "medium",
+                    "最高（max）",
+                    "超高（xhigh）",
+                ),
+                (
+                    "openai-codex/gpt-6.2-sol",
+                    "medium",
+                    "超高（xhigh）",
+                    "极低（minimal）",
+                ),
+                (
+                    "google/gemini-4-carbon",
+                    "medium",
+                    "高（high）",
+                    "超高（xhigh）",
+                ),
+                (
+                    "anthropic/claude-haiku-4-5",
+                    "off",
+                    "此模型不支持调节",
+                    "低（low）",
+                ),
+                (
+                    "google/gemini-4-neon-high",
+                    "high",
+                    "由模型 ID 固定",
+                    "低（low）",
+                ),
+                (
+                    "openai-codex/gpt-6.2-sol",
+                    "off",
+                    "此模型不支持强度 off",
+                    "极低（minimal）",
+                ),
+            ] {
+                let mut level = saved.to_owned();
+                let mut labels = Vec::new();
+                for _ in 0..3 {
+                    labels = texts(ctx.run(Default::default(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.set_width(230.);
+                            let id = ui.make_persistent_id(egui::Id::new("effort"));
+                            ui.memory_mut(|mem| mem.open_popup(id.with("popup")));
+                            effort_picker(ui, "auto", model, &mut level);
+                        });
+                    }));
+                }
+                assert_eq!(level, saved, "{model}");
+                assert!(
+                    labels.iter().any(|s| s.contains(shown)),
+                    "{model} {labels:?}"
+                );
+                assert!(
+                    !labels.iter().any(|s| s.ends_with(hidden)),
+                    "{model} {labels:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chat_node_new_workflow_and_trial_each_offer_the_effort() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        weft::sys::git(root.path(), &["init"])?;
+        let model = "openai-codex/gpt-6.2-sol";
+        let workflow =
+            weft::flow::Workflow::create_blank(root.path(), "demo", model, "high")?;
+        let case = root.path().join("cases/sample");
+        std::fs::create_dir_all(case.join("product"))?;
+        std::fs::write(case.join("body.md"), "正文")?;
+        std::fs::write(
+            case.join("case.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "format": 1, "name": "样例",
+                "source": {"run":1,"step":1,"node":"step1","attempt":1,"before_tree":"t"},
+                "node": {"id":"step1","title":"步骤一","kind":"agent"},
+                "agent": {"executor":"auto","model":model,"effort":"max"},
+                "baseline": {"status":"通过","reason":"","outputs":{}},
+                "expect": null
+            }))?,
+        )?;
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Some(root.path().into()),
+        );
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut render = |app: &mut App, expected: &str| {
+            let mut labels = Vec::new();
+            for _ in 0..4 {
+                labels = texts(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 1200.))),
+                        ..Default::default()
+                    },
+                    |ctx| eframe::App::update(app, ctx, &mut frame),
+                ));
+            }
+            let caption = format!("推理强度 · {expected}");
+            assert!(labels.contains(&caption), "缺少 {caption} {labels:?}");
+        };
+        for palette in THEMES {
+            apply_theme(&ctx, palette);
+            app.begin_architect();
+            render(&mut app, "中（medium）");
+            app.load_workflow(workflow.clone(), None)?;
+            app.choose_node("step1", false)?;
+            app.tab = Tab::Definition;
+            render(&mut app, "高（high）");
+            app.editors.new_workflow = Some(roles::NewWorkflowDialog {
+                name: String::new(),
+                model: model.into(),
+                effort: "low".into(),
+            });
+            render(&mut app, "低（low）");
+            app.editors.new_workflow = None;
+            app.open_trial_panel(Some(case.clone()));
+            render(&mut app, "最高（max）");
+            app.trial.open = false;
+        }
+        Ok(())
+    }
+
     #[test]
     fn model_dropdown_follows_provider_and_preserves_saved_ids() {
         let ctx = egui::Context::default();
@@ -306,10 +507,7 @@ mod tests {
         for (provider, ids) in [
             (Provider::Claude, ["claude-opus-5-5", "claude-sonnet-5-5"]),
             (Provider::Gpt, ["gpt-6.2-sol", "gpt-6.3-astra"]),
-            (
-                Provider::Gemini,
-                ["gemini-4-neon-low", "gemini-4-neon-high"],
-            ),
+            (Provider::Gemini, ["gemini-4-neon", "gemini-4-carbon"]),
         ] {
             lists
                 .0
@@ -333,8 +531,8 @@ mod tests {
                 (
                     Provider::Gemini,
                     "google/",
-                    "google/gemini-4-neon-low",
-                    "gemini-4-neon-high",
+                    "google/gemini-4-neon",
+                    "gemini-4-carbon",
                 ),
                 (
                     Provider::Gpt,
@@ -351,7 +549,7 @@ mod tests {
                             ui.set_width(230.);
                             let id = ui.make_persistent_id(("model", provider.model_prefix()));
                             ui.memory_mut(|mem| mem.open_popup(id));
-                            lists.editor(ui, &mut model);
+                            lists.editor(ui, "auto", &mut model, &mut "medium".into());
                         });
                     });
                     labels = out
