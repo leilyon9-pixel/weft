@@ -121,26 +121,25 @@ impl Inspection {
                 pretty("result"),
             ),
             "step_start" => (
-                format!("{} · {}", field("trigger"), field("node")),
+                match field("trigger") {
+                    "回边" => "打回后重做",
+                    "前进" => "开始",
+                    other => other,
+                }
+                .into(),
                 String::new(),
             ),
             "step_end" => (field("status").into(), field("reason").into()),
             "command_start" => {
                 self.live_log = Some(PathBuf::from(field("log")));
-                (format!("执行 · {}", field("name")), String::new())
+                ("执行命令".into(), String::new())
             }
-            "unexpected_changes" => ("改了产品文件（未声明 writes，已保留）".into(), pretty("files")),
-            "command_end" => (
-                format!("{} · 退出码 {}", field("name"), p["code"]),
-                field("error").into(),
-            ),
-            "message_end" => (
-                format!("模型 · {}", field("stopReason")),
-                field("error").into(),
-            ),
+            "unexpected_changes" => ("这一步本不该改代码，改动已保留".into(), pretty("files")),
+            "command_end" => (format!("命令结束 · 退出码 {}", p["code"]), field("error").into()),
+            "message_end" => ("模型回复结束".into(), field("error").into()),
             "notice" => ("提示".into(), field("message").into()),
             "error" => ("中断".into(), field("message").into()),
-            _ => (e.kind.clone(), p.to_string()),
+            _ => ("记录".into(), p.to_string()),
         };
         self.items.push(Item {
             seq: e.seq,
@@ -155,7 +154,7 @@ impl Inspection {
     pub fn render(&self, ui: &mut Ui, detail: &mut Option<(String, String)>) {
         let t = theme(ui.ctx());
         if self.items.is_empty() {
-            ui.weak("暂无 Loop 事件");
+            ui.weak("还没有执行记录");
         }
         let mut last = None;
         for item in &self.items {

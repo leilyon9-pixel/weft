@@ -1,18 +1,15 @@
-//! The workflow panel: the workflow, run history and shared nodes, docked
-//! beside the conversation, filling the window, or closed.
+//! The workflow panel: the canvas, docked beside the conversation, filling the
+//! window, or closed.
 
 use super::sidebar::{group_header, run_row};
 use super::*;
 use egui::{Sense, Ui};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// What the panel can be asked to bring into view.
+#[derive(Clone, Copy)]
 pub(super) enum PanelTab {
-    #[default]
     Workflow,
-    Runs,
-    Roles,
 }
 
 /// Which page of the chosen node is shown.
@@ -29,7 +26,6 @@ pub(super) struct Layout {
     pub open: bool,
     /// Covering the conversation.
     pub max: bool,
-    pub tab: PanelTab,
     /// Width while docked.
     pub width: f32,
 }
@@ -39,7 +35,6 @@ impl Default for Layout {
         Self {
             open: true,
             max: false,
-            tab: PanelTab::Workflow,
             width: PANEL_WIDTH,
         }
     }
@@ -65,8 +60,9 @@ impl Layout {
 
     /// Brings `tab` into view, docked or full as it was.
     pub(super) fn show(&mut self, tab: PanelTab) {
-        self.open = true;
-        self.tab = tab;
+        match tab {
+            PanelTab::Workflow => self.open = true,
+        }
     }
 }
 
@@ -106,11 +102,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.;
         self.panel_header(ui);
         ui.spacing_mut().item_spacing.y = 4.;
-        match self.layout.tab {
-            PanelTab::Workflow => self.workflow_tab(ui),
-            PanelTab::Runs => self.runs_tab(ui),
-            PanelTab::Roles => self.roles_tab(ui),
-        }
+        self.workflow_body(ui);
         // Drawn last: the page's own fills reach the edges.
         ui.painter().rect_stroke(
             outline,
@@ -120,6 +112,7 @@ impl App {
         );
     }
 
+    /// What is on the canvas, and the panel's own buttons.
     fn panel_header(&mut self, ui: &mut Ui) {
         let t = theme(ui.ctx());
         let (header, _) =
@@ -133,16 +126,8 @@ impl App {
             egui::UiBuilder::new().max_rect(header.shrink2(vec2(6., 0.))),
             |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.;
-                    for (tab, name) in [
-                        (PanelTab::Workflow, "工作流"),
-                        (PanelTab::Runs, "运行记录"),
-                        (PanelTab::Roles, "共享节点"),
-                    ] {
-                        if tab_button(ui, self.layout.tab == tab, name, None) {
-                            self.layout.tab = tab;
-                        }
-                    }
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    let (mut reload, mut anchor) = (false, None);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button_with(ui, icon::X, "收起面板 · Ctrl+J", 26., false).clicked()
                         {
@@ -156,20 +141,29 @@ impl App {
                         if icon_button_with(ui, glyph, tip, 26., false).clicked() {
                             self.layout.max = !self.layout.max;
                         }
+                        reload = icon_button_with(
+                            ui,
+                            icon::ARROWS_CLOCKWISE,
+                            "重新读取工作流",
+                            26.,
+                            false,
+                        )
+                        .clicked();
+                        self.edit_tools(ui);
+                        anchor = Some(ui.available_width());
                     });
+                    if reload {
+                        let result = self.rescan();
+                        self.report(result);
+                    }
+                    self.workflow_picker(ui, anchor.unwrap_or_default().max(96.));
                 });
             },
         );
     }
 
-    fn workflow_tab(&mut self, ui: &mut Ui) {
+    fn workflow_body(&mut self, ui: &mut Ui) {
         let t = theme(ui.ctx());
-        let (row, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), PANEL_HEADER), Sense::hover());
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(row.shrink2(vec2(6., 0.))),
-            |ui| self.workflow_picker(ui),
-        );
         // A proposal not yet saved has nothing to inspect or edit.
         let editable = self.work.dir.is_some();
         let chosen =
@@ -218,52 +212,40 @@ impl App {
     }
 
     /// Chooses what the canvas shows: a definition or one of its runs.
-    fn workflow_picker(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
-            let (mut reload, mut anchor) = (false, None);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                reload = icon_button_with(ui, icon::ARROWS_CLOCKWISE, "重新读取工作流", 26., false)
-                    .clicked();
-                self.edit_tools(ui);
-                anchor = Some(ui.available_width());
-            });
-            if reload {
-                let result = self.rescan();
-                self.report(result);
-            }
-            let width = anchor.unwrap_or_default().max(96.);
-            let left = ui.max_rect().left_center();
-            let rect = Rect::from_min_size(left - vec2(0., 12.), vec2(width - 4., 24.));
-            let label = if self.work.preview.is_some() {
-                format!("预览 · {}", self.work.title())
-            } else {
-                self.work.title()
-            };
-            let response = dropdown(ui, rect, "workflow_picker", icon::FLOW_ARROW, &label)
-                .on_hover_text("切换工作流或运行");
-            let popup = ui.id().with("workflow_menu");
-            if response.clicked() {
-                ui.memory_mut(|m| m.toggle_popup(popup));
-            }
-            egui::popup_below_widget(
-                ui,
-                popup,
-                &response,
-                egui::PopupCloseBehavior::CloseOnClickOutside,
-                |ui| {
-                    ui.set_width(rect.width().max(260.) - 12.);
-                    egui::ScrollArea::vertical()
-                        .max_height(360.)
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.;
-                            if self.workflow_menu(ui) {
-                                ui.memory_mut(|m| m.close_popup());
-                            }
-                        });
-                },
-            );
-        });
+    fn workflow_picker(&mut self, ui: &mut Ui, width: f32) {
+        let left = ui.max_rect().left_center();
+        let rect = Rect::from_min_size(left - vec2(0., 12.), vec2(width - 4., 24.));
+        let label = if self.work.preview.is_some() {
+            format!("预览 · {}", self.work.title())
+        } else {
+            self.work.title()
+        };
+        let response = dropdown(ui, rect, "workflow_picker", icon::FLOW_ARROW, &label)
+            .on_hover_text("切换工作流或运行");
+        let popup = ui.id().with("workflow_menu");
+        if response.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup));
+        }
+        egui::popup_below_widget(
+            ui,
+            popup,
+            &response,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_width(rect.width().max(260.) - 12.);
+                egui::ScrollArea::vertical()
+                    .max_height(360.)
+                    // A popup keeps the size it first had; without this a
+                    // scroll area in it stays at egui's 64 point minimum.
+                    .min_scrolled_height(360.)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        if self.workflow_menu(ui) {
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                    });
+            },
+        );
     }
 
     /// Returns whether something was chosen.
@@ -274,17 +256,18 @@ impl App {
             ui,
             false,
             Lead::Icon(icon::FILE_PLUS),
-            "新建空白工作流",
+            "新建工作流",
             None,
             &[],
         )
         .clicked()
         {
-            self.editors.new_workflow = Some(roles::NewWorkflowDialog {
-                name: String::new(),
-                model: weft::flow::DEFAULT_MODEL.into(),
-                effort: weft::effort::default_for("auto", weft::flow::DEFAULT_MODEL).into(),
-            });
+            // What it should do is said in a conversation, which must be in view.
+            self.layout.max = false;
+            self.new_chat();
+            if let Some(composer) = &mut self.chat.composer {
+                composer.focus();
+            }
             return true;
         }
         #[cfg(any(windows, target_os = "macos"))]
@@ -344,96 +327,11 @@ impl App {
         }
     }
 
-    fn runs_tab(&mut self, ui: &mut Ui) {
-        let mut pick = None;
-        list(ui, "runs", |ui| {
-            for item in &self.work.runs {
-                if run_row(ui, item, self.work.run_id == Some(item.id), false).clicked() {
-                    pick = Some(item.id);
-                }
-            }
-            if self.work.runs.is_empty() {
-                ui.weak("暂无运行");
-            }
-        });
-        if let Some(id) = pick {
-            let result = self.open_run(id);
-            self.report(result);
-        }
-    }
-
     /// Shows a run on the canvas, opening the panel if needed.
     pub(super) fn open_run(&mut self, id: i64) -> Result<()> {
         self.layout.show(PanelTab::Workflow);
         self.show_run(id)
     }
-
-    fn roles_tab(&mut self, ui: &mut Ui) {
-        if self.editors.role_draft.is_some() {
-            self.role_editor_panel(ui);
-            return;
-        }
-        let mut pick = None;
-        let mut new = false;
-        list(ui, "roles", |ui| {
-            new = row(ui, false, Lead::Icon(icon::PLUS), "新建共享节点", None, &[]).clicked();
-            for entry in &self.work.roles {
-                let used = if entry.used_by.is_empty() {
-                    "暂未被工作流引用".to_owned()
-                } else {
-                    let uses = entry
-                        .used_by
-                        .iter()
-                        .map(|u| format!("{}#{}", u.workflow, u.node))
-                        .collect::<Vec<_>>();
-                    format!("引用：{}", uses.join("、"))
-                };
-                let tip = format!(
-                    "{}@{} · {}\n{}\n{}",
-                    entry.id, entry.version, entry.title, entry.summary, used
-                );
-                let version = format!("v{}", entry.version);
-                if row(
-                    ui,
-                    false,
-                    Lead::Icon(icon::CUBE),
-                    &entry.title,
-                    Some(&version),
-                    &[],
-                )
-                .on_hover_text(tip)
-                .clicked()
-                {
-                    pick = Some(entry.id.clone());
-                }
-            }
-            if self.work.roles.is_empty() {
-                ui.weak("暂无共享节点");
-            }
-        });
-        if new {
-            self.open_new_role_editor();
-        } else if let Some(id) = pick {
-            let result = self.open_role_editor(&id);
-            self.report(result);
-        }
-    }
-}
-
-/// A panel page that is one scrolling list.
-fn list(ui: &mut Ui, id: &str, contents: impl FnOnce(&mut Ui)) {
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(6, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    contents(ui);
-                });
-        });
 }
 
 #[cfg(test)]
@@ -466,27 +364,55 @@ mod tests {
             for size in [vec2(1180., 760.), vec2(820., 520.)] {
                 ui.size = size;
                 for (open, max) in [(true, false), (true, true), (false, false)] {
-                    for tab in [PanelTab::Workflow, PanelTab::Runs, PanelTab::Roles] {
-                        app.layout = Layout {
-                            open,
-                            max,
-                            tab,
-                            ..Default::default()
-                        };
-                        app.canvas.selected = None;
-                        app.choose_node("approve", false)?;
-                        ui.settle(&mut app);
-                        let labels = ui.labels();
-                        assert_eq!(ui.shows("发送"), !(open && max), "{labels:?}");
-                        assert_eq!(ui.shows("运行记录"), open, "{labels:?}");
-                        let canvas = open && tab == PanelTab::Workflow;
-                        assert_eq!(ui.shows("就此节点对话"), canvas, "{labels:?}");
-                        assert_eq!(app.chat.current, conversation);
-                        assert_eq!(Layout::load(&app.layout_dir()?), app.layout);
+                    app.layout = Layout {
+                        open,
+                        max,
+                        ..Default::default()
+                    };
+                    app.canvas.selected = None;
+                    app.choose_node("approve", false)?;
+                    ui.settle(&mut app);
+                    let labels = ui.labels();
+                    assert_eq!(ui.shows("发送"), !(open && max), "{labels:?}");
+                    assert_eq!(ui.shows("就此节点对话"), open, "{labels:?}");
+                    for gone in ["运行记录", "共享节点"] {
+                        assert!(!labels.iter().any(|s| *s == gone),"{gone} {labels:?}");
                     }
+                    assert_eq!(app.chat.current, conversation);
+                    assert_eq!(Layout::load(&app.layout_dir()?), app.layout);
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_layout_saved_on_a_removed_page_still_opens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join(LAYOUT_SETTING),
+            r#"{"open":true,"max":true,"tab":"roles","width":500.0}"#,
+        )?;
+        let layout = Layout::load(dir.path());
+        assert!(layout.open && layout.max && layout.width == 500.);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_workflow_is_asked_for_in_a_new_conversation() -> Result<()> {
+        let (_repo, ctx, mut app) = fixture()?;
+        let mut ui = Probe::new(&ctx);
+        app.layout.max = true;
+        ui.settle(&mut app);
+        let at = ui.find(|text, _| text == "Weft 开发");
+        ui.click(&mut app, at);
+        ui.settle(&mut app);
+        let at = ui.find(|text, _| text == "新建工作流");
+        ui.click(&mut app, at);
+        ui.settle(&mut app);
+        assert!(!app.layout.max);
+        ui.type_text(&mut app, "写周报");
+        assert_eq!(app.chat.composer.as_ref().unwrap().text(), "写周报");
         Ok(())
     }
 
@@ -518,7 +444,7 @@ mod tests {
         );
 
         // The panel's own buttons, told apart from the window's by their row.
-        let header = ui.find(|text, _| text == "运行记录").y;
+        let header = ui.find(|text, _| text == icon::ARROWS_CLOCKWISE).y;
         let button = |ui: &Probe, glyph: &str| {
             ui.find(|text, at| text == glyph && (at.y - header).abs() < 6.)
         };
@@ -531,7 +457,7 @@ mod tests {
         assert!(!app.layout.max && chat(&ui));
         let at = button(&ui, icon::X);
         ui.click(&mut app, at);
-        assert!(!app.layout.open && !ui.shows("运行记录"));
+        assert!(!app.layout.open && !ui.shows(icon::ARROWS_CLOCKWISE));
         Ok(())
     }
 }

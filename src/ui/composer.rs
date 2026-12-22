@@ -210,11 +210,6 @@ impl Composer {
                     ui.spacing_mut().item_spacing.x = 2.;
                     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
                     ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
-                    let small = |text: String| RichText::new(text).size(12.).color(t.fg);
-                    if !chat {
-                        ui.label(small(format!("{}  按节点配置执行", icon::ROBOT)))
-                            .on_hover_text("点节点可换模型和强度");
-                    }
                     let ready = !self.busy && !self.prompt.trim().is_empty();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if replying {
@@ -295,7 +290,7 @@ mod tests {
             composer: Composer::new(""),
             replying: false,
         };
-        install_fonts(&input.ctx, CODE_FONTS[0]);
+        install_fonts(&input.ctx);
         input.composer.focus();
         input.frame(vec![]);
         input.frame(vec![Event::Text("一".into())]);

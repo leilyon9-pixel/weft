@@ -12,13 +12,11 @@ mod models;
 mod panel;
 #[cfg(test)]
 mod probe;
-mod roles;
 mod route;
 mod sidebar;
 mod snapshot;
 mod timeline;
 mod title_bar;
-mod trial;
 mod view_control;
 mod welcome;
 mod workspace;
@@ -30,7 +28,6 @@ use eframe::egui::{self, Pos2, Rect, RichText, Stroke, vec2};
 use weft::{sys, view_control::Server};
 use std::path::{Path, PathBuf};
 
-const FONT_SETTING: &str = "ui-font.txt";
 const THEME_SETTING: &str = "ui-theme.txt";
 
 fn load_setting(name: &str) -> Option<String> {
@@ -64,13 +61,10 @@ pub struct App {
     path: String,
     opening: bool,
     open_error: Option<String>,
-    font: String,
     connections: title_bar::Connections,
     model_lists: models::ModelLists,
     canvas: Canvas,
     composer: Option<composer::Composer>,
-    editors: roles::EditorModals,
-    trial: trial::TrialPanel,
     show_left: bool,
     layout: panel::Layout,
     /// The layout as last written to disk.
@@ -78,7 +72,10 @@ pub struct App {
     page: panel::Detail,
     status: String,
     last_error: Option<String>,
+    /// A title and monospace text being read in a window.
     detail: Option<(String, String)>,
+    /// A title and Markdown being read in a window.
+    document: Option<(String, String)>,
 }
 
 impl App {
@@ -88,10 +85,7 @@ impl App {
         let ctx = &cc.egui_ctx;
         // Names and values of the controls, for `snapshot`.
         ctx.enable_accesskit();
-        let font = load_setting(FONT_SETTING)
-            .filter(|f| CODE_FONTS.contains(&f.as_str()))
-            .unwrap_or_else(|| CODE_FONTS[0].into());
-        install_fonts(ctx, &font);
+        install_fonts(ctx);
         apply_theme(
             ctx,
             find_theme(&load_setting(THEME_SETTING).unwrap_or_default()),
@@ -121,13 +115,10 @@ impl App {
             path: String::new(),
             opening: false,
             open_error: None,
-            font,
             connections: Default::default(),
             model_lists: Default::default(),
             canvas: Canvas::default(),
             composer: None,
-            editors: Default::default(),
-            trial: Default::default(),
             show_left: true,
             layout: Default::default(),
             saved_layout: Default::default(),
@@ -135,6 +126,7 @@ impl App {
             status: "未加载工作流".into(),
             last_error: None,
             detail: None,
+            document: None,
         };
         if let Ok(dir) = app.layout_dir() {
             app.layout = panel::Layout::load(&dir);
@@ -193,9 +185,9 @@ impl App {
         self.settle_typing();
         self.canvas = Canvas::default();
         self.composer = None;
-        self.editors = Default::default();
         self.work = workspace;
         self.detail = None;
+        self.document = None;
         self.path = root.display().to_string();
         self.project = Some(root.clone());
         self.status = "对话建图 · 确认后保存到工程".into();
@@ -289,7 +281,6 @@ impl App {
         self.report(listed);
         let synced = self.sync_chat();
         self.chat.error = synced.err().map(|e| format!("{e:#}"));
-        self.poll_trial(ctx);
         self.title_bar(ctx, !self.opening);
         if let Some(message) = self.last_error.clone() {
             egui::TopBottomPanel::top("error_notice")
@@ -352,13 +343,7 @@ impl App {
                 self.canvas.focus_selected();
             }
             // Only with the canvas in front: nothing is changed out of sight.
-            if self.layout.open
-                && self.layout.tab == panel::PanelTab::Workflow
-                && self.editors.role_draft.is_none()
-                && self.editors.new_workflow.is_none()
-                && self.editors.extract_role.is_none()
-                && !self.trial.open
-            {
+            if self.layout.open {
                 self.editing_keys(ctx);
             }
         }
@@ -394,31 +379,50 @@ impl App {
             self.report(saved);
         }
         // A title box that was not drawn has nothing left to take.
-        if ctx.input(|i| i.viewport().close_requested())
-            || !self.layout.open
-            || self.layout.tab != panel::PanelTab::Workflow
-        {
+        if ctx.input(|i| i.viewport().close_requested()) || !self.layout.open {
             self.settle_typing();
         }
-        self.editor_modals(ctx);
         self.delete_modal(ctx);
-        self.trial_window(ctx);
-        if let Some((heading, body)) = &self.detail {
-            let mut open = true;
-            egui::Window::new(heading)
-                .open(&mut open)
-                .default_size([560., 460.])
-                .show(ctx, |ui| {
-                    egui::ScrollArea::both().show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(body).monospace())
-                                .selectable(true),
-                        );
-                    });
-                });
-            if !open {
-                self.detail = None;
-            }
-        }
+        reader(ctx, &mut self.document, egui::ScrollArea::vertical(), |ui, body| {
+            prose_block(ui, "document", body)
+        });
+        reader(ctx, &mut self.detail, egui::ScrollArea::both(), monospace);
     }
+}
+
+/// A window over the workspace showing one text in full until it is closed.
+fn reader(
+    ctx: &egui::Context,
+    open: &mut Option<(String, String)>,
+    scroll: egui::ScrollArea,
+    show: impl FnOnce(&mut egui::Ui, &str),
+) {
+    let Some((heading, body)) = open else { return };
+    let mut shown = true;
+    egui::Window::new(heading.as_str())
+        .open(&mut shown)
+        .default_size([560., 460.])
+        .show(ctx, |ui| scroll.show(ui, |ui| show(ui, body)));
+    if !shown {
+        *open = None;
+    }
+}
+
+/// Logs, arguments and diffs as they are; a diff is colored by what it adds
+/// and removes.
+fn monospace(ui: &mut egui::Ui, text: &str) {
+    let t = theme(ui.ctx());
+    let diff = text.starts_with("diff --git") || text.lines().any(|l| l.starts_with("@@ "));
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    for line in text.split_inclusive('\n') {
+        let color = match line.as_bytes().first() {
+            Some(b'+') if diff && !line.starts_with("+++") => t.ok,
+            Some(b'-') if diff && !line.starts_with("---") => t.fail,
+            _ => t.fg,
+        };
+        job.append(line, 0., egui::TextFormat::simple(font.clone(), color));
+    }
+    ui.add(egui::Label::new(job).selectable(true));
 }

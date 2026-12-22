@@ -179,7 +179,6 @@ impl App {
 
     pub(super) fn choose_node(&mut self, id: &str, focus: bool) -> Result<()> {
         self.work.follow = false;
-        self.editors.role_draft = None;
         self.canvas.selected_edge = None;
         if focus {
             self.canvas.focus_id(id)?;
@@ -260,12 +259,16 @@ impl App {
                     &s.activity
                 }
             });
+            let node = step.and_then(|s| {
+                let view = self.work.view.as_ref()?;
+                view.workflow.node(&s.node).ok()
+            });
             format!(
                 "#{}  {}  ·  {}  ·  {}  {}",
                 run.id,
                 run.name,
-                run.wait.map_or(run.status.as_str(), |w| w.as_str()),
-                step.map_or("", |s| s.node.as_str()),
+                run.wait.map_or(run.status.as_str(), wait_name),
+                node.map_or("", |n| n.title.as_str()),
                 activity
             )
         } else if let Some(view) = &self.work.view

@@ -7,10 +7,10 @@ Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标
 [原生入口](../src/main.rs) 启动 eframe。[App](../src/ui.rs) 装配工作台，`ui/design.rs` 管理 ONE_DARK、WARM_INK、内嵌字体及控件，`ui/chrome.rs` 管理自绘窗口。`ui/canvas.rs` 对依赖分层布局，实线表示产出依赖，虚线表示失败回边。缩放范围 0.16 到 1.90，低于 0.90 切换概览，聚焦时突出关联路径。
 
 - [工作区](../src/ui/workspace.rs) 管理项目、工作流、运行与提案预览，[模型选择器](../src/ui/models.rs) 按订阅提供方加载可选模型。Claude 的列表来自官方 CLI 启动时对 `initialize` 控制请求的回答（限时，不调用模型），并上 [运行时适配](../src/runtime/claude.rs) 里 CLI 未列出的模型，失败时退回内置列表；没人选过模型时的默认值只有[对话业务层](../src/flow/chat.rs)的 `DEFAULT_MODEL` 一处。
-- [左栏](../src/ui/sidebar.rs) 按工程列出对话和待办，中间是[当前对话](../src/ui/chat.rs)，[右侧面板](../src/ui/panel.rs) 有工作流、运行记录、共享节点三个页签，节点详情在工作流页签内：[节点面板](../src/ui/inspector.rs) 一页显示节点做什么（定义）或产出、材料和执行过程（运行），可选的只有模型和强度。面板的打开、占满、页签和宽度存 `%LOCALAPPDATA%\Weft\ui-layout.json`。当前对话只由左栏、新对话、「就此节点对话」和打开工程改变，选节点或切换工作流不影响它。
+- [左栏](../src/ui/sidebar.rs) 按工程列出对话和待办，中间是[当前对话](../src/ui/chat.rs)，[右侧面板](../src/ui/panel.rs) 只有画布和节点详情：[节点面板](../src/ui/inspector.rs) 一页显示节点做什么（定义）或产出、材料和执行过程（运行），可选的只有模型和强度。面板的打开、占满和宽度存 `%LOCALAPPDATA%\Weft\ui-layout.json`。当前对话只由左栏、新对话、「就此节点对话」和打开工程改变，选节点或切换工作流不影响它。
 - [后台任务](../src/flow/background.rs) 启动同目录下的 `weft-cli`，通过临时文件句柄传递输入和记录执行结果。关闭窗口不终止运行。CLI 持有执行锁并控制模型与命令的进程树。
 - [CLI 入口](../src/bin/weft-cli.rs) 处理全局选项、版本、认证和窗口命令。[flow 子命令](../src/bin/weft-cli/flow.rs) 调用同一套业务方法并输出文本或 JSON。运行结束时用退出码 3 表示等待，具体原因见 `flow todo`。
-- [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\Weft\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。`view` 返回面板状态 `panel`（closed / docked / max）、页签 `tab` 和当前对话号 `conversation`；`focus` 和 `fit` 会先打开面板的工作流页签。
+- [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\Weft\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。`view` 返回面板状态 `panel`（closed / docked / max）、节点页 `tab`（definition / loop）和当前对话号 `conversation`；`focus` 和 `fit` 会先打开面板。
 
 ## 画布编辑
 
@@ -84,7 +84,7 @@ flowchart LR
 
 [对话业务层](../src/flow/chat.rs) 回复期间持有 `chats/<id>.lock` 文件锁，同一对话一次只回复一条，不同对话可同时回复。桌面端每条回复起一个 `weft-cli flow conversation send` 子进程。模型与节点一样有官方 CLI 的完整权限，定义的修改走结构化提案。节点对话附带定义、上游材料和最近结果，建图对话附带项目顶层结构。
 
-提问在请求模型前入库。执行器事件经[过程模块](../src/flow/process.rs)转成 `turn_events` 记录（相邻文本合并，参数和结果截断，交付回复的工具不记），同一模块生成桌面和 CLI 显示的行；回复写完后，最后一次工具调用之后的文本即回复本身，不再列出。停止通过 `chats/<id>.stop` 文件通知写回复的进程，它置取消标志、结束模型进程树并给这一轮记 `stopped`；失败的一轮连提问一起撤销。[Markdown 显示](../src/ui/markdown.rs)是对话、节点正文、需求和试跑对比共用的唯一实现。
+提问在请求模型前入库。执行器事件经[过程模块](../src/flow/process.rs)转成 `turn_events` 记录（相邻文本合并，参数和结果截断，交付回复的工具不记），同一模块生成桌面和 CLI 显示的行；回复写完后，最后一次工具调用之后的文本即回复本身，不再列出。停止通过 `chats/<id>.stop` 文件通知写回复的进程，它置取消标志、结束模型进程树并给这一轮记 `stopped`；失败的一轮连提问一起撤销。[Markdown 显示](../src/ui/markdown.rs)是对话、节点正文、需求以及点开的产出和材料共用的唯一实现。
 
 - `propose_node` 只允许变更选定节点的受支持字段。界面展示差异和下游影响。应用时复查范围、版本及步骤状态，过期或忽略的提案不能执行。
 - `propose_workflow` 提交完整定义和正文，经校验后用于画布预览。确认后才新建目录，已有同名工作流不会被覆盖。

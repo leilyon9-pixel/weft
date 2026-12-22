@@ -394,7 +394,7 @@ impl App {
             title: Some(text),
             ..Default::default()
         };
-        let label = format!("已改 {node} 的标题");
+        let label = format!("已改{}的标题", self.node_name(&node));
         let result = self.change_in(&dir, &label, None, |w| w.edit_node_full(&node, edit));
         self.report(result);
     }
@@ -495,7 +495,7 @@ impl App {
         };
         let at = [x, y].map(|c| (c + 24).min(layout::LIMIT));
         let from = dir.clone();
-        let label = format!("已复制 {id}");
+        let label = format!("已复制{}", self.node_name(id));
         let added = self.change_in(&dir, &label, Some(at), |w| {
             let new = w.free_id(&from, id);
             w.copy_node(id, &new)?;
@@ -506,12 +506,25 @@ impl App {
     }
 
     pub(super) fn delete_node(&mut self, id: &str) {
-        let Some(removal) = self.change(&format!("已删除 {id}"), |w| w.remove_node(id)) else {
+        let label = format!("已删除{}", self.node_name(id));
+        let Some(removal) = self.change(&label, |w| w.remove_node(id)) else {
             return;
         };
         if !removal.cleared_back_edges.is_empty() {
-            let cleared = removal.cleared_back_edges.join("、");
-            self.status = format!("{} · 一并清掉了 {cleared} 的失败回边", self.status);
+            let cleared = removal
+                .cleared_back_edges
+                .iter()
+                .map(|id| self.node_name(id))
+                .collect::<String>();
+            self.status = format!("{} · 一并清掉了{cleared}的打回线", self.status);
+        }
+    }
+
+    /// The node on show as a name in a sentence.
+    fn node_name(&self, id: &str) -> String {
+        match &self.work.view {
+            Some(view) => inspector::named(&view.workflow, id),
+            None => format!("「{id}」"),
         }
     }
 
@@ -519,7 +532,7 @@ impl App {
         let Some(dir) = self.work.dir.clone() else {
             return;
         };
-        let label = format!("已连接 {from} → {to}");
+        let label = format!("已连接{} → {}", self.node_name(from), self.node_name(to));
         if let Some(link) = self.change(&label, |w| w.link(&dir, from, to)) {
             self.select_edge(from, to, link == Link::Return);
         }
@@ -532,12 +545,15 @@ impl App {
             to: to.into(),
             back,
         });
-        self.editors.role_draft = None;
         self.work.follow = false;
     }
 
     pub(super) fn delete_edge(&mut self, edge: &canvas::SelectedEdge) {
-        let label = format!("已删除连线 {} → {}", edge.from, edge.to);
+        let label = format!(
+            "已删除连线{} → {}",
+            self.node_name(&edge.from),
+            self.node_name(&edge.to)
+        );
         self.change(&label, |w| {
             if edge.back {
                 w.set_on_fail(&edge.from, None)
@@ -555,7 +571,7 @@ impl App {
             // The data it stands for already flows: `from` depends on `to`,
             // directly or through other nodes.
             if self
-                .change("已改为数据线", |w| w.set_on_fail(from, None))
+                .change("已改为传递线", |w| w.set_on_fail(from, None))
                 .is_some()
                 && self.work.view.as_ref().is_some_and(|view| {
                     view.edges
@@ -565,24 +581,27 @@ impl App {
             {
                 self.select_edge(to, from, false);
             }
-        } else if self
-            .change("已改为失败回边", |w| {
-                ensure!(
-                    w.node(to)?.on_fail.is_none(),
-                    "「{to}」已经有失败回边，请选中那条修改"
-                );
-                w.set_on_fail(
-                    to,
-                    Some(OnFail {
-                        goto: from.into(),
-                        max: 2,
-                        send: Vec::new(),
-                    }),
-                )
-            })
-            .is_some()
-        {
-            self.select_edge(to, from, true);
+        } else {
+            let name = self.node_name(to);
+            let added = self
+                .change("已改为打回线", |w| {
+                    ensure!(
+                        w.node(to)?.on_fail.is_none(),
+                        "{name}已经有打回线，请选中那条修改"
+                    );
+                    w.set_on_fail(
+                        to,
+                        Some(OnFail {
+                            goto: from.into(),
+                            max: 2,
+                            send: Vec::new(),
+                        }),
+                    )
+                })
+                .is_some();
+            if added {
+                self.select_edge(to, from, true);
+            }
         }
     }
 
@@ -1073,7 +1092,7 @@ pub(in crate::ui) mod tests {
         undo(&mut ui, &mut app);
         let spot = blank(&app);
         ui.right_click(&mut app, spot);
-        assert!(ui.shows("总览") && !ui.shows("新建 AI 步骤") && !ui.shows("自动排列"));
+        assert!(!ui.shows("新建 AI 步骤") && !ui.shows("自动排列"));
         assert!(disk(&dir).same_as(&now));
         assert!(app.canvas.positions().contains_key("plan"));
         Ok(())

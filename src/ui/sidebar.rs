@@ -142,11 +142,9 @@ impl App {
                 name: self.chat.name_of(c.id, &c.title),
                 age: age(c.age_seconds),
                 node: match &c.scope {
-                    Scope::Node {
-                        node_id, run_id, ..
-                    } => Some(match run_id {
-                        Some(run) => format!("节点 {node_id} · #{run}"),
-                        None => format!("节点 {node_id} · 工作流定义"),
+                    Scope::Node { run_id, .. } => Some(match run_id {
+                        Some(run) => format!("节点对话 · #{run}"),
+                        None => "节点对话 · 工作流定义".into(),
                     }),
                     Scope::Architect { .. } => None,
                 },
@@ -293,7 +291,7 @@ pub(super) fn run_row(ui: &mut Ui, item: &Run, selected: bool, todo: bool) -> eg
     } else {
         format!("{}:{:02}", secs / 60, secs % 60)
     };
-    let state = item.wait.map_or(item.status.as_str(), |w| w.as_str());
+    let state = item.wait.map_or(item.status.as_str(), wait_name);
     let trailing = if todo {
         state.to_owned()
     } else {

@@ -32,6 +32,7 @@ pub(super) struct Route {
     /// From the bottom of the source to the top of the target.
     pub points: Vec<Pos2>,
     /// Where the vertical part runs, unless the line is a direct curve.
+    #[cfg(test)]
     pub channel: Option<f32>,
 }
 
@@ -81,6 +82,7 @@ fn route(cards: &[Rect], wire: Wire, taken: &mut Vec<Channel>) -> Route {
         if !crossed {
             return Route {
                 points,
+                #[cfg(test)]
                 channel: None,
             };
         }
@@ -123,6 +125,7 @@ fn route(cards: &[Rect], wire: Wire, taken: &mut Vec<Channel>) -> Route {
             pos2(end.x, y2),
             end,
         ],
+        #[cfg(test)]
         channel: Some(x),
     }
 }
