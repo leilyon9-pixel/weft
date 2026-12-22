@@ -6,7 +6,8 @@ default-run = "weft"
 
 [dependencies]
 anyhow = "1"
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
+png = "0.18"
 rusqlite = { version = "0.35", features = ["bundled"] }
 serde_json = "1"
 directories = "6"

@@ -42,7 +42,21 @@ pub fn cli_exe() -> Result<PathBuf> {
         .with_file_name(format!("weft-cli{}", std::env::consts::EXE_SUFFIX)))
 }
 
+/// Where Weft keeps its own data: the run library, window settings, recent
+/// projects and the window command channel. `WEFT_FLOW_HOME` moves all of it.
 pub fn data_dir() -> Result<PathBuf> {
+    match std::env::var_os("WEFT_FLOW_HOME").filter(|home| !home.is_empty()) {
+        Some(home) => Ok(std::path::absolute(home)?),
+        None => install_dir(),
+    }
+}
+
+/// Where the official CLIs were installed, which `WEFT_FLOW_HOME` leaves alone.
+pub fn runtime_dir() -> Result<PathBuf> {
+    Ok(install_dir()?.join("runtime"))
+}
+
+fn install_dir() -> Result<PathBuf> {
     Ok(directories::BaseDirs::new()
         .context("找不到本地数据目录")?
         .data_local_dir()

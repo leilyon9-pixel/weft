@@ -15,6 +15,7 @@ mod probe;
 mod roles;
 mod route;
 mod sidebar;
+mod snapshot;
 mod timeline;
 mod title_bar;
 mod trial;
@@ -58,6 +59,7 @@ pub struct App {
     job: Option<background::Job>,
     stop_job: Option<background::Job>,
     view_control: Option<Server>,
+    automation: view_control::Automation,
     path: String,
     opening: bool,
     open_error: Option<String>,
@@ -83,6 +85,8 @@ impl App {
         #[cfg(windows)]
         chrome::round_window(cc);
         let ctx = &cc.egui_ctx;
+        // Names and values of the controls, for `snapshot`.
+        ctx.enable_accesskit();
         let font = load_setting(FONT_SETTING)
             .filter(|f| CODE_FONTS.contains(&f.as_str()))
             .unwrap_or_else(|| CODE_FONTS[0].into());
@@ -112,6 +116,7 @@ impl App {
             stop_job: None,
             project: None,
             view_control: None,
+            automation: Default::default(),
             path: String::new(),
             opening: false,
             open_error: None,
@@ -151,6 +156,12 @@ impl App {
             app.last_error = db_error;
         }
         app
+    }
+
+    /// Marks this as a test window, which never takes focus.
+    pub fn in_background(mut self) -> Self {
+        self.automation.background = true;
+        self
     }
 
     fn layout_dir(&self) -> Result<PathBuf> {
@@ -251,7 +262,19 @@ impl eframe::App for App {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        self.automation.input(raw);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.receive_view_command(ctx);
+        self.draw(ctx);
+        self.drive_view_command(ctx);
+    }
+}
+
+impl App {
+    fn draw(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         chrome::resize_border(ctx);
         if self.connections.poll() {
@@ -290,7 +313,6 @@ impl eframe::App for App {
                     });
                 });
         }
-        let view_command = self.receive_view_command(ctx);
         if self.opening {
             self.welcome(ctx);
             return;
@@ -374,7 +396,6 @@ impl eframe::App for App {
         if left {
             self.settle_typing();
         }
-        self.complete_view_command(view_command);
         self.editor_modals(ctx);
         self.delete_modal(ctx);
         self.trial_window(ctx);

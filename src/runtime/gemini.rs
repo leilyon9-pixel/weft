@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     runner::{Pipe, client_env, probe},
-    sys::{command, data_dir},
+    sys::{command, runtime_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ fn client() -> Result<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let runtime = data_dir()?.join("runtime/antigravity/antigravity.exe");
+        let runtime = runtime_dir()?.join("antigravity/antigravity.exe");
         if runtime.is_file() {
             return Ok(runtime);
         }
@@ -35,7 +35,7 @@ fn client() -> Result<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        let runtime = data_dir()?.join("runtime/antigravity/antigravity");
+        let runtime = runtime_dir()?.join("antigravity/antigravity");
         if runtime.is_file() {
             return Ok(runtime);
         }

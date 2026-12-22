@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use weft::{
     auth::{self, Provider},
-    view_control,
+    view_control::{self, Command, Element},
 };
 use serde_json::{Value, json};
 use std::{
@@ -85,6 +85,18 @@ const HELP: &str = "Weft 命令行
   view                           查看窗口选择及画布状态
   focus ID                       定位节点
   fit                            将可见节点调整至画布中
+  snapshot                       列出画面上的文字和控件：编号、类型、文字、位置
+  click TARGET [--right] [--double]
+                                 点击；TARGET 为 snapshot 的编号、控件文字或 x,y
+  type TEXT                      向当前输入框输入，TEXT 为 - 时读取标准输入
+  key CHORD                      按键或组合键，如 Enter、Ctrl+J
+  scroll TARGET up|down|left|right [N]
+                                 在目标上滚动 N 点（默认 200）
+  drag FROM TO                   按住拖动；TO 也可写 +dx,dy 表示相对 FROM 的位移
+  screenshot FILE                窗口把自己的画面存为 PNG
+  以上命令只向窗口内部注入输入，不动真实鼠标键盘，也不抢焦点。
+  坐标为窗口内的点。测试界面用单独的测试窗口：把 WEFT_FLOW_HOME 设为临时
+  数据目录，运行 weft --background PROJECT，再在同一环境下运行这些命令。
 
 省略 --project 时，窗口命令使用当前目录。
 包含空格的路径和文本请加引号。使用 -- 结束选项。\n";
@@ -260,32 +272,129 @@ fn execute(args: &Args) -> Result<Output> {
             }
             _ => bail!("用法  weft-cli auth status 或 auth models|login claude|gpt|gemini"),
         },
-        "view" | "fit" | "focus" => {
-            use view_control::Command;
-            let command = if name == "focus" {
-                let [id] = positionals(command_args, "focus ID")?;
-                Command::Focus(utf8(id)?.to_owned())
-            } else {
-                let [] = positionals(command_args, name)?;
-                if name == "view" {
-                    Command::Inspect
-                } else {
-                    Command::Fit
-                }
-            };
+        "view" | "fit" | "focus" | "snapshot" | "click" | "type" | "key" | "scroll" | "drag"
+        | "screenshot" => {
+            let command = window_command(name, command_args)?;
             let project = args.project.as_deref().unwrap_or(Path::new("."));
             let state = view_control::request(project, command)?;
-            let text = format!(
-                "页面 {} · {}\n缩放 {:.0}%\n平移 {:?}",
-                state.page,
-                state.status,
-                state.zoom * 100.,
-                state.pan
-            );
+            let text = if state.elements.is_empty() {
+                format!(
+                    "页面 {} · {}\n缩放 {:.0}%\n平移 {:?}",
+                    state.page,
+                    state.status,
+                    state.zoom * 100.,
+                    state.pan
+                )
+            } else {
+                state
+                    .elements
+                    .iter()
+                    .map(element_line)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             Ok(Output::new(serde_json::to_value(state)?, text))
         }
         _ => bail!("未知命令 {name}，请查阅 weft-cli --help"),
     }
+}
+
+fn element_line(element: &Element) -> String {
+    let [x, y, width, height] = element.rect;
+    let mut line = format!("{} {} {:?}", element.id, element.kind, element.text);
+    if let Some(value) = &element.value {
+        line.push_str(&format!(" = {value:?}"));
+    }
+    if element.disabled {
+        line.push_str(" (禁用)");
+    }
+    line.push_str(&format!(" @{x},{y} {width}x{height}"));
+    line
+}
+
+fn window_command(name: &str, args: &[OsString]) -> Result<Command> {
+    Ok(match name {
+        "view" | "fit" | "snapshot" => {
+            let [] = positionals(args, name)?;
+            match name {
+                "view" => Command::Inspect,
+                "fit" => Command::Fit,
+                _ => Command::Snapshot,
+            }
+        }
+        "focus" => {
+            let [id] = positionals(args, "focus ID")?;
+            Command::Focus(utf8(id)?.to_owned())
+        }
+        "click" => {
+            let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+            let flag = |name: &str| args[..end].iter().any(|a| a == name);
+            let (right, double) = (flag("--right"), flag("--double"));
+            let rest: Vec<OsString> = args
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| *i >= end || (*a != "--right" && *a != "--double"))
+                .map(|(_, a)| a.clone())
+                .collect();
+            let [target] = positionals(&rest, "click TARGET [--right] [--double]")?;
+            Command::Click {
+                target: utf8(target)?.to_owned(),
+                right,
+                double,
+            }
+        }
+        "type" => {
+            let [text] = positionals(args, "type TEXT")?;
+            let mut text = utf8(text)?.to_owned();
+            if text == "-" {
+                text = io::read_to_string(io::stdin())?;
+                // PowerShell and here-documents add a final line break.
+                text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+                if text.ends_with('\n') {
+                    text.pop();
+                }
+            }
+            Command::Type(text)
+        }
+        "key" => {
+            let [chord] = positionals(args, "key CHORD")?;
+            Command::Key(utf8(chord)?.to_owned())
+        }
+        "scroll" => {
+            const USAGE: &str = "scroll TARGET up|down|left|right [N]";
+            let mut rest = parse_command_args(args, [])?.0;
+            let amount = if rest.len() == 3 {
+                let text = utf8(rest.pop().context(USAGE)?)?;
+                text.parse::<f32>().context("滚动距离需要数字")?
+            } else {
+                200.
+            };
+            let [target, direction] = exact(rest, USAGE)?;
+            let by = match utf8(direction)? {
+                "up" => [0., -amount],
+                "down" => [0., amount],
+                "left" => [-amount, 0.],
+                "right" => [amount, 0.],
+                _ => bail!("用法  weft-cli {USAGE}"),
+            };
+            Command::Scroll {
+                target: utf8(target)?.to_owned(),
+                by,
+            }
+        }
+        "drag" => {
+            let [from, to] = positionals(args, "drag FROM TO")?;
+            Command::Drag {
+                from: utf8(from)?.to_owned(),
+                to: utf8(to)?.to_owned(),
+            }
+        }
+        _ => {
+            let [file] = positionals(args, "screenshot FILE")?;
+            // The window may run from another directory.
+            Command::Screenshot(std::path::absolute(file)?)
+        }
+    })
 }
 
 fn write_output(mut writer: impl Write, output: &Output, json: bool) -> Result<()> {
@@ -377,5 +486,53 @@ mod tests {
             let error = render_version(raw).unwrap_err();
             assert_eq!(error.to_string(), "用法  weft-cli [--json] --version");
         }
+    }
+
+    #[test]
+    fn window_commands_parse() -> Result<()> {
+        let parse = |raw: &[&str]| {
+            let args: Vec<_> = raw[1..].iter().map(OsString::from).collect();
+            window_command(raw[0], &args)
+        };
+        assert_eq!(parse(&["snapshot"])?, Command::Snapshot);
+        assert_eq!(
+            parse(&["click", "--right", "删除", "--double"])?,
+            Command::Click {
+                target: "删除".into(),
+                right: true,
+                double: true,
+            }
+        );
+        assert_eq!(
+            parse(&["click", "--", "--right"])?,
+            Command::Click {
+                target: "--right".into(),
+                right: false,
+                double: false,
+            }
+        );
+        assert_eq!(parse(&["type", "甲 乙"])?, Command::Type("甲 乙".into()));
+        assert_eq!(parse(&["key", "Ctrl+J"])?, Command::Key("Ctrl+J".into()));
+        assert_eq!(
+            parse(&["scroll", "3", "up", "40"])?,
+            Command::Scroll {
+                target: "3".into(),
+                by: [0., -40.],
+            }
+        );
+        assert_eq!(
+            parse(&["drag", "检查", "+-40,30"])?,
+            Command::Drag {
+                from: "检查".into(),
+                to: "+-40,30".into(),
+            }
+        );
+        let Command::Screenshot(path) = parse(&["screenshot", "a.png"])? else {
+            panic!("not a screenshot");
+        };
+        assert!(path.is_absolute());
+        assert!(parse(&["scroll", "3", "sideways"]).is_err());
+        assert!(parse(&["click"]).is_err());
+        Ok(())
     }
 }

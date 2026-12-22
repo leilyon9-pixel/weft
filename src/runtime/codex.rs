@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     runner::{Pipe, client_env, probe_combined},
-    sys::{command, data_dir},
+    sys::{command, runtime_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ pub(super) fn locate() -> Result<PathBuf> {
         ensure!(path.is_absolute(), "WEFT_CODEX 需要绝对路径");
         return Ok(path);
     }
-    let runtime = data_dir()?.join("runtime/node_modules/@openai");
+    let runtime = runtime_dir()?.join("node_modules/@openai");
     #[cfg(windows)]
     {
         let native =

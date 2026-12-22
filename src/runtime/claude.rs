@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     runner::{BYPASS_KEYS, Limit, Pipe, client_env, probe_combined},
-    sys::{command, data_dir},
+    sys::{command, runtime_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
@@ -38,7 +38,7 @@ pub(super) fn locate() -> Result<PathBuf> {
         ensure!(path.is_absolute(), "WEFT_CLAUDE 需要绝对路径");
         return Ok(path);
     }
-    let runtime = data_dir()?.join("runtime/node_modules");
+    let runtime = runtime_dir()?.join("node_modules");
     let cli_js = runtime.join("@anthropic-ai/claude-code/cli.js");
     if cli_js.is_file() {
         return Ok(cli_js);

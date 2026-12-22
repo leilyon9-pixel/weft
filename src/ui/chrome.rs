@@ -1,3 +1,4 @@
+use super::view_control::automated;
 use super::{CLOSE_HOVER, CLOSE_HOVER_FG, TITLE_HEIGHT, glyph, icon, theme};
 use eframe::egui::{
     self, CursorIcon, Rect, ResizeDirection as D, Sense, ViewportCommand as Cmd, vec2,
@@ -41,6 +42,9 @@ pub(super) fn controls(ui: &mut egui::Ui) {
             ("最小化", icon::MINUS, Cmd::Minimized(true)),
         ] {
             let (r, response) = ui.allocate_exact_size(vec2(46., TITLE_HEIGHT), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+            });
             let close = label == "关闭";
             let color = if response.hovered() {
                 ui.painter()
@@ -50,7 +54,10 @@ pub(super) fn controls(ui: &mut egui::Ui) {
                 t.fg
             };
             glyph(ui.painter(), r.center(), symbol, 14., color, false);
-            if response.on_hover_text(label).clicked() {
+            // Maximising or minimising would move the real focus.
+            if response.on_hover_text(label).clicked()
+                && (cmd == Cmd::Close || !automated(ui.ctx()))
+            {
                 ui.ctx().send_viewport_cmd(cmd);
             }
         }
@@ -65,7 +72,9 @@ pub(super) fn drag_rect(ui: &mut egui::Ui, r: Rect) {
         return;
     }
     let resp = ui.interact(r, ui.id().with("title_drag"), Sense::click_and_drag());
-    if resp.double_clicked() {
+    // A window drag would follow the real mouse.
+    if automated(ui.ctx()) {
+    } else if resp.double_clicked() {
         ui.ctx().send_viewport_cmd(Cmd::Maximized(
             !ui.input(|i| i.viewport().maximized.unwrap_or(false)),
         ));
@@ -84,7 +93,7 @@ pub(super) fn resize_border(ctx: &egui::Context) {
     }) else {
         return;
     };
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+    if automated(ctx) || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
         return;
     }
     let x = if p.x < r.left() + 5. {

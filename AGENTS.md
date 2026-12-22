@@ -13,5 +13,5 @@
 ## 开发与验证
 
 - Claude、GPT、Gemini 只用订阅 OAuth。用 `auth status` 复检，交互登录由用户完成。禁止配置或回退到按量 API Key，保留子进程环境过滤与 Anthropic 额外用量熔断。每个 Agent 节点采用单 Loop 执行，节点级 `agent` 完整替代工作流默认配置。
-- 功能先落在共享业务层，同步提供 CLI 和离线自动化测试。验证桌面窗口用 `view`、`focus ID`、`fit`，避免模拟鼠标。保留双主题、内嵌字体、自绘窗口、画布缩放和聚焦手感。
+- 功能先落在共享业务层，同步提供 CLI 和离线自动化测试。测试界面一律用 `weft.exe --background` 测试窗口（`WEFT_FLOW_HOME` 指向临时目录）和 `weft-cli` 的 `snapshot`、`click`、`type`、`key`、`scroll`、`drag`、`screenshot`，不碰鼠标键盘（见 README「用命令测试界面」）。保留双主题、内嵌字体、自绘窗口、画布缩放和聚焦手感。
 - 交付前运行 `./build.ps1` 和 `./build.ps1 -Test`。用离线假模型覆盖正常和失败路径，将真实账号验证与离线测试结果分开报告。

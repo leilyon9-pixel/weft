@@ -43,7 +43,10 @@ impl App {
                         ui.add_space(22.);
                         ui.horizontal(|ui| {
                             #[cfg(any(windows, target_os = "macos"))]
-                            if tag(ui, Some(icon::FOLDER), "选择文件夹").clicked() {
+                            // The system dialog would take focus, so commands skip it.
+                            if tag(ui, Some(icon::FOLDER), "选择文件夹").clicked()
+                                && !super::view_control::automated(ui.ctx())
+                            {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                     self.try_open_project(dir);
                                 }

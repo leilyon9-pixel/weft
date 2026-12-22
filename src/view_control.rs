@@ -11,16 +11,54 @@ use std::{
 use tempfile::{Builder, NamedTempFile, TempDir};
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(150);
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(12);
+/// Long enough for any text `type` is asked to enter.
+const REQUEST_LIMIT: u64 = 1 << 20;
 const RESPONSE_POLL: Duration = Duration::from_millis(30);
 const NO_GUI: &str = "当前工程没有正在运行的 Weft 窗口";
 const NO_RESPONSE: &str = "等待 Weft 窗口确认画布命令超时";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     Inspect,
     Focus(String),
     Fit,
+    /// Lists what the window shows.
+    Snapshot,
+    /// A target is an element number from `snapshot`, its text, or `x,y`.
+    Click {
+        target: String,
+        right: bool,
+        double: bool,
+    },
+    Type(String),
+    Key(String),
+    /// Positive moves towards the end of the content.
+    Scroll {
+        target: String,
+        by: [f32; 2],
+    },
+    /// `to` may also be `+dx,dy`, relative to `from`.
+    Drag {
+        from: String,
+        to: String,
+    },
+    Screenshot(PathBuf),
+}
+
+/// One thing the window shows, placed in window points.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Element {
+    pub id: usize,
+    pub kind: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// Left, top, width and height.
+    pub rect: [i32; 4],
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -40,6 +78,9 @@ pub struct ViewState {
     pub status: String,
     pub zoom: f32,
     pub pan: [f32; 2],
+    /// Filled in for `snapshot`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<Element>,
 }
 
 type Reply = std::result::Result<ViewState, String>;
@@ -138,7 +179,7 @@ impl Server {
                 continue;
             };
             let mut bytes = Vec::new();
-            let read = file.take(1024).read_to_end(&mut bytes);
+            let read = file.take(REQUEST_LIMIT).read_to_end(&mut bytes);
             if fs::remove_file(command_path).is_err() {
                 continue;
             }
@@ -189,17 +230,15 @@ fn request_in(dir: &Path, command: Command, timeout: Duration) -> Result<ViewSta
     let is_live = || lock_is_held(&dir.join("window.lock")).unwrap_or(false);
     ensure!(is_live(), "{NO_GUI}");
     let session = session_path(dir).context(NO_GUI)?;
+    let body = serde_json::to_vec(&command)?;
+    ensure!(body.len() as u64 <= REQUEST_LIMIT, "命令内容过长");
     let request = Builder::new()
         .prefix("request-")
         .tempdir_in(&session)
         .context(NO_GUI)?;
     let client = lock_file(&request.path().join("client.lock"))?;
     FileExt::try_lock_exclusive(&client)?;
-    write_atomic(
-        request.path(),
-        "command.json",
-        &serde_json::to_vec(&command)?,
-    )?;
+    write_atomic(request.path(), "command.json", &body)?;
 
     let start = Instant::now();
     loop {
