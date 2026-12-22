@@ -631,4 +631,44 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_form_saves_a_picked_model_and_effort_and_takes_them_back() -> Result<()> {
+        use super::super::canvas::tests::{at, window};
+        use egui::{Key, Modifiers};
+
+        let (_repo, dir, _ctx, mut app, mut ui) = window()?;
+        let ids = ["claude-opus-5-5", "claude-sonnet-5-5"].map(String::from);
+        let loaded = List::Loaded(Ok(ids.to_vec()));
+        app.model_lists.0.insert(Provider::Claude, loaded);
+        let card = at(&app, "plan");
+        ui.click(&mut app, card);
+        app.layout.max = true;
+        ui.size = vec2(1180., 2400.);
+        ui.settle(&mut app);
+        let agent = || {
+            let w = weft::flow::Workflow::load(&dir).unwrap();
+            let node = w.node("plan").unwrap();
+            let agent = w.agent(node).unwrap();
+            (agent.model.clone(), agent.effort.clone())
+        };
+        let before = agent();
+        // The form is to the right of the canvas; the chat box has its own.
+        let pick = |ui: &mut super::super::probe::Probe, app: &mut App, shown: &str| {
+            let right = app.canvas.viewport().right();
+            let spot = ui.find(|text, at| text == shown && at.x > right);
+            ui.click(app, spot);
+        };
+        pick(&mut ui, &mut app, "claude-opus-5-5");
+        pick(&mut ui, &mut app, "claude-sonnet-5-5");
+        assert_eq!(agent().0, "anthropic/claude-sonnet-5-5", "{}", app.status);
+        pick(&mut ui, &mut app, "推理强度 · 中（medium）");
+        pick(&mut ui, &mut app, "高（high）");
+        assert_eq!(agent().1, "high", "{}", app.status);
+        for _ in 0..2 {
+            ui.key(&mut app, Key::Z, Modifiers::COMMAND);
+        }
+        assert_eq!(agent(), before, "{}", app.status);
+        Ok(())
+    }
 }
