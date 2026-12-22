@@ -297,6 +297,8 @@ impl App {
             &[],
         )
         .clicked()
+            // The system dialog would take focus, so commands skip it.
+            && !super::view_control::automated(ui.ctx())
         {
             workflow = rfd::FileDialog::new()
                 .set_title("选择含 workflow.json 的目录")

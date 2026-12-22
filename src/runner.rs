@@ -1,4 +1,4 @@
-use crate::sys::{command, data_dir};
+use crate::sys::{command, runtime_dir};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -41,7 +41,7 @@ pub(crate) fn packaged_with_env(
         "pi" => "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
         _ => bail!("未知运行时"),
     };
-    let js = data_dir()?.join("runtime/node_modules").join(rel);
+    let js = runtime_dir()?.join("node_modules").join(rel);
     let mut cmd = if js.is_file() {
         let mut c = command("node");
         c.arg(js);

@@ -173,3 +173,15 @@ Claude 的模型列表以官方 CLI 启动时报告的账号可用模型为准�
 运行记录和对话在 `%LOCALAPPDATA%\Weft\flow.sqlite`，工作副本与步骤文件在 `runs\<编号>\`，构建缓存位于 `cache`。记录可能含代码和日志，按项目敏感数据保管。工作流源文件随仓库进行 Git 版本管理。
 
 桌面打开同一工程时，使用 `& $cli --project . --json view` 查询画布，用 `focus implement` 聚焦节点，用 `fit` 显示全图。更多实现细节见[架构文档](docs/architecture.md)和[开发约定](AGENTS.md)。
+
+## 用命令测试界面
+
+测试界面一律用 `weft-cli` 和测试窗口，不碰鼠标键盘。测试窗口开在屏幕外、不抢焦点，数据全部在 `WEFT_FLOW_HOME` 指定的临时目录，官方 CLI 的登录和运行时照常可用。
+
+```powershell
+$env:WEFT_FLOW_HOME = "$env:TEMP\weft-ui-test"
+.\target\release\weft.exe --background <Git 工程>
+.\target\release\weft-cli.exe --project <Git 工程> snapshot
+```
+
+在同一环境下用 `snapshot` 取编号和文字，再用 `click`、`type`、`key`、`scroll`、`drag` 操作，用 `screenshot FILE` 存图（参数见 `--help`）。输入直接注入窗口内部。这些命令也能驱动已打开的普通窗口，期间不要同时操作它。系统文件对话框在命令操作下不会弹出。

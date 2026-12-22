@@ -113,11 +113,7 @@ impl Verdict {
 
 impl Flow {
     pub fn open() -> Result<Self> {
-        let home = match std::env::var_os("WEFT_FLOW_HOME") {
-            Some(home) => PathBuf::from(home),
-            None => data_dir()?,
-        };
-        Self::open_in(home)
+        Self::open_in(data_dir()?)
     }
 
     pub fn open_in(home: PathBuf) -> Result<Self> {

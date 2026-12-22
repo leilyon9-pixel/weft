@@ -1,6 +1,7 @@
 //! Drives the whole window in tests, with pointer and keyboard events injected
 //! into egui rather than the real mouse.
 
+use super::view_control::{button_event, key_event};
 use super::*;
 use eframe::App as _;
 use egui::{Event, Key, Modifiers, PointerButton};
@@ -36,19 +37,17 @@ impl Probe {
         self.frame(app, input);
     }
 
-    fn frame(&mut self, app: &mut App, input: egui::RawInput) {
+    fn frame(&mut self, app: &mut App, mut input: egui::RawInput) {
+        app.raw_input_hook(&self.ctx, &mut input);
         let out = self.ctx.run(input, |ctx| app.update(ctx, &mut self.frame));
-        self.texts = out
-            .shapes
-            .into_iter()
-            .filter_map(|s| match s.shape {
-                egui::Shape::Text(t) => Some((
-                    t.galley.text().to_owned(),
-                    t.galley.rect.translate(t.pos.to_vec2()),
-                )),
-                _ => None,
-            })
-            .collect();
+        self.texts.clear();
+        for clipped in out.shapes {
+            snapshot::texts(&clipped.shape, &mut self.texts);
+        }
+    }
+
+    pub(super) fn event(&mut self, app: &mut App, event: Event) {
+        self.run(app, vec![event]);
     }
 
     /// Asks the window to close.
@@ -111,12 +110,7 @@ impl Probe {
     fn button(&mut self, app: &mut App, pos: Pos2, button: PointerButton, pressed: bool) {
         self.run(
             app,
-            vec![Event::PointerButton {
-                pos,
-                button,
-                pressed,
-                modifiers: Modifiers::NONE,
-            }],
+            vec![button_event(pos, button, pressed, Modifiers::NONE)],
         );
     }
 
@@ -134,16 +128,7 @@ impl Probe {
 
     pub(super) fn key(&mut self, app: &mut App, key: Key, modifiers: Modifiers) {
         for pressed in [true, false] {
-            self.run(
-                app,
-                vec![Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers,
-                }],
-            );
+            self.run(app, vec![key_event(key, pressed, modifiers)]);
         }
         self.settle(app);
     }
