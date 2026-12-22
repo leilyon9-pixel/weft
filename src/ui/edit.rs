@@ -923,7 +923,7 @@ mod tests {
         assert!(app.canvas.unfinished.contains("command"));
 
         // The listed problem leads to its node; choosing its command saves.
-        let empty = blank(&app) + vec2(0., 200.);
+        let empty = blank(&app);
         ui.click(&mut app, empty);
         assert_eq!(app.canvas.selected_id(), None);
         assert!(ui.shows("补齐或放弃后才能运行"), "{:?}", ui.labels());
@@ -1048,6 +1048,9 @@ mod tests {
         // "连线到" from a card's menu, then a click where the line ends.
         let card = at(&app, "plan");
         menu(&mut ui, &mut app, card, "连线到");
+        // The panel opened over the lower cards.
+        app.canvas.fit();
+        ui.settle(&mut app);
         let target = at(&app, "check");
         ui.click(&mut app, target);
         assert_eq!(

@@ -1124,6 +1124,8 @@ mod tests {
     fn open(ui: &mut Probe, app: &mut App, id: &str) {
         app.layout.max = false;
         ui.size = vec2(1180., 760.);
+        // With nothing chosen the canvas has the whole panel.
+        app.canvas.selected = None;
         ui.settle(app);
         app.canvas.fit();
         ui.settle(app);
@@ -1506,6 +1508,41 @@ mod tests {
         write(&mut ui, &mut app, &ctx, Field::Title, "六");
         ui.close(&mut app);
         assert_eq!(title("plan"), "六");
+        Ok(())
+    }
+
+    #[test]
+    fn the_form_leads_to_shared_nodes_and_away_from_them() -> Result<()> {
+        let (repo, dir, _ctx, mut app, mut ui) = window()?;
+        let roles = repo.path().join("roles/independent-review");
+        std::fs::create_dir_all(&roles)?;
+        for file in std::fs::read_dir("roles/independent-review")? {
+            let file = file?;
+            std::fs::copy(file.path(), roles.join(file.file_name()))?;
+        }
+        app.rescan()?;
+        ui.settle(&mut app);
+        let role = |id: &str| disk(&dir).node(id).unwrap().role.clone();
+
+        open(&mut ui, &mut app, "review");
+        click(&mut ui, &mut app, "转为本地副本自由编辑");
+        assert_eq!(role("review"), None, "{}", app.status);
+        ui.key(&mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(role("review").as_deref(), Some("independent-review@1.0.0"));
+
+        click(&mut ui, &mut app, "打开共享节点编辑");
+        assert!(app.editors.role_draft.is_some(), "{}", app.status);
+        app.editors.role_draft = None;
+        app.layout.show(panel::PanelTab::Workflow);
+
+        // A definition opens a newly chosen node on its form.
+        app.page = panel::Detail::Process;
+        open(&mut ui, &mut app, "plan");
+        assert!(app.page == panel::Detail::Definition);
+        click(&mut ui, &mut app, "提取为共享节点");
+        click(&mut ui, &mut app, "提取到共享节点库");
+        assert!(repo.path().join("roles/plan/role.json").exists(), "{}", app.status);
+        assert!(app.editors.role_draft.is_some());
         Ok(())
     }
 

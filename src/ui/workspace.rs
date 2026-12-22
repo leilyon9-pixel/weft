@@ -400,6 +400,10 @@ impl App {
     }
 
     pub(super) fn sync_inspector(&mut self) -> Result<()> {
+        // A definition has no run to show: a newly chosen node opens on it.
+        if self.work.run_id.is_none() && self.canvas.selected_id() != Some(&self.work.inspect.node) {
+            self.page = panel::Detail::Definition;
+        }
         self.work.inspect.sync(
             self.db.as_ref(),
             self.canvas.selected_id(),

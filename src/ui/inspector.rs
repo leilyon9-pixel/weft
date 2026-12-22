@@ -15,7 +15,7 @@ impl App {
         if chosen {
             self.detail_tabs(ui);
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(9, 5))
+                .inner_margin(egui::Margin::symmetric(9, 0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.controls(ui);
@@ -118,24 +118,30 @@ impl App {
             return;
         };
         let mut chat = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(title(theme(ui.ctx()), &node.title, 14.));
-            ui.weak(format!("{} · {}", kind_name(node.kind), node.id));
-            let caption = format!("{}  就此节点对话", icon::CHAT_CIRCLE);
-            let saved = self.work.run_id.is_some()
-                || self
-                    .work
-                    .dir
-                    .as_ref()
-                    .and_then(|dir| self.work.sessions.get(dir))
-                    .is_none_or(|s| s.on_disk(&node.id));
-            // The last of the row: nothing after it is disabled with it.
-            if !saved {
-                ui.disable();
-            }
-            chat = button(ui, &caption, ButtonKind::Secondary)
-                .on_disabled_hover_text("保存后可用")
-                .clicked();
+        let saved = self.work.run_id.is_some()
+            || self
+                .work
+                .dir
+                .as_ref()
+                .and_then(|dir| self.work.sessions.get(dir))
+                .is_none_or(|s| s.on_disk(&node.id));
+        // One row, to leave the height below: the button keeps its width and
+        // the names take what is left.
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let caption = format!("{}  就此节点对话", icon::CHAT_CIRCLE);
+                chat = ui
+                    .add_enabled_ui(saved, |ui| button(ui, &caption, ButtonKind::Secondary))
+                    .inner
+                    .on_disabled_hover_text("保存后可用")
+                    .clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let name = title(theme(ui.ctx()), &node.title, 14.);
+                    ui.add(egui::Label::new(name).truncate());
+                    let kind = format!("{} · {}", kind_name(node.kind), node.id);
+                    ui.add(egui::Label::new(egui::RichText::new(kind).weak()).truncate());
+                });
+            });
         });
         if chat {
             let id = node.id.clone();
