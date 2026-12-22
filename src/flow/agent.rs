@@ -1,10 +1,13 @@
-//! The only place that knows how Pi is started and limited. The rest of the
-//! engine speaks in terms of a node's permissions and outputs.
+//! Dispatches agent nodes and read-only chats to the resolved executor
+//! (official stateless CLIs by default, with transitional Pi 1.6.1 compatibility).
 
 use super::definition::{Give, Kind, Node, Workflow};
 use crate::{
     runner::{Limit, Pipe, packaged_with_env, pi_turn},
-    runtime,
+    runtime::{
+        self,
+        executor::{self, ExecutorKind},
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -17,31 +20,48 @@ use std::{
 };
 
 const EXTENSION: &str = include_str!("../../assets/weft-node.mjs");
+
 /// What the workflow's agents need and this machine lacks.
 pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
-    let mut providers = BTreeSet::new();
+    let mut pairs = BTreeSet::new();
+    let mut needs_pi = false;
     for node in workflow.nodes.iter().filter(|n| n.kind == Kind::Agent) {
         let agent = workflow.agent(node)?;
-        providers.extend(agent.model.split('/').next());
+        let Some(provider) = agent.model.split('/').next() else {
+            continue;
+        };
+        if agent.executor == "pi" || provider == "local" {
+            needs_pi = true;
+        }
+        pairs.insert((agent.executor.as_str(), provider));
     }
-    if providers.is_empty() {
+    if pairs.is_empty() {
         return Ok(vec![]);
     }
-    if let Err(error) = runtime::require_pi() {
-        return Ok(vec![format!("需要 Pi 1.6.1：{error}")]);
+    let mut problems = Vec::new();
+    if needs_pi
+        && let Err(error) = runtime::require_pi()
+    {
+        problems.push(format!("需要 Pi 1.6.1：{error}"));
     }
-    Ok(providers
-        .into_iter()
-        .filter_map(|name| runtime::preflight(name).err().map(|e| e.to_string()))
-        .collect())
+    for (exec, provider) in pairs {
+        if exec == "pi" && !problems.is_empty() && needs_pi {
+            continue;
+        }
+        if let Err(err) = runtime::preflight_for(exec, provider) {
+            problems.push(err.to_string());
+        }
+    }
+    Ok(problems)
 }
 
 pub(super) struct Job<'a> {
     pub emit: &'a dyn Fn(&str, Value) -> Result<()>,
+    pub executor: &'a str,
     pub model: &'a str,
     pub effort: &'a str,
     pub writes: bool,
-    /// What `deliver` takes.
+    /// What structured delivery takes.
     pub schema: Value,
     /// The product copy the agent works in.
     pub product: &'a Path,
@@ -79,6 +99,16 @@ impl Usage {
         self.cache_write += other.cache_write;
         self.cost += other.cost;
     }
+
+    fn from_exec(u: &executor::Usage) -> Self {
+        Self {
+            input: u.input,
+            output: u.output,
+            cache_read: u.cache_read,
+            cache_write: u.cache_write,
+            cost: u.cost,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -99,6 +129,41 @@ impl Report {
 /// Runs the node once. `report` is filled in even when this returns an error,
 /// which means the node was cut short rather than that it did poor work.
 pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)) -> Result<()> {
+    let (kind, model_id) = executor::resolve(job.executor, job.model)?;
+    if kind == ExecutorKind::Pi {
+        return run_pi(job, report, activity);
+    }
+    let provider_prefix = job.model.split('/').next().unwrap_or_default();
+    runtime::preflight_for(job.executor, provider_prefix)?;
+
+    let mut outcome = executor::Outcome::default();
+    let req = executor::Request {
+        model: &model_id,
+        effort: job.effort,
+        writes: job.writes,
+        has_commands: !job.commands.is_empty(),
+        schema: &job.schema,
+        product: job.product,
+        dir: job.dir,
+        system: job.system,
+        prompt: job.prompt,
+        env: job.env,
+        readable: &job.readable,
+        allow_extra_usage: job.allow_extra_usage,
+        limit: job.limit.clone(),
+        emit: job.emit,
+    };
+    let result = executor::run(kind, &req, &mut outcome, activity);
+    report.usage.add(&Usage::from_exec(&outcome.usage));
+    report.extra_usage |= outcome.extra_usage;
+    result?;
+    if let Some(raw) = outcome.structured {
+        report.outputs = Some(executor::validate_delivery(raw, &job.schema)?);
+    }
+    Ok(())
+}
+
+fn run_pi(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)) -> Result<()> {
     let tools = tools(job);
     let adapter = runtime::configure(job.model)?;
     let mut io = start(job, &tools, EXTENSION, &adapter)?;
@@ -242,7 +307,7 @@ fn status(event: &Value) -> Option<&str> {
         .flatten()
 }
 
-/// What `deliver` takes for this node.
+/// What structured delivery takes for this node.
 pub(super) fn schema(node: &Node) -> Value {
     let properties: Map<_, _> = node
         .gives
@@ -265,9 +330,96 @@ pub(super) fn schema(node: &Node) -> Value {
     })
 }
 
-/// A fresh read-only Pi session. No workflow environment, commands,
-/// arbitrary file grants or overage opt-in are inherited from execution.
+/// A fresh read-only session. Uses the official CLI directly for real
+/// subscription models, and transitional Pi RPC for offline `local/` tests.
 pub(super) fn chat(
+    product: &Path,
+    model: &str,
+    system: &str,
+    prompt: &str,
+    proposal: &'static str,
+    schema: Value,
+) -> Result<(String, Option<Value>)> {
+    let (kind, model_id) = executor::resolve("auto", model)?;
+    if kind == ExecutorKind::Pi {
+        return chat_pi(product, model, system, prompt, proposal, schema);
+    }
+    let provider_prefix = model.split('/').next().unwrap_or_default();
+    runtime::preflight_for("auto", provider_prefix)?;
+
+    let dir = tempfile::tempdir()?;
+    let envelope_schema = json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["reply", proposal],
+                "description": "普通回答选 reply；需要修改定义或新建工作流时选对应提案动作"
+            },
+            "text": {
+                "type": "string",
+                "description": "给用户的自然语言回复或提案摘要"
+            },
+            "proposal_json": {
+                "type": "string",
+                "description": "action 为 reply 时留空字符串；提交提案时填写符合提案 Schema 的 JSON 对象字符串"
+            }
+        },
+        "required": ["action", "text", "proposal_json"],
+        "additionalProperties": false
+    });
+    let full_system = format!(
+        "{system}\n\n最终必须返回符合 JSON Schema 的对象：\n\
+         - 普通回答：action=\"reply\"，text 写回答内容，proposal_json 写空字符串 \"\"。\n\
+         - 提交提案：action=\"{proposal}\"，text 写改动说明，proposal_json 写符合以下 Schema 的 JSON 字符串：{schema}"
+    );
+    let empty_env = BTreeMap::new();
+    let req = executor::Request {
+        model: &model_id,
+        effort: "off",
+        writes: false,
+        has_commands: false,
+        schema: &envelope_schema,
+        product,
+        dir: dir.path(),
+        system: &full_system,
+        prompt,
+        env: &empty_env,
+        readable: &[],
+        allow_extra_usage: false,
+        limit: Limit {
+            cancel: Default::default(),
+            timeout: Duration::from_secs(600),
+        },
+        emit: &|_, _| Ok(()),
+    };
+    let mut outcome = executor::Outcome::default();
+    executor::run(kind, &req, &mut outcome, &mut |_| {})?;
+    let raw = outcome.structured.context("模型没有返回结构化对话结果")?;
+    let fields = executor::validate_delivery(raw, &envelope_schema)?;
+    let action = fields["action"].as_str().unwrap_or("reply");
+    let text = fields["text"].as_str().unwrap_or_default().to_owned();
+    if action == proposal {
+        let raw_proposal = fields["proposal_json"].as_str().unwrap_or_default();
+        let parsed: Value =
+            serde_json::from_str(raw_proposal).context("提案 proposal_json 不是有效的 JSON")?;
+        ensure!(parsed.is_object(), "提案必须是 JSON 对象");
+        let summary = if text.trim().is_empty() {
+            parsed["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            text
+        };
+        ensure!(!summary.trim().is_empty(), "模型没有返回提案摘要");
+        return Ok((summary, Some(parsed)));
+    }
+    ensure!(!text.trim().is_empty(), "模型没有返回对话内容");
+    Ok((text, None))
+}
+
+fn chat_pi(
     product: &Path,
     model: &str,
     system: &str,
@@ -278,6 +430,7 @@ pub(super) fn chat(
     let dir = tempfile::tempdir()?;
     let tools = ["read", "ls", "reply", proposal];
     let job = Job {
+        executor: "pi",
         model,
         effort: "off",
         writes: false,

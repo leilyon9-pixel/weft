@@ -1,4 +1,9 @@
-//! Pi owns the tool loop for every node. Gemini inference is delegated to Google's CLI.
+//! Official CLI headless executors (Claude Code, Codex CLI, Antigravity CLI)
+//! plus transitional Pi 1.6.1 compatibility during the v0.2 migration.
+
+mod claude;
+mod codex;
+pub(crate) mod executor;
 mod gemini;
 
 use crate::{
@@ -8,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::Value;
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, process::Command};
 
 pub(crate) trait AuthAdapter {
     fn status(&self) -> Result<AuthStatus>;
@@ -22,7 +27,7 @@ pub(crate) trait AuthAdapter {
 pub(crate) struct ModelConfig {
     pub provider: &'static str,
     pub model: String,
-    pub client: Option<PathBuf>,
+    pub client: Option<std::path::PathBuf>,
 }
 
 pub(crate) trait RuntimeAdapter: AuthAdapter {
@@ -30,7 +35,16 @@ pub(crate) trait RuntimeAdapter: AuthAdapter {
     fn configure(&self, model: &str) -> Result<ModelConfig>;
 }
 
+/// Primary subscription adapters backed directly by the official CLIs.
 pub(crate) fn adapter(provider: Provider) -> Box<dyn RuntimeAdapter> {
+    match provider {
+        Provider::Claude => Box::new(claude::Claude),
+        Provider::Gpt => Box::new(codex::Codex),
+        Provider::Gemini => Box::new(gemini::Gemini),
+    }
+}
+
+fn pi_adapter(provider: Provider) -> Box<dyn RuntimeAdapter> {
     match provider {
         Provider::Gemini => Box::new(gemini::Gemini),
         Provider::Claude => Box::new(Pi(provider, "anthropic")),
@@ -106,10 +120,10 @@ pub fn capabilities(provider: Provider) -> Capabilities {
     match provider {
         Provider::Claude => Capabilities {
             provider,
-            runtime: "pi@1.6.1",
-            route: "anthropic (Claude OAuth)",
+            runtime: "claude-cli",
+            route: "claude --print (Claude OAuth)",
             text: Support::Verified,
-            image: Support::Untested,
+            image: Support::Declared,
             tools: Support::Verified,
             structured_delivery: Support::Verified,
             cancel: Support::Verified,
@@ -117,10 +131,10 @@ pub fn capabilities(provider: Provider) -> Capabilities {
         },
         Provider::Gpt => Capabilities {
             provider,
-            runtime: "pi@1.6.1",
-            route: "openai-codex (ChatGPT OAuth)",
+            runtime: "codex-cli",
+            route: "codex exec (ChatGPT OAuth)",
             text: Support::Verified,
-            image: Support::Untested,
+            image: Support::Declared,
             tools: Support::Verified,
             structured_delivery: Support::Verified,
             cancel: Support::Verified,
@@ -128,14 +142,14 @@ pub fn capabilities(provider: Provider) -> Capabilities {
         },
         Provider::Gemini => Capabilities {
             provider,
-            runtime: "pi@1.6.1 + agy>=1.5.32",
-            route: "weft-gemini -> agy (Google OAuth)",
+            runtime: "antigravity-cli",
+            route: "agy stream-json (Google OAuth)",
             text: Support::Verified,
-            image: Support::Unsupported,
+            image: Support::Untested,
             tools: Support::Verified,
             structured_delivery: Support::Verified,
             cancel: Support::Verified,
-            usage_events: Support::Unsupported,
+            usage_events: Support::Verified,
         },
     }
 }
@@ -196,7 +210,7 @@ impl RuntimeAdapter for Pi {
         ]))?;
         ensure!(status.success(), "Pi 无法列出模型");
         let mut ids = if self.0 == Provider::Gpt {
-            codex_models()
+            codex::cached_models()
         } else {
             Vec::new()
         };
@@ -242,16 +256,35 @@ fn check_local() -> Result<()> {
 }
 
 pub(crate) fn preflight(name: &str) -> Result<()> {
+    preflight_for("auto", name)
+}
+
+/// Checks auth readiness for a specific executor + provider pair.
+pub(crate) fn preflight_for(executor: &str, name: &str) -> Result<()> {
     if name == "local" {
         return check_local();
     }
     let p = provider(name)?;
-    match auth::check(p) {
+    let status = if executor == "pi" {
+        match pi_adapter(p).status() {
+            Ok(state) => state,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                AuthStatus::MissingRuntime
+            }
+            Err(e) => AuthStatus::Error(e.to_string()),
+        }
+    } else {
+        auth::check(p)
+    };
+    match status {
         AuthStatus::Ready(_) => Ok(()),
         AuthStatus::MissingRuntime => bail!("{} 缺少运行时", p.name()),
         AuthStatus::Error(message) => bail!("{}：{message}", p.name()),
         AuthStatus::NotLoggedIn => {
-            let hint = if p == Provider::Claude {
+            let hint = if executor == "pi" && p == Provider::Claude {
                 "（或 pi auth login anthropic）"
             } else {
                 ""
@@ -265,6 +298,7 @@ pub(crate) fn preflight(name: &str) -> Result<()> {
     }
 }
 
+/// Configures a Pi model route (used by the transitional `executor = "pi"` path).
 pub(crate) fn configure(model: &str) -> Result<ModelConfig> {
     let (name, id) = model.split_once('/').context("缺少模型提供方")?;
     ensure!(!id.is_empty() && !id.contains(['/', ':']), "模型 ID 无效");
@@ -277,39 +311,8 @@ pub(crate) fn configure(model: &str) -> Result<ModelConfig> {
         });
     }
     // This path also runs on resume, even without flow check.
-    preflight(name)?;
-    adapter(provider(name)?).configure(id)
-}
-
-// Pi's bundled list can lag the ChatGPT catalog. Only take visible IDs from
-// Codex, never endpoints, credentials or instructions. Pi still owns inference.
-fn codex_models() -> Vec<String> {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".codex")));
-    let Some(home) = home else { return Vec::new() };
-    ["models_cache.json", "models_cache.codex_work_desktop.json"]
-        .iter()
-        .filter_map(|name| fs::read(home.join(name)).ok())
-        .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .flat_map(|catalog| {
-            catalog["models"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|row| row["visibility"] == "list")
-                .filter_map(|row| row["slug"].as_str())
-                .filter(|id| {
-                    !id.is_empty()
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-                })
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    preflight_for("pi", name)?;
+    pi_adapter(provider(name)?).configure(id)
 }
 
 // Pi's search is fuzzy. Only use rows for the exact subscription provider.
@@ -335,15 +338,22 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_reflect_verified_and_unsupported_paths() {
+    fn capabilities_reflect_verified_and_untested_paths() {
         let gemini = capabilities(Provider::Gemini);
+        assert_eq!(gemini.runtime, "antigravity-cli");
         assert_eq!(gemini.text, Support::Verified);
-        assert_eq!(gemini.image, Support::Unsupported);
-        assert_eq!(gemini.usage_events, Support::Unsupported);
+        assert_eq!(gemini.image, Support::Untested);
+        assert_eq!(gemini.usage_events, Support::Verified);
 
         let claude = capabilities(Provider::Claude);
+        assert_eq!(claude.runtime, "claude-cli");
         assert_eq!(claude.tools, Support::Verified);
-        assert_eq!(claude.image, Support::Untested);
+        assert_eq!(claude.image, Support::Declared);
         assert_eq!(claude.usage_events, Support::Verified);
+
+        let gpt = capabilities(Provider::Gpt);
+        assert_eq!(gpt.runtime, "codex-cli");
+        assert_eq!(gpt.image, Support::Declared);
+        assert_eq!(gpt.usage_events, Support::Verified);
     }
 }

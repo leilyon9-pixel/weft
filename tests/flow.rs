@@ -1458,13 +1458,14 @@ fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()>
         else if(args[0]==="login") console.log("Signed in as fake (Google OAuth).");
         else {
             const schema=JSON.parse(args[args.indexOf("--json-schema")+1]);
-            assert.deepEqual(schema.properties.tool.enum.sort(),["ls","propose_workflow","read","reply"]);
-            assert.equal(JSON.parse(args[args.indexOf("--settings")+1]).useG1Credits,false);
+            assert.deepEqual(schema.properties.action.enum.slice().sort(),["propose_workflow","reply"]);
+            const settings=JSON.parse(args[args.indexOf("--settings")+1]);
+            assert.equal(settings.useG1Credits,false);
+            assert(settings.permissions.deny.includes("write_file(*)"));
             const input=JSON.parse(readFileSync(0,"utf8")).message.content;
             assert(input.includes("设计流程"));
-            assert(!input.includes("Finish with deliver"));
-            const action={tool:"reply",arguments:JSON.stringify({text:"请说明审批要求"})};
-            console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:action}}));
+            const reply={action:"reply",text:"请说明审批要求",proposal_json:""};
+            console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:reply}}));
         }
     "#,
     )?;
@@ -2022,5 +2023,438 @@ fn shared_roles_support_cross_workflow_reuse_independent_upgrades_and_missing_sl
     assert_eq!(extracted["role"]["id"], "code-implementer");
     assert!(lab.path("product/roles/code-implementer/role.json").is_file());
     assert!(lab.path("product/roles/code-implementer/role.md").is_file());
+    Ok(())
+}
+
+#[test]
+fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> Result<()> {
+    let nodes = json!([
+        {
+            "id": "plan",
+            "title": "方案",
+            "kind": "agent",
+            "reads": ["run.requirement"],
+            "gives": {"plan": "方案正文"},
+            "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "low"}
+        },
+        {
+            "id": "implement",
+            "title": "实现",
+            "kind": "agent",
+            "reads": ["run.requirement", "plan.plan"],
+            "writes": true,
+            "gives": {"summary": "改动说明"},
+            "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "medium"}
+        },
+        {
+            "id": "review",
+            "title": "验收",
+            "kind": "agent",
+            "reads": ["run.requirement", "plan.plan", "implement.changes"],
+            "gives": {
+                "verdict": {"choices": ["pass", "fail"], "about": "结论"},
+                "report": "验收报告"
+            },
+            "pass": {"verdict": "pass"},
+            "agent": {"executor": "agy", "model": "google/gemini-mock", "effort": "low"}
+        }
+    ]);
+    let lab = Lab::new(nodes)?;
+    let cleanup_log = lab.path("agy-cleaned.txt");
+
+    let mock_claude = lab.path("mock-claude.mjs");
+    write(
+        &mock_claude,
+        r#"
+        import { readFileSync } from "node:fs";
+        import assert from "node:assert/strict";
+        const args = process.argv.slice(2);
+        for (const key of ["ANTHROPIC_API_KEY","OPENAI_API_KEY","GEMINI_API_KEY","GOOGLE_API_KEY"]) {
+            assert.equal(process.env[key], undefined, `key ${key} must be stripped`);
+        }
+        if (args[0] === "auth" && args[1] === "status") {
+            console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
+            process.exit(0);
+        }
+        assert(args.includes("--print"));
+        assert(args.includes("--safe-mode"));
+        assert(args.includes("--no-session-persistence"));
+        assert(args.includes("--restricted"));
+        assert(!args.includes("--bare"), "must never pass --bare under OAuth");
+        const prompt = readFileSync(0, "utf8");
+        assert(prompt.includes("换一句问候"));
+        console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
+        console.log(JSON.stringify({type:"stream_event",event:{delta:{type:"thinking_delta",thinking:"分析需求"}}}));
+        console.log(JSON.stringify({type:"assistant",message:{content:[{type:"tool_use",id:"t1",name:"Read",input:{file_path:"greeting.txt"}}]}}));
+        console.log(JSON.stringify({type:"user",message:{content:[{type:"tool_result",tool_use_id:"t1",is_error:false,content:"hello"}]}}));
+        console.log(JSON.stringify({type:"stream_event",event:{delta:{type:"text_delta",text:"完成方案"}}}));
+        console.log(JSON.stringify({
+            type:"result",is_error:false,stop_reason:"end_turn",total_cost_usd:0.01,
+            usage:{input_tokens:100,output_tokens:25,cache_read_input_tokens:40,cache_creation_input_tokens:10},
+            structured_output:{plan:"CLAUDE_PLAN_OK"}
+        }));
+    "#,
+    )?;
+
+    let mock_codex = lab.path("mock-codex.mjs");
+    write(
+        &mock_codex,
+        r#"
+        import { readFileSync, writeFileSync } from "node:fs";
+        import assert from "node:assert/strict";
+        const args = process.argv.slice(2);
+        for (const key of ["ANTHROPIC_API_KEY","OPENAI_API_KEY","GEMINI_API_KEY","GOOGLE_API_KEY"]) {
+            assert.equal(process.env[key], undefined, `key ${key} must be stripped`);
+        }
+        if (args[0] === "login" && args[1] === "status") {
+            console.log("Logged in using ChatGPT");
+            process.exit(0);
+        }
+        assert.equal(args[0], "exec");
+        assert(args.includes("--ephemeral"));
+        assert(args.includes("--ignore-user-config"));
+        assert(args.includes("--ignore-rules"));
+        assert(args.includes("project_doc_max_bytes=0"));
+        assert.equal(args[args.indexOf("-s") + 1], "workspace-write");
+        const prompt = readFileSync(0, "utf8");
+        assert(prompt.includes("CLAUDE_PLAN_OK"));
+        writeFileSync("greeting.txt", "hello from codex\n");
+        const outFile = args[args.indexOf("-o") + 1];
+        writeFileSync(outFile, JSON.stringify({summary:"CODEX_IMPL_OK"}));
+        console.log(JSON.stringify({type:"thread.started",thread_id:"t-codex"}));
+        console.log(JSON.stringify({type:"item.started",item:{id:"c1",type:"command_execution",command:"edit greeting.txt"}}));
+        console.log(JSON.stringify({type:"item.completed",item:{id:"c1",type:"command_execution",exit_code:0,status:"completed",aggregated_output:"ok"}}));
+        console.log(JSON.stringify({type:"item.completed",item:{id:"m1",type:"agent_message",text:"{\"summary\":\"CODEX_IMPL_OK\"}"}}));
+        console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:200,cached_input_tokens:80,output_tokens:50}}));
+    "#,
+    )?;
+
+    let mock_agy = lab.path("mock-agy.mjs");
+    write(
+        &mock_agy,
+        &format!(
+            r#"
+        import {{ readFileSync, appendFileSync }} from "node:fs";
+        import assert from "node:assert/strict";
+        const args = process.argv.slice(2);
+        for (const key of ["ANTHROPIC_API_KEY","OPENAI_API_KEY","GEMINI_API_KEY","GOOGLE_API_KEY"]) {{
+            assert.equal(process.env[key], undefined, `key ${{key}} must be stripped`);
+        }}
+        if (args[0] === "--version") {{ console.log("1.6.0"); process.exit(0); }}
+        if (args.join(" ") === "login --status") {{ console.log("Signed in as fake (Google OAuth)."); process.exit(0); }}
+        if (args[0] === "conversations" && args[1] === "clean") {{
+            appendFileSync({cleanup_log:?}, args.at(-1) + "\n");
+            process.exit(0);
+        }}
+        assert(args.includes("--sandbox"));
+        assert(args.includes("--no-server"));
+        assert(args.includes("--disable-slash-commands"));
+        const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
+        assert.equal(settings.useG1Credits, false);
+        assert(settings.permissions.deny.includes("write_file(*)"));
+        const msg = JSON.parse(readFileSync(0, "utf8")).message.content;
+        assert(msg.includes("CLAUDE_PLAN_OK"));
+        assert(msg.includes("hello from codex"));
+        console.log(JSON.stringify({{event:"init",conversation_id:"conv-agy-1"}}));
+        console.log(JSON.stringify({{event:"step_update",step_update:{{step_index:1,step_type:"tool",state:"ACTIVE",tool_name:"read_file",tool_info:{{parameters:{{Path:"greeting.txt"}}}}}}}}));
+        console.log(JSON.stringify({{event:"step_update",step_update:{{step_index:1,step_type:"tool",state:"DONE",tool_name:"read_file",tool_info:{{output:"ok"}}}}}}));
+        console.log(JSON.stringify({{
+            event:"result",
+            result:{{
+                conversation_id:"conv-agy-1",status:"SUCCESS",
+                structured_output:{{verdict:"pass",report:"AGY_REVIEW_PASS"}},
+                usage:{{input_tokens:300,output_tokens:60,cache_read_tokens:90}}
+            }}
+        }}));
+    "#
+        ),
+    )?;
+
+    let out = lab
+        .command(&START)
+        .env("WEFT_CLAUDE", &mock_claude)
+        .env("WEFT_CODEX", &mock_codex)
+        .env("WEFT_AGY", &mock_agy)
+        .env("ANTHROPIC_API_KEY", "blocked")
+        .env("OPENAI_API_KEY", "blocked")
+        .env("GEMINI_API_KEY", "blocked")
+        .env("GOOGLE_API_KEY", "blocked")
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(body["run"]["status"], "完成");
+
+    let plan_show = lab.invoke(&["show", "1", "plan", "--events"], 0)?;
+    assert_eq!(plan_show["steps"][0]["usage"]["input"], 100);
+    assert_eq!(plan_show["steps"][0]["usage"]["cache_read"], 40);
+    assert!(plan_show["events"].as_array().unwrap().iter().any(|e| e["kind"] == "tool_start" && e["payload"]["toolName"] == "Read"));
+
+    let impl_show = lab.invoke(&["show", "1", "implement", "--events"], 0)?;
+    assert_eq!(impl_show["steps"][0]["usage"]["input"], 200);
+    assert!(impl_show["steps"][0]["outputs"].as_array().unwrap().iter().any(|o| o["name"] == "changes" && o["text"].as_str().unwrap().contains("hello from codex")));
+
+    let rev_show = lab.invoke(&["show", "1", "review", "--events"], 0)?;
+    assert_eq!(rev_show["steps"][0]["usage"]["input"], 300);
+    assert!(rev_show["steps"][0]["outputs"].as_array().unwrap().iter().any(|o| o["name"] == "report" && o["text"] == "AGY_REVIEW_PASS"));
+    assert_eq!(fs::read_to_string(&cleanup_log)?.trim(), "conv-agy-1");
+    Ok(())
+}
+
+#[test]
+fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_stop() -> Result<()> {
+    // 1. Claude extra usage circuit breaker via rate_limit_event.
+    let lab = Lab::new(json!([{
+        "id": "plan", "title": "方案", "kind": "agent",
+        "reads": ["run.requirement"], "gives": {"plan": "方案"},
+        "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "off"}
+    }]))?;
+    let overage_claude = lab.path("claude-overage.mjs");
+    write(
+        &overage_claude,
+        r#"
+        const args = process.argv.slice(2);
+        if (args[0] === "auth" && args[1] === "status") {
+            console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
+            process.exit(0);
+        }
+        console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
+        console.log(JSON.stringify({type:"rate_limit_event",rate_limit_info:{status:"allowed",isUsingOverage:true}}));
+    "#,
+    )?;
+    let out = lab.command(&START).env("WEFT_CLAUDE", &overage_claude).output()?;
+    assert_eq!(out.status.code(), Some(3));
+    let todo = lab.invoke(&["todo"], 0)?;
+    assert_eq!(todo["items"][0]["wait"], "额外用量");
+
+    // 2. Codex read-only node mutating product triggers Git rollback and Fail verdict.
+    let lab2 = Lab::new(json!([{
+        "id": "check_ro", "title": "只读核查", "kind": "agent",
+        "reads": ["run.requirement"], "writes": false, "gives": {"report": "报告"},
+        "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "off"}
+    }]))?;
+    let rogue_codex = lab2.path("codex-rogue.mjs");
+    write(
+        &rogue_codex,
+        r#"
+        import { writeFileSync } from "node:fs";
+        const args = process.argv.slice(2);
+        if (args[0] === "login" && args[1] === "status") {
+            console.log("Logged in using ChatGPT");
+            process.exit(0);
+        }
+        writeFileSync("greeting.txt", "TAMPERED!\n");
+        writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({report:"done"}));
+        console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:10,output_tokens:5}}));
+    "#,
+    )?;
+    let out2 = lab2.command(&START).env("WEFT_CODEX", &rogue_codex).output()?;
+    assert_eq!(out2.status.code(), Some(3));
+    let show2 = lab2.invoke(&["show", "1", "check_ro"], 0)?;
+    assert_eq!(show2["steps"][0]["status"], "不通过");
+    assert!(show2["steps"][0]["reason"].as_str().unwrap().contains("改动已还原"));
+    let restored = fs::read_to_string(lab2.path("home/runs/1/product/greeting.txt"))?;
+    assert!(!restored.contains("TAMPERED"));
+
+    // 3. AGY invalid enum in schema delivery is rejected by Rust engine.
+    let lab3 = Lab::new(json!([{
+        "id": "review", "title": "验收", "kind": "agent",
+        "reads": ["run.requirement"],
+        "gives": {"verdict": {"choices": ["pass", "fail"], "about": "结论"}},
+        "agent": {"executor": "agy", "model": "google/gemini-mock", "effort": "off"}
+    }]))?;
+    let bad_agy = lab3.path("agy-bad.mjs");
+    write(
+        &bad_agy,
+        r#"
+        const args = process.argv.slice(2);
+        if (args[0] === "--version") { console.log("1.6.0"); process.exit(0); }
+        if (args.join(" ") === "login --status") { console.log("Signed in as fake (Google OAuth)."); process.exit(0); }
+        console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:{verdict:"maybe"}}}));
+    "#,
+    )?;
+    let out3 = lab3.command(&START).env("WEFT_AGY", &bad_agy).output()?;
+    assert_eq!(out3.status.code(), Some(3));
+    let show3 = lab3.invoke(&["show", "1", "review"], 0)?;
+    assert_eq!(show3["steps"][0]["status"], "中断");
+    assert!(show3["steps"][0]["reason"].as_str().unwrap().contains("不在允许列表"));
+
+    // 4. Stopping a slow official CLI run cleanly terminates its process tree.
+    let lab4 = Lab::new(json!([{
+        "id": "slow", "title": "慢节点", "kind": "agent",
+        "reads": ["run.requirement"], "gives": {"out": "结果"},
+        "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "off"}
+    }]))?;
+    let slow_claude = lab4.path("claude-slow.mjs");
+    let pid_file = lab4.path("slow-child.pid");
+    write(
+        &slow_claude,
+        &format!(
+            r#"
+        import {{ writeFileSync }} from "node:fs";
+        const args = process.argv.slice(2);
+        if (args[0] === "auth" && args[1] === "status") {{
+            console.log(JSON.stringify({{loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}}));
+            process.exit(0);
+        }}
+        writeFileSync({pid_file:?}, String(process.pid));
+        console.log(JSON.stringify({{type:"system",subtype:"init",apiKeySource:"none"}}));
+        console.log(JSON.stringify({{type:"assistant",message:{{content:[{{type:"tool_use",id:"s1",name:"Read",input:{{file_path:"slow"}}}}]}}}}));
+        setInterval(() => {{}}, 1000);
+    "#
+        ),
+    )?;
+    let mut child = lab4
+        .command(&START)
+        .env("WEFT_CLAUDE", &slow_claude)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !pid_file.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    ensure!(pid_file.exists(), "slow mock CLI did not start");
+    let stop_out = lab4.command(&["stop", "1"]).output()?;
+    ensure!(stop_out.status.success(), "stop failed");
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(1));
+    let show4 = lab4.invoke(&["show", "1"], 0)?;
+    assert_eq!(show4["run"]["status"], "已停止");
+    Ok(())
+}
+
+#[test]
+fn official_cli_trial_physically_strips_workflow_controls_and_chat_proposes_via_schema() -> Result<()> {
+    let nodes = json!([
+        {
+            "id": "review",
+            "title": "验收",
+            "kind": "agent",
+            "reads": ["run.requirement"],
+            "files": ["docs/guide.md"],
+            "gives": {
+                "verdict": {"choices": ["pass", "fail"], "about": "结论"},
+                "report": "报告"
+            },
+            "pass": {"verdict": "pass"},
+            "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "off"}
+        }
+    ]);
+    let lab = Lab::new(nodes)?;
+    write(&lab.path("product/docs/guide.md"), "GUIDE_OK\n")?;
+    write(
+        &lab.path("product/workflows/other/nodes/secret.md"),
+        "CANARY_SECRET_CONTROL_FILE\n",
+    )?;
+    git(&lab.path("product"), &["add", "-A"])?;
+    git(
+        &lab.path("product"),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "add guide and canary",
+        ],
+    )?;
+
+    let mock_codex = lab.path("codex-trial.mjs");
+    write(
+        &mock_codex,
+        r#"
+        import { existsSync, writeFileSync } from "node:fs";
+        import assert from "node:assert/strict";
+        const args = process.argv.slice(2);
+        if (args[0] === "login" && args[1] === "status") {
+            console.log("Logged in using ChatGPT");
+            process.exit(0);
+        }
+        const outFile = args[args.indexOf("-o") + 1];
+        const hasSecret = existsSync("workflows/other/nodes/secret.md");
+        const hasGuide = existsSync("docs/guide.md");
+        assert(hasGuide, "allowed file must remain in sandbox");
+        const verdict = hasSecret ? "fail" : "pass";
+        writeFileSync(outFile, JSON.stringify({verdict, report: hasSecret ? "LEAKED" : "ISOLATED_OK"}));
+        console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:50,output_tokens:10}}));
+    "#,
+    )?;
+    let start_out = lab.command(&START).env("WEFT_CODEX", &mock_codex).output()?;
+    assert_eq!(start_out.status.code(), Some(3)); // First run in worktree sees secret.md -> verdict fail
+
+    let case_dir = lab.path("exported-case");
+    let _ = lab.invoke(
+        &["export-case", "1", "review", "--out", case_dir.to_str().unwrap()],
+        0,
+    )?;
+    let try_out = lab
+        .command(&["try", "--case", case_dir.to_str().unwrap()])
+        .env("WEFT_CODEX", &mock_codex)
+        .output()?;
+    ensure!(
+        try_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&try_out.stdout),
+        String::from_utf8_lossy(&try_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&try_out.stdout)?;
+    assert_eq!(report["baseline"]["passed"], false);
+    assert_eq!(report["trial"]["passed"], true);
+    assert_eq!(report["trial"]["outputs"]["report"], "ISOLATED_OK");
+
+    // Verify `flow chat` structured proposal through official Claude CLI JSON schema envelope.
+    let mock_claude = lab.path("claude-chat.mjs");
+    write(
+        &mock_claude,
+        r#"
+        const args = process.argv.slice(2);
+        if (args[0] === "auth" && args[1] === "status") {
+            console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
+            process.exit(0);
+        }
+        console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
+        console.log(JSON.stringify({
+            type:"result",is_error:false,
+            structured_output:{
+                action:"propose_node",
+                text:"收紧验收说明",
+                proposal_json: JSON.stringify({summary:"收紧验收说明", body:"新的严格验收提示词"})
+            }
+        }));
+    "#,
+    )?;
+    let chat_out = lab
+        .command_with(
+            ["--project", lab.path("product").to_str().unwrap()],
+            &[
+                "--json",
+                "flow",
+                "chat",
+                lab.path("workflow").to_str().unwrap(),
+                "review",
+                "--model",
+                "anthropic/claude-haiku-5-5",
+                "--message",
+                "帮我把验收写严一点",
+            ],
+        )
+        .env("WEFT_CLAUDE", &mock_claude)
+        .output()?;
+    ensure!(
+        chat_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&chat_out.stdout),
+        String::from_utf8_lossy(&chat_out.stderr)
+    );
+    let msg: Value = serde_json::from_slice(&chat_out.stdout)?;
+    assert_eq!(msg["content"], "收紧验收说明");
+    assert_eq!(msg["proposal_json"]["kind"], "propose_node");
+    assert_eq!(msg["proposal_json"]["status"], "pending");
     Ok(())
 }

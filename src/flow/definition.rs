@@ -32,10 +32,15 @@ pub struct Workflow {
     pub bodies: BTreeMap<String, String>,
 }
 
+fn default_executor() -> String {
+    "auto".into()
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
-    executor: String,
+    #[serde(default = "default_executor")]
+    pub executor: String,
     pub model: String,
     pub effort: String,
 }
@@ -763,8 +768,16 @@ impl Workflow {
             Kind::Agent => {
                 match self.agent(node) {
                     Ok(agent) => {
-                        if agent.executor != "pi" {
+                        if !crate::runtime::executor::ExecutorKind::parse_supported(&agent.executor)
+                        {
                             report(format!("不支持执行器 {}", agent.executor));
+                        } else if let Err(err) =
+                            crate::runtime::executor::resolve(&agent.executor, &agent.model)
+                        {
+                            // Keep model_problems messaging consistent when provider/model syntax is malformed.
+                            if agent.model.contains('/') {
+                                report(format!("{err:#}"));
+                            }
                         }
                         for problem in model_problems(&agent.model, &agent.effort) {
                             report(problem);

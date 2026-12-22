@@ -77,25 +77,45 @@ pub(crate) fn subscription_env(cmd: &mut Command) -> &mut Command {
 
 /// Bound probes so a stalled OAuth refresh cannot permanently lock the menu.
 pub(crate) fn probe(cmd: &mut Command) -> Result<(ExitStatus, String)> {
+    let (status, stdout, _) = probe_combined(cmd)?;
+    Ok((status, stdout))
+}
+
+/// Like `probe`, also capturing stderr for CLIs that report status there.
+pub(crate) fn probe_combined(cmd: &mut Command) -> Result<(ExitStatus, String, String)> {
     use std::io::Read;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut tree = Tree(
         cmd.stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?,
     );
     let mut stdout = tree.0.stdout.take().unwrap().take(64 * 1024);
-    let read = thread::spawn(move || {
+    let mut stderr = tree.0.stderr.take().unwrap().take(64 * 1024);
+    let read_out = thread::spawn(move || {
         let mut text = String::new();
         stdout.read_to_string(&mut text).map(|_| text)
+    });
+    let read_err = thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).map(|_| text)
     });
     let started = Instant::now();
     loop {
         if let Some(status) = tree.0.try_wait()? {
             return Ok((
                 status,
-                read.join()
-                    .map_err(|_| anyhow::anyhow!("读取认证结果失败"))??,
+                read_out
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("读取认证输出失败"))??,
+                read_err
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("读取认证错误输出失败"))??,
             ));
         }
         ensure!(
@@ -115,6 +135,12 @@ impl Drop for Tree {
             {
                 let _ = command("taskkill")
                     .args(["/PID", &self.0.id().to_string(), "/T", "/F"])
+                    .output();
+            }
+            #[cfg(unix)]
+            {
+                let _ = command("kill")
+                    .args(["-9", &format!("-{}", self.0.id())])
                     .output();
             }
             let _ = self.0.kill();
@@ -182,6 +208,11 @@ pub(crate) fn run_logged(
     log: &fs::File,
     limit: &Limit,
 ) -> Result<ExitStatus> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut tree = Tree(
         cmd.current_dir(dir)
             .stdin(Stdio::null())
@@ -202,21 +233,56 @@ pub(crate) fn run_logged(
 
 pub(crate) struct Pipe {
     input: Option<ChildStdin>,
-    _child: Tree,
+    child: Tree,
     lines: Receiver<std::io::Result<String>>,
     diagnostic: Arc<std::sync::Mutex<String>>,
     limit: Limit,
     started: Instant,
 }
 impl Pipe {
-    pub(crate) fn open(mut cmd: Command, dir: &Path, limit: Limit) -> Result<Self> {
+    pub(crate) fn open(cmd: Command, dir: &Path, limit: Limit) -> Result<Self> {
+        Self::open_inner(cmd, dir, None, limit)
+    }
+
+    /// Starts a headless one-shot CLI process, writes `stdin_payload` in a
+    /// background thread (avoiding pipe deadlocks on large prompts), closes
+    /// stdin, and streams stdout lines until EOF or cancellation.
+    pub(crate) fn open_headless(
+        cmd: Command,
+        dir: &Path,
+        stdin_payload: Option<String>,
+        limit: Limit,
+    ) -> Result<Self> {
+        Self::open_inner(cmd, dir, stdin_payload, limit)
+    }
+
+    fn open_inner(
+        mut cmd: Command,
+        dir: &Path,
+        stdin_payload: Option<String>,
+        limit: Limit,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("无法启动执行器，请检查它的安装位置")?;
+            .with_context(|| format!("无法启动执行器 {}", cmd.get_program().display()))?;
+        let mut input = child.stdin.take();
+        if let Some(payload) = stdin_payload
+            && let Some(mut stdin) = input.take()
+        {
+            thread::spawn(move || {
+                let _ = stdin.write_all(payload.as_bytes());
+                let _ = stdin.flush();
+            });
+        }
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (tx, lines) = mpsc::sync_channel(256);
@@ -235,16 +301,16 @@ impl Pipe {
                 .map_while(std::result::Result::ok)
             {
                 let mut s = shared.lock().unwrap();
-                if s.len() > 4000 {
-                    s.clear()
+                if s.len() > 8000 {
+                    s.clear();
                 }
                 s.push_str(&line);
                 s.push('\n');
             }
         });
         Ok(Self {
-            input: child.stdin.take(),
-            _child: Tree(child),
+            input,
+            child: Tree(child),
             lines,
             diagnostic,
             limit,
@@ -257,7 +323,7 @@ impl Pipe {
         input.flush()?;
         Ok(())
     }
-    pub(crate) fn next(&self) -> Result<Value> {
+    pub(crate) fn next_line(&self) -> Result<Option<String>> {
         loop {
             self.limit.check(self.started)?;
             match self.lines.recv_timeout(Duration::from_millis(120)) {
@@ -266,12 +332,30 @@ impl Pipe {
                     if line.trim().is_empty() {
                         continue;
                     }
-                    return serde_json::from_str(&line).context("执行器返回无效的 JSON 事件");
+                    return Ok(Some(line));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => bail!("执行器提前退出。{}", self.diagnostic.lock().unwrap().trim()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             }
         }
+    }
+    pub(crate) fn next(&self) -> Result<Value> {
+        match self.next_line()? {
+            Some(line) => serde_json::from_str(&line).context("执行器返回无效的 JSON 事件"),
+            None => bail!("执行器提前退出。{}", self.stderr_summary()),
+        }
+    }
+    pub(crate) fn wait_status(&mut self) -> Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.child.0.try_wait()? {
+                return Ok(status);
+            }
+            self.limit.check(self.started)?;
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+    pub(crate) fn stderr_summary(&self) -> String {
+        self.diagnostic.lock().unwrap().trim().to_owned()
     }
 }
 

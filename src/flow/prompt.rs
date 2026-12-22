@@ -21,7 +21,7 @@ pub struct PromptLayers {
     pub task: String,
 }
 
-pub fn system(node: &Node) -> String {
+pub fn system_for(node: &Node, executor: &str) -> String {
     let mut text = format!(
         "你执行一条工作流中的一个节点：{}。\n\n\
          - 当前目录是产品代码的一份独立副本。\n\
@@ -35,14 +35,26 @@ pub fn system(node: &Node) -> String {
     });
     if node.commands.is_empty() {
         text.push_str("- 没有可以运行的命令。\n");
-    } else {
+    } else if executor == "pi" {
         let _ = writeln!(
             text,
             "- 可以用 run_command 运行这些命令：{}。",
             node.commands.join("、")
         );
+    } else {
+        let _ = writeln!(
+            text,
+            "- 允许运行以下已声明命令完成验证：{}。",
+            node.commands.join("、")
+        );
     }
-    text.push_str("- 完成后调用 deliver 交出全部产出。没有交付就等于没有完成。\n");
+    if executor == "pi" {
+        text.push_str("- 完成后调用 deliver 交出全部产出。没有交付就等于没有完成。\n");
+    } else {
+        text.push_str(
+            "- 完成后严格按指定的 JSON Schema 输出全部产出字段（不要输出未声明的多余字段）。\n",
+        );
+    }
     text
 }
 
@@ -110,8 +122,12 @@ pub fn layers(
         }
     }
     let task = format!("{role}{bindings}");
+    let executor = workflow
+        .agent(node)
+        .map(|a| a.executor.as_str())
+        .unwrap_or("auto");
     Ok(PromptLayers {
-        system: system(node),
+        system: system_for(node, executor),
         role,
         bindings,
         task,
@@ -161,8 +177,12 @@ pub fn preview_definition(
         }
     }
     let task = format!("{role}{bindings}");
+    let executor = workflow
+        .agent(node)
+        .map(|a| a.executor.as_str())
+        .unwrap_or("auto");
     Ok(PromptLayers {
-        system: system(node),
+        system: system_for(node, executor),
         role,
         bindings,
         task,

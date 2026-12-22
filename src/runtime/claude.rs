@@ -1,0 +1,378 @@
+//! Direct headless driver for Claude Code CLI (`claude --print --output-format stream-json`).
+
+use super::{
+    AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
+    executor::{
+        Outcome, Request, Usage, classify_error, extra_readable_dirs, parse_structured_text,
+    },
+};
+use crate::{
+    runner::{Pipe, probe_combined, subscription_env},
+    sys::{command, data_dir},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf, process::Command};
+
+pub(super) struct Claude;
+
+const DEFAULT_CLAUDE_MODELS: &[&str] = &[
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-fable-5-2",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5",
+];
+
+fn locate() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("WEFT_CLAUDE") {
+        let path = PathBuf::from(path);
+        ensure!(path.is_absolute(), "WEFT_CLAUDE 需要绝对路径");
+        return Ok(path);
+    }
+    let runtime = data_dir()?.join("runtime/node_modules");
+    let cli_js = runtime.join("@anthropic-ai/claude-code/cli.js");
+    if cli_js.is_file() {
+        return Ok(cli_js);
+    }
+    #[cfg(windows)]
+    {
+        let bin = runtime.join(".bin/claude.cmd");
+        if bin.is_file() {
+            return Ok(bin);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let bin = runtime.join(".bin/claude");
+        if bin.is_file() {
+            return Ok(bin);
+        }
+    }
+    Ok("claude".into())
+}
+
+fn claude_cmd(env: &std::collections::BTreeMap<String, String>) -> Result<Command> {
+    let path = locate()?;
+    let mut cmd = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mjs") || e.eq_ignore_ascii_case("js"))
+    {
+        let mut c = command("node");
+        c.arg(path);
+        c
+    } else {
+        command(path)
+    };
+    cmd.envs(env);
+    subscription_env(&mut cmd);
+    Ok(cmd)
+}
+
+impl AuthAdapter for Claude {
+    fn status(&self) -> Result<AuthStatus> {
+        let mut cmd = claude_cmd(&Default::default())?;
+        cmd.current_dir(std::env::temp_dir())
+            .args(["auth", "status"]);
+        let (exit, stdout, stderr) = probe_combined(&mut cmd)?;
+        let raw = if stdout.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        if let Ok(info) = serde_json::from_str::<Value>(raw) {
+            if info["loggedIn"] != true {
+                return Ok(AuthStatus::NotLoggedIn);
+            }
+            let method = info["authMethod"].as_str().unwrap_or_default();
+            let api_provider = info["apiProvider"].as_str().unwrap_or_default();
+            ensure!(
+                method == "claude.ai" && (api_provider.is_empty() || api_provider == "firstParty"),
+                "Claude 当前认证方式为 {method}（非 claude.ai 订阅 OAuth），已拒绝使用"
+            );
+            return Ok(AuthStatus::Ready(AccountSummary {
+                mode: Provider::Claude.mode(),
+                runtime: "Claude Code",
+            }));
+        }
+        if !exit.success() {
+            return Ok(AuthStatus::NotLoggedIn);
+        }
+        bail!("无法解析 Claude Code 认证状态：{raw}")
+    }
+
+    fn login(&self) -> Result<Command> {
+        let mut cmd = claude_cmd(&Default::default())?;
+        cmd.args(["auth", "login"]);
+        Ok(cmd)
+    }
+
+    fn login_revision(&self) -> Option<std::time::SystemTime> {
+        let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
+        [
+            home.join(".claude/.credentials.json"),
+            home.join(".claude.json"),
+        ]
+        .into_iter()
+        .filter_map(|p| fs::metadata(p).ok()?.modified().ok())
+        .max()
+    }
+}
+
+impl RuntimeAdapter for Claude {
+    fn models(&self) -> Result<Vec<String>> {
+        Ok(DEFAULT_CLAUDE_MODELS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect())
+    }
+
+    fn configure(&self, model: &str) -> Result<ModelConfig> {
+        Ok(ModelConfig {
+            provider: "anthropic",
+            model: model.into(),
+            client: None,
+        })
+    }
+}
+
+fn map_effort(effort: &str) -> Option<&'static str> {
+    match effort {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+fn is_overage(info: &Value) -> bool {
+    if info["isUsingOverage"] == true {
+        return true;
+    }
+    let status = info["status"].as_str().unwrap_or_default();
+    let overage_status = info["overageStatus"].as_str().unwrap_or_default();
+    status == "rejected" && overage_status.starts_with("allowed")
+}
+
+pub(crate) fn run(
+    req: &Request<'_>,
+    outcome: &mut Outcome,
+    activity: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let schema_json = serde_json::to_string(req.schema)?;
+    let mut cmd = claude_cmd(req.env)?;
+    // Never pass `--bare`: Claude Code disables OAuth under `--bare`.
+    cmd.args([
+        "--print",
+        "--safe-mode",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--model",
+        req.model,
+        "--system-prompt",
+        req.system,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--json-schema",
+        &schema_json,
+    ]);
+    if let Some(level) = map_effort(req.effort) {
+        cmd.args(["--effort", level]);
+    }
+    if !req.writes && !req.has_commands {
+        cmd.args([
+            "--restricted",
+            "--tools",
+            "Read,Glob,Grep",
+            "--permission-prompts",
+            "none",
+        ]);
+    } else if req.writes && !req.has_commands {
+        cmd.args([
+            "--tools",
+            "Read,Glob,Grep,Edit,Write",
+            "--permission-mode",
+            "acceptEdits",
+            "--permission-prompts",
+            "none",
+        ]);
+    } else {
+        let tools = if req.writes {
+            "Read,Glob,Grep,Edit,Write,Bash"
+        } else {
+            "Read,Glob,Grep,Bash"
+        };
+        cmd.args([
+            "--tools",
+            tools,
+            "--permission-mode",
+            "bypassPermissions",
+            "--allow-dangerously-skip-permissions",
+        ]);
+    }
+    for dir in extra_readable_dirs(req.product, req.readable) {
+        cmd.arg("--add-dir").arg(dir);
+    }
+
+    let mut pipe = Pipe::open_headless(
+        cmd,
+        req.product,
+        Some(req.prompt.to_owned()),
+        req.limit.clone(),
+    )?;
+
+    let mut structured = None;
+    let mut result_text = None;
+    let mut api_error: Option<String> = None;
+
+    while let Some(line) = pipe.next_line()? {
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match event["type"].as_str() {
+            Some("system") if event["subtype"] == "init" => {
+                if let Some(src) = event["apiKeySource"].as_str() {
+                    ensure!(
+                        src == "none" || src.is_empty(),
+                        "检测到 Claude Code 使用了非订阅凭据 ({src})，已中止执行"
+                    );
+                }
+            }
+            Some("rate_limit_event") => {
+                let info = &event["rate_limit_info"];
+                if !req.allow_extra_usage && is_overage(info) {
+                    outcome.extra_usage = true;
+                    bail!("开始使用额外用量，已中止这一步");
+                }
+            }
+            Some("stream_event") => {
+                let delta = &event["event"]["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
+                            (req.emit)("text_delta", json!({"delta": text}))?;
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(text) = delta["thinking"].as_str().filter(|s| !s.is_empty()) {
+                            (req.emit)("thinking_delta", json!({"delta": text}))?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("assistant") => {
+                if let Some(blocks) = event["message"]["content"].as_array() {
+                    for block in blocks {
+                        if block["type"] == "tool_use" {
+                            let name = block["name"].as_str().unwrap_or_default();
+                            let input = &block["input"];
+                            let detail = ["file_path", "path", "pattern", "command"]
+                                .iter()
+                                .find_map(|k| input[*k].as_str())
+                                .unwrap_or_default();
+                            activity(format!("{name} {detail}").trim_end());
+                            (req.emit)(
+                                "tool_start",
+                                json!({
+                                    "toolCallId": block["id"],
+                                    "toolName": name,
+                                    "args": input,
+                                }),
+                            )?;
+                        }
+                    }
+                }
+            }
+            Some("user") => {
+                if let Some(blocks) = event["message"]["content"].as_array() {
+                    for block in blocks {
+                        if block["type"] == "tool_result" {
+                            (req.emit)(
+                                "tool_end",
+                                json!({
+                                    "toolCallId": block["tool_use_id"],
+                                    "toolName": "tool",
+                                    "isError": block["is_error"] == true,
+                                    "result": {"content": block["content"]},
+                                }),
+                            )?;
+                        }
+                    }
+                }
+            }
+            Some("result") => {
+                let u = &event["usage"];
+                let step_usage = Usage {
+                    input: u["input_tokens"].as_u64().unwrap_or(0),
+                    output: u["output_tokens"].as_u64().unwrap_or(0),
+                    cache_read: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
+                    cache_write: u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+                    cost: event["total_cost_usd"].as_f64().unwrap_or(0.0),
+                };
+                outcome.usage.add(&step_usage);
+                let err_msg = (event["is_error"] == true).then(|| {
+                    let status = event["api_error_status"]
+                        .as_u64()
+                        .map(|code| format!("HTTP {code} "))
+                        .unwrap_or_default();
+                    let kind = event["api_error"].as_str().unwrap_or_default();
+                    let msg = event["result"].as_str().unwrap_or("Claude Code 执行出错");
+                    format!("{status}{kind} {msg}").trim().to_owned()
+                });
+                (req.emit)(
+                    "message_end",
+                    json!({
+                        "stopReason": event["stop_reason"],
+                        "error": err_msg,
+                        "usage": step_usage,
+                    }),
+                )?;
+                if let Some(err) = err_msg {
+                    api_error = Some(err);
+                } else {
+                    if !event["structured_output"].is_null() {
+                        structured = Some(event["structured_output"].clone());
+                    }
+                    if let Some(text) = event["result"].as_str() {
+                        result_text = Some(text.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let status = pipe.wait_status()?;
+    if let Some(err) = api_error {
+        bail!("{}", classify_error("Claude", &err));
+    }
+    if !status.success() {
+        let stderr = pipe.stderr_summary();
+        let detail = if stderr.is_empty() {
+            format!("退出码 {:?}", status.code())
+        } else {
+            stderr
+        };
+        bail!("{}", classify_error("Claude", &detail));
+    }
+    outcome.structured = match structured {
+        Some(v) => Some(v),
+        None => match result_text {
+            Some(text) if !text.trim().is_empty() => {
+                Some(parse_structured_text(&text).context("Claude 未返回符合 Schema 的 JSON 交付")?)
+            }
+            _ => None,
+        },
+    };
+    Ok(())
+}

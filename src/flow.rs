@@ -808,13 +808,14 @@ impl Flow {
         agent::run(
             &agent::Job {
                 emit: &|kind, payload| self.store.event(step, kind, payload),
+                executor: &setup.executor,
                 model: &setup.model,
                 effort: &setup.effort,
                 writes: node.writes,
                 schema: agent::schema(node),
                 product: &session.product,
                 dir: &dir,
-                system: &prompt::system(node),
+                system: &prompt::system_for(node, &setup.executor),
                 prompt,
                 commands,
                 env: &session.env()?,

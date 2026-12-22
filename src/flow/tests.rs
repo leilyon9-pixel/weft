@@ -193,6 +193,7 @@ fn nothing_is_sent_unless_the_extension_answers() -> Result<()> {
     let setup = workflow.agent(node)?;
     let job = agent::Job {
         emit: &|_, _| Ok(()),
+        executor: &setup.executor,
         model: &setup.model,
         effort: &setup.effort,
         writes: false,
