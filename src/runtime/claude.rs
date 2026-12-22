@@ -34,7 +34,7 @@ const DEFAULT_CLAUDE_MODELS: &[&str] = &[
     "claude-haiku-4-5",
 ];
 
-fn locate() -> Result<PathBuf> {
+pub(super) fn locate() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("WEFT_CLAUDE") {
         let path = PathBuf::from(path);
         ensure!(path.is_absolute(), "WEFT_CLAUDE 需要绝对路径");

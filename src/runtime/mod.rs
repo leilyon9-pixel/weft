@@ -256,6 +256,15 @@ fn capabilities_for(
     caps
 }
 
+/// The official CLI Weft would start, for the real-account tests.
+pub fn cli_path(provider: Provider) -> Result<std::path::PathBuf> {
+    match provider {
+        Provider::Claude => claude::locate(),
+        Provider::Gpt => codex::locate(),
+        Provider::Gemini => bail!("真实账号测试不含 Gemini"),
+    }
+}
+
 pub(crate) fn require_pi() -> Result<()> {
     let (status, version) = probe(packaged("pi")?.arg("--version"))?;
     ensure!(
