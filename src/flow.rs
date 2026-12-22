@@ -25,8 +25,10 @@ use std::{
 mod agent;
 pub mod background;
 mod chat;
-pub use chat::{Applied, Apply, preview};
+pub use chat::{Applied, Apply, chat_choice, preview};
 mod code;
+mod conversation;
+pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
 mod definition;
 mod prompt;
 mod role;
@@ -45,10 +47,7 @@ pub use definition::{
 };
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
 pub use role::{Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node};
-pub use store::{
-    Conversation, Input, Message, Output, Run, RunStatus, SavedMessage, Speaker, Step, StepEvent,
-    StepStatus, Trigger, Wait,
-};
+pub use store::{Input, Output, Run, RunStatus, Step, StepEvent, StepStatus, Trigger, Wait};
 pub use trial::{Case, TrialOptions, TrialReport, run_trial};
 
 const DEFAULT_TIMEOUT_MINUTES: u64 = 60;
@@ -158,10 +157,6 @@ impl Flow {
         self.store.events(step, after_seq)
     }
 
-    pub fn append_message(&self, conversation: &Conversation, message: &Message) -> Result<i64> {
-        self.store.append_message(conversation, message)
-    }
-
     /// Previews the isolated prompt layers sent to a node without calling any model.
     pub fn preview(
         &self,
@@ -194,10 +189,6 @@ impl Flow {
         let workflow = Workflow::load(workflow_dir)?;
         let node = workflow.node(node_id)?;
         prompt::preview_definition(&workflow, node, product)
-    }
-
-    pub fn messages(&self, conversation: &Conversation) -> Result<Vec<SavedMessage>> {
-        self.store.messages(conversation)
     }
 
     pub fn inputs(&self, step: i64) -> Result<Vec<Input>> {

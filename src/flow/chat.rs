@@ -23,6 +23,40 @@ const INSTRUCTIONS: &str = r#"你是 Weft 的工作流助手。用用户的语�
 工作流格式示例 {"format":1,"name":"review","agent":{"executor":"auto","model":"anthropic/claude-opus-5-5","effort":"medium"},"nodes":[{"id":"plan","title":"方案","kind":"agent","reads":["run.requirement"],"gives":{"plan":"方案正文"}},{"id":"approve","title":"确认","kind":"human","reads":["plan.plan"],"on_fail":{"goto":"plan","max":2,"send":["approve.comment"]}},{"id":"check","title":"检查","kind":"command","reads":["approve.constraints"],"run":["version"]}],"commands":{"version":["git","--version"]}}。
 reads 推导依赖，节点 ID 只用英文字母数字及 - _。agent 用 gives 描述交付字段，writes 允许修改代码并产生 changes，commands 只能引用工作流已定义的命令。human 输出 constraints（通过时生效的补充约束）和 comment（备注或打回意见），command 输出 log。不要猜测新命令，优先查阅工程文件。"#;
 
+/// What a conversation nobody has picked a model for talks to.
+const DEFAULT_MODEL: &str = "anthropic/claude-opus-5-5";
+
+/// The model and level of the next turn: what is asked for now, else what the
+/// conversation saved, else the node's, or `DEFAULT_MODEL` at medium.
+/// `agent` is the node's, and `saved` the conversation's, both empty if unset.
+pub fn chat_choice(
+    agent: Option<&Agent>,
+    saved: (&str, &str),
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> (String, String) {
+    let set = |value| Some(value).filter(|v: &&str| !v.is_empty());
+    let model = model
+        .or(set(saved.0))
+        .or(agent.map(|agent| agent.model.as_str()))
+        .unwrap_or(DEFAULT_MODEL);
+    // A saved level belongs to the model it was picked with.
+    let saved_effort = set(saved.1).filter(|_| saved.0.is_empty() || saved.0 == model);
+    let effort = effort.or(saved_effort).unwrap_or_else(|| match agent {
+        // The node's own model and level go together, as saved.
+        Some(agent) if agent.model == model => &agent.effort,
+        _ => {
+            let inherited = agent.map_or("medium", |agent| &agent.effort);
+            if effort::levels("auto", model).contains(&inherited) {
+                inherited
+            } else {
+                effort::default_for("auto", model)
+            }
+        }
+    });
+    (model.into(), effort.into())
+}
+
 fn schema(architect: bool) -> Value {
     let strings = json!({"type":"array","items":{"type":"string"}});
     if architect {
@@ -216,21 +250,121 @@ impl Flow {
         Ok((context, last.map(|s| s.id)))
     }
 
-    /// Without `effort`, a node conversation follows its node and building a
-    /// workflow uses the model's default.
-    pub fn chat(
+    /// The definition a node conversation is about, which is the run's frozen
+    /// copy or the source, and the run whose results it may show the model.
+    fn node_definition(
         &self,
-        scope: &Conversation,
-        model: &str,
+        root: &Path,
+        workflow: &Path,
+        run_id: Option<i64>,
+    ) -> Result<(Workflow, Option<i64>)> {
+        let absolute = std::path::absolute(workflow)?;
+        let matched = self.runs()?.into_iter().find(|r| {
+            run_id.is_none_or(|id| r.id == id)
+                && Path::new(&r.product) == root
+                && Path::new(&r.workflow) == absolute
+        });
+        ensure!(
+            run_id.is_none() || matched.is_some(),
+            "运行不属于当前项目和工作流"
+        );
+        let definition = match run_id {
+            Some(id) => self.workflow(id)?,
+            None => Workflow::load(workflow)?,
+        };
+        Ok((definition, matched.map(|r| r.id)))
+    }
+
+    pub fn create_conversation(
+        &self,
+        scope: &Scope,
+        title: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Conversation> {
+        if let Scope::Node {
+            project,
+            workflow,
+            run_id,
+            node_id,
+        } = scope
+        {
+            let root = crate::sys::git_root(project)?;
+            self.node_definition(&root, workflow, *run_id)?
+                .0
+                .node(node_id)?;
+        }
+        if let Some(effort) = effort {
+            match model {
+                Some(model) => effort::check("auto", model, effort)?,
+                None => ensure!(
+                    effort::ALL.iter().any(|(level, _)| *level == effort),
+                    "未知的推理强度 {effort}"
+                ),
+            }
+        }
+        let id = self.store.create_conversation(
+            scope,
+            title,
+            model.unwrap_or_default(),
+            effort.unwrap_or_default(),
+        )?;
+        self.store.conversation(id)
+    }
+
+    pub fn conversation(&self, id: i64) -> Result<Conversation> {
+        self.store.conversation(id)
+    }
+
+    /// Most recently used first, for one project or all of them.
+    pub fn conversations(&self, project: Option<&Path>) -> Result<Vec<Conversation>> {
+        self.store.conversations(project)
+    }
+
+    pub fn latest_conversation(&self, scope: &Scope) -> Result<Option<i64>> {
+        self.store.latest_conversation(scope)
+    }
+
+    pub fn rename_conversation(&self, id: i64, title: &str) -> Result<()> {
+        self.store.rename_conversation(id, title)
+    }
+
+    pub fn messages(&self, conversation: i64) -> Result<Vec<SavedMessage>> {
+        self.store.messages(conversation)
+    }
+
+    pub fn append_message(&self, conversation: i64, message: &Message) -> Result<i64> {
+        self.store.append_message(conversation, message)
+    }
+
+    /// Where a turn goes when no conversation is named.
+    pub fn latest_or_create(&self, scope: &Scope) -> Result<i64> {
+        match self.latest_conversation(scope)? {
+            Some(id) => Ok(id),
+            None => self.store.create_conversation(scope, "", "", ""),
+        }
+    }
+
+    pub fn delete_conversation(&self, id: i64) -> Result<()> {
+        let _turn = self.store.reserve_turn(id)?;
+        self.store.delete_conversation(id)
+    }
+
+    /// Asks in a conversation and waits for the reply. A model or level left
+    /// out follows `chat_choice`; one given is saved with the conversation.
+    pub fn send(
+        &self,
+        id: i64,
+        model: Option<&str>,
         effort: Option<&str>,
         text: &str,
     ) -> Result<SavedMessage> {
         ensure!(!text.trim().is_empty(), "对话内容不能为空");
-        let project = match scope {
-            Conversation::Architect { project, .. } | Conversation::Node { project, .. } => project,
-        };
-        let root = crate::sys::git_root(project)?;
-        let history = self.messages(scope)?;
+        let _turn = self.store.reserve_turn(id)?;
+        let conversation = self.store.conversation(id)?;
+        let scope = &conversation.scope;
+        let root = crate::sys::git_root(scope.project())?;
+        let history = self.messages(id)?;
         let mut recent = Vec::new();
         let mut budget = 64000;
         for m in history.iter().rev() {
@@ -248,7 +382,7 @@ impl Flow {
         let mut original = None;
         let mut step = None;
         let (tool, context) = match scope {
-            Conversation::Architect { .. } => {
+            Scope::Architect { .. } => {
                 let mut entries = fs::read_dir(&root)?
                     .flatten()
                     .filter_map(|e| e.file_name().into_string().ok())
@@ -276,66 +410,40 @@ impl Flow {
                     }),
                 )
             }
-            Conversation::Node {
+            Scope::Node {
                 workflow,
                 run_id,
                 node_id,
                 ..
             } => {
-                let absolute = std::path::absolute(workflow)?;
-                let matched = self.runs()?.into_iter().find(|r| {
-                    run_id.is_none_or(|id| r.id == id)
-                        && Path::new(&r.product) == root
-                        && Path::new(&r.workflow) == absolute
-                });
-                ensure!(
-                    run_id.is_none() || matched.is_some(),
-                    "运行不属于当前项目和工作流"
-                );
-                let w = if let Some(id) = run_id {
-                    if self.product(*id).is_dir() {
-                        cwd = self.product(*id);
-                    }
-                    self.workflow(*id)?
-                } else {
-                    Workflow::load(workflow)?
-                };
-                let (data, latest) = self.chat_context(&w, node_id, matched.map(|r| r.id))?;
+                let (w, run) = self.node_definition(&root, workflow, *run_id)?;
+                if let Some(id) = run_id
+                    && self.product(*id).is_dir()
+                {
+                    cwd = self.product(*id);
+                }
+                let (data, latest) = self.chat_context(&w, node_id, run)?;
                 step = latest;
                 original = Some((w, node_id));
                 ("propose_node", data)
             }
         };
-        let effort = match effort {
-            Some(effort) => effort,
-            None => {
-                let node = match &original {
-                    Some((w, id)) => Some(w.node(id)?)
-                        .filter(|node| node.kind == Kind::Agent)
-                        .map(|node| w.agent(node))
-                        .transpose()?,
-                    None => None,
-                };
-                match node {
-                    // The node's own model and level go together, as saved.
-                    Some(agent) if agent.model == model => &agent.effort,
-                    _ => {
-                        let inherited = node.map_or("medium", |agent| &agent.effort);
-                        if effort::levels("auto", model).contains(&inherited) {
-                            inherited
-                        } else {
-                            effort::default_for("auto", model)
-                        }
-                    }
-                }
-            }
+        let agent = match &original {
+            Some((w, id)) => Some(w.node(id)?)
+                .filter(|node| node.kind == Kind::Agent)
+                .map(|node| w.agent(node))
+                .transpose()?,
+            None => None,
         };
-        effort::check("auto", model, effort)?;
+        let saved = (conversation.model.as_str(), conversation.effort.as_str());
+        let (used_model, used_effort) = chat_choice(agent, saved, model, effort);
+        effort::check("auto", &used_model, &used_effort)?;
+        self.store.entitle(id, text)?;
         let prompt = json!({"context":context,"history":recent,"user":text}).to_string();
         let (content, change) = agent::chat(
             &cwd,
-            model,
-            effort,
+            &used_model,
+            &used_effort,
             INSTRUCTIONS,
             &prompt,
             tool,
@@ -368,12 +476,20 @@ impl Flow {
             content,
             proposal_json,
         };
-        let id = self
-            .store
-            .save_turn(scope, text, &message, history.last().map(|m| m.id))?;
-        self.messages(scope)?
+        // Only what was picked is saved, and a new model drops the old level.
+        let kept_model = model.unwrap_or(&conversation.model);
+        let same_model = conversation.model.is_empty() || kept_model == conversation.model;
+        let kept_effort = effort.unwrap_or(if same_model { &conversation.effort } else { "" });
+        let reply = self.store.save_turn(
+            id,
+            text,
+            &message,
+            history.last().map(|m| m.id),
+            (kept_model, kept_effort),
+        )?;
+        self.messages(id)?
             .into_iter()
-            .find(|m| m.id == id)
+            .find(|m| m.id == reply)
             .context("对话保存失败")
     }
 
@@ -388,11 +504,8 @@ impl Flow {
             .then(|| self.store.lock())
             .transpose()?;
         let (scope, p) = self.store.proposal(id)?;
-        let root = match &scope {
-            Conversation::Architect { project, .. } | Conversation::Node { project, .. } => project,
-        };
         ensure!(
-            project.canonicalize()? == root.canonicalize()?,
+            project.canonicalize()? == scope.project().canonicalize()?,
             "提案不属于当前项目"
         );
         ensure!(p["status"] == "pending", "提案已处理或已被替换");
@@ -405,7 +518,7 @@ impl Flow {
             return Ok(result);
         }
         match scope {
-            Conversation::Architect { project, .. } => {
+            Scope::Architect { project, .. } => {
                 ensure!(
                     matches!(mode, Apply::Workflow),
                     "建图提案需要保存为新工作流"
@@ -416,7 +529,7 @@ impl Flow {
                         .publish_proposal(id, || w.write_project(&project, true))?,
                 );
             }
-            Conversation::Node {
+            Scope::Node {
                 workflow,
                 run_id,
                 node_id,

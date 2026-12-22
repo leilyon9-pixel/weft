@@ -7,6 +7,9 @@ mod composer;
 mod design;
 mod inspector;
 mod models;
+mod panel;
+#[cfg(test)]
+mod probe;
 mod roles;
 mod sidebar;
 mod timeline;
@@ -41,14 +44,6 @@ fn save_setting(name: &str, value: &str) -> Result<()> {
     Ok(std::fs::write(dir.join(name), value)?)
 }
 
-/// Right sidebar pages.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Tab {
-    Chat,
-    Process,
-    Definition,
-}
-
 pub struct App {
     project: Option<PathBuf>,
     recent: Vec<PathBuf>,
@@ -71,8 +66,10 @@ pub struct App {
     editors: roles::EditorModals,
     trial: trial::TrialPanel,
     show_left: bool,
-    show_right: bool,
-    tab: Tab,
+    layout: panel::Layout,
+    /// The layout as last written to disk.
+    saved_layout: panel::Layout,
+    page: panel::Detail,
     status: String,
     last_error: Option<String>,
     detail: Option<(String, String)>,
@@ -123,12 +120,17 @@ impl App {
             editors: Default::default(),
             trial: Default::default(),
             show_left: true,
-            show_right: true,
-            tab: Tab::Definition,
+            layout: Default::default(),
+            saved_layout: Default::default(),
+            page: panel::Detail::Definition,
             status: "未加载工作流".into(),
             last_error: None,
             detail: None,
         };
+        if let Ok(dir) = app.layout_dir() {
+            app.layout = panel::Layout::load(&dir);
+            app.saved_layout = app.layout.clone();
+        }
         if let Some(path) = start {
             if let Err(error) = app.open(&path) {
                 app.opening = true;
@@ -148,7 +150,20 @@ impl App {
         app
     }
 
+    fn layout_dir(&self) -> Result<PathBuf> {
+        #[cfg(not(test))]
+        let dir = sys::data_dir()?;
+        #[cfg(test)]
+        let dir = self._isolated.path().to_owned();
+        Ok(dir)
+    }
+
     fn open(&mut self, path: &Path) -> Result<()> {
+        self.open_at(path, None)
+    }
+
+    /// Opens a project at the given conversation, or the one it last used.
+    fn open_at(&mut self, path: &Path, conversation: Option<i64>) -> Result<()> {
         let root = sys::git_root(path)?;
         let mut workspace = workspace::Workspace::default();
         if let Some(db) = &self.db {
@@ -168,16 +183,18 @@ impl App {
         self.path = root.display().to_string();
         self.project = Some(root.clone());
         self.status = "对话建图 · 确认后保存到工程".into();
-        if self.work.definitions.iter().all(|w| w.error.is_some()) {
-            self.show_right = true;
-            self.tab = Tab::Chat;
-        }
         let active = self
             .work
             .runs
             .iter()
             .find(|r| r.status == weft::flow::RunStatus::Running)
             .map(|r| r.id);
+        // Before the canvas: a run or saved workflow replaces the preview of a
+        // pending proposal, which the conversation can bring back.
+        match conversation {
+            Some(id) => self.open_chat(chat::Current::Saved(id))?,
+            None => self.open_latest_chat(),
+        }
         if let Some(id) = active {
             self.show_run(id)?;
         } else if let Some(w) = self.work.definitions.iter().find(|w| w.error.is_none()) {
@@ -240,6 +257,10 @@ impl eframe::App for App {
         self.report(result);
         let polled = self.poll_workspace(ctx);
         self.report(polled);
+        let listed = self.refresh_chats(ctx);
+        self.report(listed);
+        let synced = self.sync_chat();
+        self.chat.error = synced.err().map(|e| format!("{e:#}"));
         self.poll_trial(ctx);
         self.title_bar(ctx, !self.opening);
         if let Some(message) = self.last_error.clone() {
@@ -284,7 +305,7 @@ impl eframe::App for App {
                 egui::Key::J,
             ))
         }) {
-            self.show_right = !self.show_right;
+            self.layout.open = !self.layout.open;
         }
 
         if !ctx.wants_keyboard_input() {
@@ -293,7 +314,6 @@ impl eframe::App for App {
                 self.canvas.selected_edge = None;
                 self.canvas.connect_from = None;
                 self.work.follow = false;
-                self.tab = Tab::Chat;
                 self.work.inspect = Default::default();
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
@@ -304,8 +324,9 @@ impl eframe::App for App {
         if self.show_left {
             self.sidebar(ctx);
         }
-        if self.show_right {
-            self.inspector(ctx);
+        let full = self.layout.open && self.layout.max;
+        if self.layout.open && !full {
+            self.docked_panel(ctx);
         }
         let t = theme(ctx);
         egui::CentralPanel::default()
@@ -316,10 +337,23 @@ impl eframe::App for App {
                 bottom: 5,
             }))
             .show(ctx, |ui| {
-                self.graph_workspace(ui);
+                if full {
+                    self.panel_contents(ui);
+                } else {
+                    self.chat_panel(ui);
+                }
             });
+        // Not on every step of a resize.
+        if self.layout != self.saved_layout && !ctx.input(|i| i.pointer.any_down()) {
+            let saved = self
+                .layout_dir()
+                .and_then(|dir| self.layout.save(&dir));
+            self.saved_layout = self.layout.clone();
+            self.report(saved);
+        }
         self.complete_view_command(view_command);
         self.editor_modals(ctx);
+        self.delete_modal(ctx);
         self.trial_window(ctx);
         if let Some((heading, body)) = &self.detail {
             let mut open = true;

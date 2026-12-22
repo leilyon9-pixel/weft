@@ -2,11 +2,171 @@ use super::{Output, exact, parse_command_args, positionals, run_id, utf8};
 use anyhow::{Context, Result, bail};
 use weft::flow::{self, Flow, RunStatus, Step, Wait, tail};
 use serde_json::{Value, json};
-use std::{ffi::OsString, fmt::Write, fs, path::Path};
+use std::{
+    ffi::{OsStr, OsString},
+    fmt::Write,
+    fs,
+    path::Path,
+};
 
 const PREVIEW_BYTES: usize = 2000;
 /// Exit code for a run that now needs the user.
 const WAITING: u8 = 3;
+
+/// What a conversation is about: building a workflow, or one of its nodes.
+fn scope(
+    project: &Path,
+    node: Option<(&OsStr, &OsStr)>,
+    run: Option<&OsStr>,
+) -> Result<flow::Scope> {
+    let project = weft::sys::git_root(project)?;
+    Ok(match node {
+        Some((path, node)) => flow::Scope::Node {
+            project,
+            workflow: std::path::absolute(path)?,
+            node_id: utf8(node)?.into(),
+            run_id: run.map(run_id).transpose()?,
+        },
+        None => {
+            anyhow::ensure!(run.is_none(), "建图不指定 --run");
+            flow::Scope::Architect { project }
+        }
+    })
+}
+
+/// Asks in a conversation; `-` reads the message from standard input.
+fn send(
+    flow: &Flow,
+    conversation: i64,
+    model: Option<&str>,
+    effort: Option<&OsStr>,
+    message: Option<&OsStr>,
+) -> Result<Output> {
+    let message = utf8(message.context("缺少 --message")?)?;
+    let text = if message == "-" {
+        std::io::read_to_string(std::io::stdin().lock())?
+    } else {
+        message.into()
+    };
+    let saved = flow.send(
+        conversation,
+        model,
+        effort.map(utf8).transpose()?,
+        &text,
+    )?;
+    let mut display = saved.message.content.clone();
+    let mut out = json!(saved);
+    out["conversation"] = json!(conversation);
+    if let Some(p) = &saved.message.proposal_json {
+        let _ = write!(
+            display,
+            "\n提案 #{}\n{}",
+            saved.id,
+            p["diff"].as_str().unwrap_or("")
+        );
+        if p["kind"] == "propose_workflow" {
+            out["preview"] = json!(flow::preview(p)?);
+        }
+    }
+    Ok(Output::new(out, display))
+}
+
+fn describe_conversation(c: &flow::Conversation, with_project: bool) -> String {
+    let about = match &c.scope {
+        flow::Scope::Architect { .. } => "建图".to_owned(),
+        flow::Scope::Node {
+            node_id, run_id, ..
+        } => match run_id {
+            Some(run) => format!("节点 {node_id} #{run}"),
+            None => format!("节点 {node_id}"),
+        },
+    };
+    let or_default = |value: &str| {
+        if value.is_empty() {
+            "默认".to_owned()
+        } else {
+            value.to_owned()
+        }
+    };
+    let mut line = format!(
+        "#{}  {}  ·  {about}  ·  模型 {}  ·  强度 {}  ·  {}",
+        c.id,
+        c.title,
+        or_default(&c.model),
+        or_default(&c.effort),
+        c.updated
+    );
+    if c.busy {
+        line.push_str("  ·  回复中");
+    }
+    if with_project {
+        let _ = write!(line, "  ·  {}", c.scope.project().display());
+    }
+    line
+}
+
+fn conversation(args: &[OsString], project: &Path) -> Result<Output> {
+    const USAGE: &str = "用法  weft-cli flow conversation new|rename|delete|send";
+    let Some((action, rest)) = args.split_first() else {
+        bail!(USAGE);
+    };
+    let show = |c: flow::Conversation| {
+        let text = describe_conversation(&c, false);
+        Output::new(json!(c), text)
+    };
+    match action.to_str() {
+        Some("new") => {
+            let usage = "flow conversation new [WORKFLOW NODE [--run RUN]] [--title T] [--model PROVIDER/MODEL] [--effort LEVEL]";
+            let (positional, [run, title, model, effort]) =
+                parse_command_args(rest, ["--run", "--title", "--model", "--effort"])?;
+            let node = match positional[..] {
+                [] => None,
+                [path, node] => Some((path, node)),
+                _ => bail!("用法  weft-cli {usage}"),
+            };
+            let scope = scope(project, node, run)?;
+            Ok(show(Flow::open()?.create_conversation(
+                &scope,
+                title.map(utf8).transpose()?.unwrap_or_default(),
+                model.map(utf8).transpose()?,
+                effort.map(utf8).transpose()?,
+            )?))
+        }
+        Some("rename") => {
+            let [id, title] = positionals(rest, "flow conversation rename ID TITLE")?;
+            let id = run_id(id)?;
+            let flow = Flow::open()?;
+            flow.rename_conversation(id, utf8(title)?)?;
+            Ok(show(flow.conversation(id)?))
+        }
+        Some("delete") => {
+            let [id] = positionals(rest, "flow conversation delete ID")?;
+            let id = run_id(id)?;
+            Flow::open()?.delete_conversation(id)?;
+            Ok(Output::new(
+                json!({"deleted":id}),
+                format!("对话 #{id} 已从列表移除，内容仍留在本机运行库"),
+            ))
+        }
+        Some("send") => {
+            let (positional, [model, effort, message]) =
+                parse_command_args(rest, ["--model", "--effort", "--message"])?;
+            let [id] = exact(
+                positional,
+                "flow conversation send ID [--model PROVIDER/MODEL] [--effort LEVEL] --message TEXT",
+            )?;
+            let id = run_id(id)?;
+            send(
+                &Flow::open()?,
+                id,
+                model.map(utf8).transpose()?,
+                effort,
+                message,
+            )
+        }
+        _ => bail!(USAGE),
+    }
+}
 
 pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
     let Some((name, rest)) = args.split_first() else {
@@ -16,53 +176,56 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
         Some("chat" | "architect") => {
             let (args, [run, model, effort, message]) =
                 parse_command_args(rest, ["--run", "--model", "--effort", "--message"])?;
-            let project = weft::sys::git_root(project)?;
             let scope = if name == "architect" {
                 let [] = exact(
                     args,
                     "flow architect --model MODEL [--effort LEVEL] --message TEXT",
                 )?;
                 anyhow::ensure!(run.is_none(), "建图不指定 --run");
-                flow::Conversation::Architect { project }
+                scope(project, None, None)?
             } else {
                 let [path, node] = exact(
                     args,
                     "flow chat WORKFLOW NODE [--run RUN] --model MODEL [--effort LEVEL] --message TEXT",
                 )?;
-                flow::Conversation::Node {
-                    project,
-                    workflow: std::path::absolute(path)?,
-                    node_id: utf8(node)?.into(),
-                    run_id: run.map(run_id).transpose()?,
-                }
+                scope(project, Some((path, node)), run)?
             };
-            let message = utf8(message.context("缺少 --message")?)?;
-            let text = if message == "-" {
-                std::io::read_to_string(std::io::stdin().lock())?
-            } else {
-                message.into()
+            let model = model.map(utf8).transpose()?;
+            let flow = Flow::open()?;
+            let latest = flow.latest_conversation(&scope)?;
+            // Without a model saved with the conversation, one must be named.
+            anyhow::ensure!(
+                model.is_some()
+                    || match latest {
+                        Some(id) => !flow.conversation(id)?.model.is_empty(),
+                        None => false,
+                    },
+                "缺少 --model"
+            );
+            let id = match latest {
+                Some(id) => id,
+                None => flow.latest_or_create(&scope)?,
             };
-            let saved = Flow::open()?.chat(
-                &scope,
-                utf8(model.context("缺少 --model")?)?,
-                effort.map(utf8).transpose()?,
-                &text,
-            )?;
-            let mut display = saved.message.content.clone();
-            let mut out = json!(saved);
-            if let Some(p) = &saved.message.proposal_json {
-                let _ = write!(
-                    display,
-                    "\n提案 #{}\n{}",
-                    saved.id,
-                    p["diff"].as_str().unwrap_or("")
-                );
-                if p["kind"] == "propose_workflow" {
-                    out["preview"] = json!(flow::preview(p)?);
-                }
-            }
-            Ok(Output::new(out, display))
+            send(&flow, id, model, effort, message)
         }
+        Some("conversations") => {
+            let all = match rest {
+                [] => false,
+                [flag] if flag == "--all" => true,
+                _ => bail!("用法  weft-cli flow conversations [--all]"),
+            };
+            let root = (!all)
+                .then(|| weft::sys::git_root(project))
+                .transpose()?;
+            let conversations = Flow::open()?.conversations(root.as_deref())?;
+            let text = conversations
+                .iter()
+                .map(|c| describe_conversation(c, all))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(Output::new(json!({"conversations":conversations}), text))
+        }
+        Some("conversation") => conversation(rest, project),
         Some("apply") => {
             let [message, choice] =
                 positionals(rest, "flow apply MESSAGE_ID workflow|rerun|ignore")?;
@@ -209,14 +372,30 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             ))
         }
         Some("messages") => {
-            let (positional, [append]) = parse_command_args(rest, ["--append"])?;
-            let [scope] = exact(positional, "flow messages SCOPE [--append FILE]")?;
-            let scope = serde_json::from_slice(&fs::read(scope)?)?;
+            let (positional, [append, conversation]) =
+                parse_command_args(rest, ["--append", "--conversation"])?;
             let flow = Flow::open()?;
-            if let Some(file) = append {
-                flow.append_message(&scope, &serde_json::from_slice(&fs::read(file)?)?)?;
+            let append = append
+                .map(|file| -> Result<flow::Message> {
+                    Ok(serde_json::from_slice(&fs::read(file)?)?)
+                })
+                .transpose()?;
+            // A scope stands for its latest conversation.
+            let id = if let Some(id) = conversation {
+                let [] = exact(positional, "flow messages --conversation ID [--append FILE]")?;
+                Some(flow.conversation(run_id(id)?)?.id)
+            } else {
+                let [scope] = exact(positional, "flow messages SCOPE [--append FILE]")?;
+                let scope = serde_json::from_slice(&fs::read(scope)?)?;
+                match append {
+                    Some(_) => Some(flow.latest_or_create(&scope)?),
+                    None => flow.latest_conversation(&scope)?,
+                }
+            };
+            if let (Some(id), Some(message)) = (id, &append) {
+                flow.append_message(id, message)?;
             }
-            let messages = flow.messages(&scope)?;
+            let messages = id.map_or_else(|| Ok(Vec::new()), |id| flow.messages(id))?;
             Ok(Output::new(
                 json!({"messages":messages}),
                 serde_json::to_string_pretty(&messages)?,

@@ -6,10 +6,11 @@ Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标
 
 [原生入口](../src/main.rs) 启动 eframe。[App](../src/ui.rs) 装配工作台，`ui/design.rs` 管理 ONE_DARK、WARM_INK、内嵌字体及控件，`ui/chrome.rs` 管理自绘窗口。`ui/canvas.rs` 对依赖分层布局，实线表示产出依赖，虚线表示失败回边。缩放范围 0.16 到 1.90，低于 0.90 切换概览，聚焦时突出关联路径。
 
-- [工作区](../src/ui/workspace.rs) 管理项目、工作流、运行与所选节点，[模型选择器](../src/ui/models.rs) 按订阅提供方加载可选模型。左栏显示待办、流程和历史，右栏提供对话、Loop 过程、定义与产出。
+- [工作区](../src/ui/workspace.rs) 管理项目、工作流、运行与提案预览，[模型选择器](../src/ui/models.rs) 按订阅提供方加载可选模型。
+- [左栏](../src/ui/sidebar.rs) 按工程列出对话和待办，中间是[当前对话](../src/ui/chat.rs)，[右侧面板](../src/ui/panel.rs) 有工作流、运行记录、共享节点三个页签，节点详情（Loop 过程、定义与产出）在工作流页签内。面板的打开、占满、页签和宽度存 `%LOCALAPPDATA%\Weft\ui-layout.json`。当前对话只由左栏、新对话、「就此节点对话」和打开工程改变，选节点或切换工作流不影响它。
 - [后台任务](../src/flow/background.rs) 启动同目录下的 `weft-cli`，通过临时文件句柄传递输入和记录执行结果。关闭窗口不终止运行。CLI 持有执行锁并控制模型与命令的进程树。
 - [CLI 入口](../src/bin/weft-cli.rs) 处理全局选项、版本、认证和窗口命令。[flow 子命令](../src/bin/weft-cli/flow.rs) 调用同一套业务方法并输出文本或 JSON。运行结束时用退出码 3 表示等待，具体原因见 `flow todo`。
-- [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\Weft\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。
+- [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\Weft\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。`view` 返回面板状态 `panel`（closed / docked / max）、页签 `tab` 和当前对话号 `conversation`；`focus` 和 `fit` 会先打开面板的工作流页签。
 
 ## 定义与调度
 
@@ -61,7 +62,8 @@ flowchart LR
 | `runs`、`steps` | 运行、节点尝试、状态、用量和活动 |
 | `inputs`、`outputs` | 输入来源与产出文件路径 |
 | `step_events` | 每步按序记录文本增量、思考摘要、工具活动和错误 |
-| `messages`、`chat_proposals` | 分会话保存历史及经过引擎校验的提案标识 |
+| `conversations` | 对话的范围、标题、模型、强度、更新时间和删除标记 |
+| `messages`、`chat_proposals` | 按对话（`messages.conversation`）保存历史及经过引擎校验的提案标识 |
 | `run_definitions`、`superseded` | 仅本次生效的定义和被重跑替代的步骤 |
 
 工作区轮询 SQLite `data_version`，按步骤序号增量加载事件。[时间线](../src/ui/timeline.rs) 合并连续片段。`flow show RUN NODE --events` 可独立检查同一批事件。
@@ -70,7 +72,9 @@ flowchart LR
 
 ## 对话与提案
 
-[对话面板](../src/ui/chat.rs) 与 [对话业务层](../src/flow/chat.rs) 通过项目、工作流、运行号和节点 ID 区分会话。模型只能列目录、读仓库文件、回复或提出变更。节点对话附带定义、上游材料和最近结果，建图对话附带项目顶层结构。
+[对话存储](../src/flow/conversation.rs) 中每个对话有自己的编号和范围（建图，或工作流、运行号加节点 ID），同一范围可以有多个。打开旧库时，没有归属的消息按范围并入对话。删除只写标记：对话不再能读取、发送或应用提案，行仍保留。没有存模型或强度的对话跟随节点，建图对话用默认模型。
+
+[对话业务层](../src/flow/chat.rs) 回复期间持有 `chats/<id>.lock` 文件锁，同一对话一次只回复一条，不同对话可同时回复。桌面端每条回复起一个 `weft-cli flow conversation send` 子进程。模型只能列目录、读仓库文件、回复或提出变更。节点对话附带定义、上游材料和最近结果，建图对话附带项目顶层结构。
 
 - `propose_node` 只允许变更选定节点的受支持字段。界面展示差异和下游影响。应用时复查范围、版本及步骤状态，过期或忽略的提案不能执行。
 - `propose_workflow` 提交完整定义和正文，经校验后用于画布预览。确认后才新建目录，已有同名工作流不会被覆盖。
@@ -84,4 +88,4 @@ flowchart LR
 - **模拟**（`_simulated_`）：真实 CLI、空的隔离登录目录，模型请求指向本机假服务，验证限流、登录过期的识别，以及 Codex 只读沙箱拒绝 `apply_patch`。假服务同时充当代理并记录请求，断言没有外连。
 - **未登录**（`_not_logged_in`）：真实 CLI 加空目录，验证提示 `auth login`，不等于登录过期。
 
-桌面测试覆盖双主题、画布布局、工作区刷新、审批和对话预览。真实 OAuth 请求另行验证，使用 `flow show` 检查节点状态、事件和产出，使用 Git 审阅运行分支。
+桌面测试覆盖双主题、画布布局、工作区刷新、审批、对话预览、多对话和面板布局；点击与键盘操作通过[事件注入](../src/ui/probe.rs)走通，不操作真实鼠标。真实 OAuth 请求另行验证，使用 `flow show` 检查节点状态、事件和产出，使用 Git 审阅运行分支。

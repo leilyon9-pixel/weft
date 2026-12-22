@@ -12,9 +12,10 @@ use std::{
 pub enum Action {
     Start(PathBuf, String),
     Chat {
-        scope: super::Conversation,
-        model: String,
-        effort: String,
+        conversation: i64,
+        /// Left out, both follow what the conversation or its node has.
+        model: Option<String>,
+        effort: Option<String>,
         text: String,
     },
     ApplyRerun(i64),
@@ -61,33 +62,20 @@ impl Job {
         };
         match action {
             Action::Chat {
-                scope,
+                conversation,
                 model,
                 effort,
                 text,
             } => {
-                match scope {
-                    super::Conversation::Architect { .. } => {
-                        cmd.arg("architect");
-                    }
-                    super::Conversation::Node {
-                        workflow,
-                        run_id,
-                        node_id,
-                        ..
-                    } => {
-                        cmd.arg("chat").arg(workflow).arg(node_id);
-                        if let Some(run) = run_id {
-                            cmd.arg("--run").arg(run.to_string());
-                        }
-                    }
+                cmd.args(["conversation", "send"])
+                    .arg(conversation.to_string());
+                if let Some(model) = model {
+                    cmd.arg("--model").arg(model);
                 }
-                cmd.arg("--model")
-                    .arg(model)
-                    .arg("--effort")
-                    .arg(effort)
-                    .args(["--message", "-"])
-                    .stdin(input(text)?);
+                if let Some(level) = effort {
+                    cmd.arg("--effort").arg(level);
+                }
+                cmd.args(["--message", "-"]).stdin(input(text)?);
             }
             Action::ApplyRerun(message) => {
                 cmd.arg("apply").arg(message.to_string()).arg("rerun");

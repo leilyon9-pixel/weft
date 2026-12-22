@@ -47,6 +47,8 @@ macro_rules! text_enum {
         }
     };
 }
+pub(super) use text_enum;
+
 text_enum!(RunStatus {
     Running = "运行中",
     Waiting = "等待",
@@ -163,86 +165,31 @@ pub struct StepEvent {
     pub created: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "scope", rename_all = "lowercase", deny_unknown_fields)]
-pub enum Conversation {
-    Architect {
-        project: PathBuf,
-    },
-    Node {
-        project: PathBuf,
-        workflow: PathBuf,
-        run_id: Option<i64>,
-        node_id: String,
-    },
+fn lock_file(path: &Path) -> Result<File> {
+    Ok(File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?)
 }
 
-text_enum!(Speaker { User="user", Assistant="assistant" });
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Message {
-    pub role: Speaker,
-    pub content: String,
-    pub proposal_json: Option<Value>,
-}
-
-#[derive(Serialize)]
-pub struct SavedMessage {
-    pub id: i64,
-    #[serde(flatten)]
-    pub message: Message,
-    pub created: String,
-}
-
-struct ConversationKey<'a> {
-    scope: &'static str,
-    project: String,
-    workflow: Option<String>,
-    run_id: Option<i64>,
-    node_id: Option<&'a str>,
-}
-
-impl Conversation {
-    fn key(&self) -> Result<ConversationKey<'_>> {
-        let absolute = |path: &PathBuf| -> Result<String> {
-            anyhow::ensure!(!path.as_os_str().is_empty(), "对话路径不能为空");
-            Ok(std::path::absolute(path)?
-                .to_str()
-                .context("对话路径编码错误")?
-                .to_owned())
-        };
-        Ok(match self {
-            Self::Architect { project } => ConversationKey {
-                scope: "architect",
-                project: absolute(project)?,
-                workflow: None,
-                run_id: None,
-                node_id: None,
-            },
-            Self::Node {
-                project,
-                workflow,
-                run_id,
-                node_id,
-            } => {
-                anyhow::ensure!(!node_id.trim().is_empty(), "缺少节点 ID");
-                ConversationKey {
-                    scope: "node",
-                    project: absolute(project)?,
-                    workflow: Some(absolute(workflow)?),
-                    run_id: *run_id,
-                    node_id: Some(node_id),
-                }
-            }
-        })
+/// Locks `path`, waiting up to `wait` for whoever holds it.
+pub(super) fn acquire(path: &Path, wait: Duration, busy: &'static str) -> Result<File> {
+    let file = lock_file(path)?;
+    let deadline = Instant::now() + wait;
+    while FileExt::try_lock_exclusive(&file).is_err() {
+        if Instant::now() > deadline {
+            return Err(anyhow!(busy));
+        }
+        thread::sleep(Duration::from_millis(50));
     }
+    Ok(file)
 }
 
 pub struct Store {
-    db: Connection,
+    pub(super) db: Connection,
     file: PathBuf,
-    lock: PathBuf,
+    pub(super) lock: PathBuf,
 }
 
 const SCHEMA: &str = "
@@ -273,12 +220,6 @@ CREATE TABLE IF NOT EXISTS step_events(
   id INTEGER PRIMARY KEY, step INTEGER NOT NULL REFERENCES steps(id), seq INTEGER NOT NULL,
   kind TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now','localtime')),
   UNIQUE(step,seq));
-CREATE TABLE IF NOT EXISTS messages(
-  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, workflow TEXT,
-  run_id INTEGER REFERENCES runs(id), node_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL,
-  proposal_json TEXT, created TEXT NOT NULL DEFAULT (datetime('now','localtime')));
-CREATE INDEX IF NOT EXISTS conversation ON messages(scope,project,workflow,run_id,node_id,id);
-CREATE TABLE IF NOT EXISTS chat_proposals(message INTEGER PRIMARY KEY REFERENCES messages(id));
 CREATE TABLE IF NOT EXISTS run_definitions(run INTEGER PRIMARY KEY REFERENCES runs(id),view_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS superseded(step INTEGER PRIMARY KEY REFERENCES steps(id));
 ";
@@ -296,6 +237,7 @@ impl Store {
             file,
             lock: home.join("flow.lock"),
         };
+        store.open_conversations()?;
         store.recover()?;
         Ok(store)
     }
@@ -333,138 +275,6 @@ impl Store {
         )
     }
 
-    pub fn append_message(&self, conversation: &Conversation, message: &Message) -> Result<i64> {
-        let key = conversation.key()?;
-        self.db.execute(
-            "INSERT INTO messages(scope,project,workflow,run_id,node_id,role,content,proposal_json)
-            VALUES(?,?,?,?,?,?,?,?)",
-            params![
-                key.scope,
-                key.project,
-                key.workflow,
-                key.run_id,
-                key.node_id,
-                message.role,
-                message.content,
-                message.proposal_json.as_ref().map(Value::to_string)
-            ],
-        )?;
-        Ok(self.db.last_insert_rowid())
-    }
-
-    pub fn messages(&self, conversation: &Conversation) -> Result<Vec<SavedMessage>> {
-        let key = conversation.key()?;
-        self.query(
-            "SELECT * FROM messages WHERE scope=? AND project=? AND workflow IS ?
-             AND run_id IS ? AND node_id IS ? ORDER BY id",
-            params![
-                key.scope,
-                key.project,
-                key.workflow,
-                key.run_id,
-                key.node_id
-            ],
-            |r| {
-                Ok(SavedMessage {
-                    id: r.get("id")?,
-                    created: r.get("created")?,
-                    message: Message {
-                        role: r.get("role")?,
-                        content: r.get("content")?,
-                        proposal_json: r
-                            .get::<_, Option<String>>("proposal_json")?
-                            .map(decode)
-                            .transpose()?,
-                    },
-                })
-            },
-        )
-    }
-
-    pub fn save_turn(
-        &self,
-        scope: &Conversation,
-        user: &str,
-        assistant: &Message,
-        previous: Option<i64>,
-    ) -> Result<i64> {
-        let tx = self.db.unchecked_transaction()?;
-        self.append_message(
-            scope,
-            &Message {
-                role: Speaker::User,
-                content: user.into(),
-                proposal_json: None,
-            },
-        )?;
-        let rows = self.messages(scope)?;
-        anyhow::ensure!(
-            rows.iter().rev().nth(1).map(|m| m.id) == previous,
-            "会话已更新，请重新发送"
-        );
-        if assistant.proposal_json.is_some() {
-            for m in rows.iter().rev().filter(|m| {
-                m.message
-                    .proposal_json
-                    .as_ref()
-                    .is_some_and(|p| p["status"] == "pending")
-            }) {
-                self.resolve(m.id, "superseded")?;
-            }
-        }
-        let id = self.append_message(scope, assistant)?;
-        if assistant.proposal_json.is_some() {
-            tx.execute("INSERT INTO chat_proposals(message) VALUES(?)", [id])?;
-        }
-        tx.commit()?;
-        Ok(id)
-    }
-
-    /// Only validated assistant turns qualify. The generic history importer
-    /// cannot create executable proposals.
-    pub fn proposal(&self, id: i64) -> Result<(Conversation, Value)> {
-        self.db
-            .query_row(
-                "SELECT m.* FROM messages m JOIN chat_proposals p ON p.message=m.id WHERE m.id=?",
-                [id],
-                |r| {
-                    let project = PathBuf::from(r.get::<_, String>("project")?);
-                    let workflow = r.get::<_, Option<String>>("workflow")?.map(PathBuf::from);
-                    let scope = if r.get::<_, String>("scope")? == "architect" {
-                        Conversation::Architect { project }
-                    } else {
-                        Conversation::Node {
-                            project,
-                            workflow: workflow.unwrap_or_default(),
-                            run_id: r.get("run_id")?,
-                            node_id: r.get("node_id")?,
-                        }
-                    };
-                    Ok((scope, decode(r.get("proposal_json")?)?))
-                },
-            )
-            .optional()?
-            .context("找不到已验证的提案")
-    }
-
-    pub fn publish_proposal<T>(&self, id: i64, save: impl FnOnce() -> Result<T>) -> Result<T> {
-        let tx = self.db.unchecked_transaction()?;
-        self.resolve(id, "applied")?;
-        let value = save()?;
-        tx.commit()?;
-        Ok(value)
-    }
-
-    pub fn resolve(&self, id: i64, status: &str) -> Result<()> {
-        let changed = self.db.execute(
-            "UPDATE messages SET proposal_json=json_set(proposal_json,'$.status',?)
-            WHERE id=? AND json_extract(proposal_json,'$.status')='pending'",
-            params![status, id],
-        )?;
-        anyhow::ensure!(changed == 1, "提案已处理或已被替换");
-        Ok(())
-    }
-
     pub fn run_definition(&self, run: i64) -> Result<Option<super::WorkflowView>> {
         Ok(self
             .db
@@ -476,32 +286,20 @@ impl Store {
             .optional()?)
     }
 
-    fn lock_file(&self) -> Result<File> {
-        Ok(File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&self.lock)?)
-    }
-
     /// Held by the process that executes a run, for as long as it does.
     pub fn lock(&self) -> Result<File> {
-        let file = self.lock_file()?;
         // Another command may hold it for a moment while it checks for
         // abandoned runs.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while FileExt::try_lock_exclusive(&file).is_err() {
-            if Instant::now() > deadline {
-                return Err(anyhow!("另一个运行正在执行，等它结束或先停止它"));
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        Ok(file)
+        acquire(
+            &self.lock,
+            Duration::from_secs(2),
+            "另一个运行正在执行，等它结束或先停止它",
+        )
     }
 
     /// A run marked as running while nobody holds the lock was cut off.
     pub(super) fn recover(&self) -> Result<()> {
-        let file = self.lock_file()?;
+        let file = lock_file(&self.lock)?;
         if FileExt::try_lock_exclusive(&file).is_err() {
             return Ok(());
         }
@@ -784,7 +582,7 @@ impl Store {
         )
     }
 
-    fn query<T>(
+    pub(super) fn query<T>(
         &self,
         sql: &str,
         params: impl rusqlite::Params,
@@ -796,7 +594,7 @@ impl Store {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(text: String) -> rusqlite::Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(text: String) -> rusqlite::Result<T> {
     serde_json::from_str(&text).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })

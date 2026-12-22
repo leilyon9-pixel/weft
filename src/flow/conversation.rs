@@ -1,0 +1,543 @@
+//! Conversations and their messages: identity, storage, and the upgrade from
+//! histories that were keyed by their scope alone.
+//!
+//! The schema only ever grows, so an older Weft still reads and writes the same
+//! file. What it writes has no conversation and is adopted on the next open.
+
+use super::store::{Store, acquire, decode, text_enum};
+use crate::view_control::lock_is_held;
+use anyhow::{Context, Result, ensure};
+use rusqlite::{
+    OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params,
+    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
+};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    path::PathBuf,
+    time::Duration,
+};
+
+/// What a conversation is about. It never changes once the conversation exists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Scope {
+    Architect {
+        project: PathBuf,
+    },
+    Node {
+        project: PathBuf,
+        workflow: PathBuf,
+        run_id: Option<i64>,
+        node_id: String,
+    },
+}
+
+impl Scope {
+    pub fn project(&self) -> &PathBuf {
+        match self {
+            Self::Architect { project } | Self::Node { project, .. } => project,
+        }
+    }
+
+    /// The values stored for this scope.
+    fn key(&self) -> Result<Key> {
+        let absolute = |path: &PathBuf| -> Result<String> {
+            ensure!(!path.as_os_str().is_empty(), "对话路径不能为空");
+            Ok(std::path::absolute(path)?
+                .to_str()
+                .context("对话路径编码错误")?
+                .to_owned())
+        };
+        Ok(match self {
+            Self::Architect { project } => Key {
+                scope: "architect".into(),
+                project: absolute(project)?,
+                workflow: None,
+                run_id: None,
+                node_id: None,
+            },
+            Self::Node {
+                project,
+                workflow,
+                run_id,
+                node_id,
+            } => {
+                ensure!(!node_id.trim().is_empty(), "缺少节点 ID");
+                Key {
+                    scope: "node".into(),
+                    project: absolute(project)?,
+                    workflow: Some(absolute(workflow)?),
+                    run_id: *run_id,
+                    node_id: Some(node_id.clone()),
+                }
+            }
+        })
+    }
+}
+
+/// The five scope columns, as both tables hold them.
+struct Key {
+    scope: String,
+    project: String,
+    workflow: Option<String>,
+    run_id: Option<i64>,
+    node_id: Option<String>,
+}
+
+impl Key {
+    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            scope: r.get("scope")?,
+            project: r.get("project")?,
+            workflow: r.get("workflow")?,
+            run_id: r.get("run_id")?,
+            node_id: r.get("node_id")?,
+        })
+    }
+
+    fn params(&self) -> [&dyn ToSql; 5] {
+        [
+            &self.scope,
+            &self.project,
+            &self.workflow,
+            &self.run_id,
+            &self.node_id,
+        ]
+    }
+
+    fn into_scope(self) -> Scope {
+        let project = PathBuf::from(self.project);
+        if self.scope == "architect" {
+            Scope::Architect { project }
+        } else {
+            Scope::Node {
+                project,
+                workflow: self.workflow.unwrap_or_default().into(),
+                run_id: self.run_id,
+                node_id: self.node_id.unwrap_or_default(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Conversation {
+    pub id: i64,
+    #[serde(flatten)]
+    pub scope: Scope,
+    pub title: String,
+    /// Empty until the user picks one, which means following the default.
+    pub model: String,
+    /// Likewise.
+    pub effort: String,
+    pub updated: String,
+    pub age_seconds: u64,
+    /// A reply is being written, by this process or another.
+    pub busy: bool,
+}
+
+text_enum!(Speaker { User="user", Assistant="assistant" });
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    pub role: Speaker,
+    pub content: String,
+    pub proposal_json: Option<Value>,
+}
+
+#[derive(Serialize)]
+pub struct SavedMessage {
+    pub id: i64,
+    #[serde(flatten)]
+    pub message: Message,
+    pub created: String,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, workflow TEXT,
+  run_id INTEGER REFERENCES runs(id), node_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL,
+  proposal_json TEXT, created TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE TABLE IF NOT EXISTS chat_proposals(message INTEGER PRIMARY KEY REFERENCES messages(id));
+CREATE TABLE IF NOT EXISTS conversations(
+  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, workflow TEXT,
+  run_id INTEGER REFERENCES runs(id), node_id TEXT,
+  title TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '',
+  created TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now','localtime')),
+  deleted TEXT);
+";
+
+/// Matches the five scope columns, bound in the order of `Key::params`.
+const SAME_SCOPE: &str =
+    "scope=?1 AND project=?2 AND workflow IS ?3 AND run_id IS ?4 AND node_id IS ?5";
+
+const LIVE: &str =
+    "SELECT *, max(0, unixepoch('now','localtime') - unixepoch(updated)) AS age_seconds
+    FROM conversations WHERE deleted IS NULL";
+
+const TITLE_CHARS: usize = 40;
+
+impl Store {
+    pub(super) fn open_conversations(&self) -> Result<()> {
+        self.db.execute_batch(SCHEMA)?;
+        // Look before writing: a running process must not have to give up
+        // its write lock just because another one opens the database.
+        if self.linked()? && !self.has_orphans()? {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        // Another process may have done it while this one waited.
+        if !self.linked()? {
+            self.db.execute_batch(
+                "ALTER TABLE messages ADD COLUMN conversation INTEGER REFERENCES conversations(id);
+                 CREATE INDEX IF NOT EXISTS message_conversation ON messages(conversation,id);",
+            )?;
+        }
+        self.adopt()?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn linked(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='conversation')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn has_orphans(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation IS NULL)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Gives messages without a conversation the latest one of their scope.
+    fn adopt(&self) -> Result<()> {
+        let keys = self.query(
+            "SELECT DISTINCT scope,project,workflow,run_id,node_id FROM messages
+             WHERE conversation IS NULL ORDER BY id",
+            [],
+            Key::from_row,
+        )?;
+        for key in keys {
+            let id = match self.latest_of(&key)? {
+                Some(id) => id,
+                None => {
+                    let id = self.insert_conversation(&key, "", "", "")?;
+                    let first: Option<String> = self
+                        .db
+                        .query_row(
+                            &format!(
+                                "SELECT content FROM messages WHERE {SAME_SCOPE}
+                                 AND conversation IS NULL AND role='user' ORDER BY id LIMIT 1"
+                            ),
+                            &key.params()[..],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(first) = first {
+                        self.entitle(id, &first)?;
+                    }
+                    // Its age is that of the history, not of this upgrade.
+                    self.db.execute(
+                        &format!(
+                            "UPDATE conversations SET (created,updated)=
+                             (SELECT min(created),max(created) FROM messages
+                              WHERE {SAME_SCOPE} AND conversation IS NULL)
+                             WHERE id=?6"
+                        ),
+                        &[&key.params()[..], &[&id]].concat()[..],
+                    )?;
+                    id
+                }
+            };
+            self.db.execute(
+                &format!(
+                    "UPDATE conversations SET updated=max(updated,
+                     (SELECT coalesce(max(created),'') FROM messages
+                      WHERE {SAME_SCOPE} AND conversation IS NULL))
+                     WHERE id=?6"
+                ),
+                &[&key.params()[..], &[&id]].concat()[..],
+            )?;
+            self.db.execute(
+                &format!(
+                    "UPDATE messages SET conversation=?6 WHERE {SAME_SCOPE} AND conversation IS NULL"
+                ),
+                &[&key.params()[..], &[&id]].concat()[..],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn insert_conversation(
+        &self,
+        key: &Key,
+        title: &str,
+        model: &str,
+        effort: &str,
+    ) -> Result<i64> {
+        self.db.execute(
+            "INSERT INTO conversations(scope,project,workflow,run_id,node_id,title,model,effort)
+             VALUES(?,?,?,?,?,?,?,?)",
+            &[&key.params()[..], &[&title, &model, &effort]].concat()[..],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn create_conversation(
+        &self,
+        scope: &Scope,
+        title: &str,
+        model: &str,
+        effort: &str,
+    ) -> Result<i64> {
+        self.insert_conversation(&scope.key()?, title.trim(), model, effort)
+    }
+
+    fn conversation_row(&self, r: &Row) -> rusqlite::Result<Conversation> {
+        let id = r.get("id")?;
+        Ok(Conversation {
+            id,
+            scope: Key::from_row(r)?.into_scope(),
+            title: r.get("title")?,
+            model: r.get("model")?,
+            effort: r.get("effort")?,
+            updated: r.get("updated")?,
+            age_seconds: r.get("age_seconds")?,
+            busy: lock_is_held(&self.turn_lock(id)).unwrap_or(false),
+        })
+    }
+
+    pub fn conversation(&self, id: i64) -> Result<Conversation> {
+        self.db
+            .query_row(&format!("{LIVE} AND id=?"), [id], |r| {
+                self.conversation_row(r)
+            })
+            .optional()?
+            .with_context(|| format!("没有对话 #{id}"))
+    }
+
+    /// Most recently used first, for one project or all of them.
+    pub fn conversations(&self, project: Option<&std::path::Path>) -> Result<Vec<Conversation>> {
+        let project = project
+            .map(|path| {
+                Scope::Architect {
+                    project: path.into(),
+                }
+                .key()
+            })
+            .transpose()?
+            .map(|key| key.project);
+        self.query(
+            &format!("{LIVE} AND (?1 IS NULL OR project=?1) ORDER BY updated DESC, id DESC"),
+            [project],
+            |r| self.conversation_row(r),
+        )
+    }
+
+    fn latest_of(&self, key: &Key) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row(
+                &format!(
+                    "SELECT id FROM conversations WHERE deleted IS NULL AND {SAME_SCOPE}
+                     ORDER BY updated DESC, id DESC LIMIT 1"
+                ),
+                &key.params()[..],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The conversation the scope continues in when none is named.
+    pub fn latest_conversation(&self, scope: &Scope) -> Result<Option<i64>> {
+        self.latest_of(&scope.key()?)
+    }
+
+    fn update_conversation(&self, sql: &str, params: impl rusqlite::Params) -> Result<()> {
+        ensure!(self.db.execute(sql, params)? == 1, "没有这个对话");
+        Ok(())
+    }
+
+    pub fn rename_conversation(&self, id: i64, title: &str) -> Result<()> {
+        ensure!(!title.trim().is_empty(), "对话标题不能为空");
+        self.update_conversation(
+            "UPDATE conversations SET title=? WHERE id=? AND deleted IS NULL",
+            params![title.trim(), id],
+        )
+    }
+
+    /// Names an untitled conversation after its first message.
+    pub fn entitle(&self, id: i64, text: &str) -> Result<()> {
+        let line = text.trim().lines().next().unwrap_or_default();
+        let title: String = line.chars().take(TITLE_CHARS).collect();
+        self.db.execute(
+            "UPDATE conversations SET title=? WHERE id=? AND title=''",
+            params![title, id],
+        )?;
+        Ok(())
+    }
+
+    /// Removes it from every list. The rows stay: message numbers are what
+    /// `flow apply` names, and SQLite would hand a deleted one out again.
+    pub fn delete_conversation(&self, id: i64) -> Result<()> {
+        self.update_conversation(
+            "UPDATE conversations SET deleted=datetime('now','localtime')
+             WHERE id=? AND deleted IS NULL",
+            [id],
+        )
+    }
+
+    fn turn_lock(&self, id: i64) -> PathBuf {
+        self.lock.with_file_name("chats").join(format!("{id}.lock"))
+    }
+
+    /// Held while a reply is written, so a conversation takes one at a time.
+    pub fn reserve_turn(&self, id: i64) -> Result<File> {
+        let path = self.turn_lock(id);
+        fs::create_dir_all(path.parent().context("无对话锁目录")?)?;
+        // Someone listing conversations holds it for a moment.
+        acquire(&path, Duration::from_millis(500), "这个对话正在回复")
+    }
+
+    pub fn append_message(&self, conversation: i64, message: &Message) -> Result<i64> {
+        let added = self.db.execute(
+            "INSERT INTO messages(conversation,scope,project,workflow,run_id,node_id,role,content,proposal_json)
+             SELECT id,scope,project,workflow,run_id,node_id,?,?,? FROM conversations
+             WHERE id=? AND deleted IS NULL",
+            params![
+                message.role,
+                message.content,
+                message.proposal_json.as_ref().map(Value::to_string),
+                conversation
+            ],
+        )?;
+        ensure!(added == 1, "没有对话 #{conversation}");
+        let id = self.db.last_insert_rowid();
+        if message.role == Speaker::User {
+            self.entitle(conversation, &message.content)?;
+        }
+        self.db.execute(
+            "UPDATE conversations SET updated=strftime('%Y-%m-%d %H:%M:%f','now','localtime')
+             WHERE id=?",
+            [conversation],
+        )?;
+        Ok(id)
+    }
+
+    pub fn messages(&self, conversation: i64) -> Result<Vec<SavedMessage>> {
+        self.query(
+            "SELECT * FROM messages WHERE conversation=? ORDER BY id",
+            [conversation],
+            |r| {
+                Ok(SavedMessage {
+                    id: r.get("id")?,
+                    created: r.get("created")?,
+                    message: Message {
+                        role: r.get("role")?,
+                        content: r.get("content")?,
+                        proposal_json: r
+                            .get::<_, Option<String>>("proposal_json")?
+                            .map(decode)
+                            .transpose()?,
+                    },
+                })
+            },
+        )
+    }
+
+    /// Saves a question, its answer and the choice it was answered with.
+    pub fn save_turn(
+        &self,
+        conversation: i64,
+        user: &str,
+        assistant: &Message,
+        previous: Option<i64>,
+        (model, effort): (&str, &str),
+    ) -> Result<i64> {
+        let tx = self.db.unchecked_transaction()?;
+        self.append_message(
+            conversation,
+            &Message {
+                role: Speaker::User,
+                content: user.into(),
+                proposal_json: None,
+            },
+        )?;
+        let rows = self.messages(conversation)?;
+        ensure!(
+            rows.iter().rev().nth(1).map(|m| m.id) == previous,
+            "会话已更新，请重新发送"
+        );
+        if assistant.proposal_json.is_some() {
+            for m in rows.iter().rev().filter(|m| {
+                m.message
+                    .proposal_json
+                    .as_ref()
+                    .is_some_and(|p| p["status"] == "pending")
+            }) {
+                self.resolve(m.id, "superseded")?;
+            }
+        }
+        let id = self.append_message(conversation, assistant)?;
+        if assistant.proposal_json.is_some() {
+            tx.execute("INSERT INTO chat_proposals(message) VALUES(?)", [id])?;
+        }
+        tx.execute(
+            "UPDATE conversations SET model=?, effort=? WHERE id=?",
+            params![model, effort, conversation],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Only validated assistant turns qualify. The generic history importer
+    /// cannot create executable proposals.
+    pub fn proposal(&self, id: i64) -> Result<(Scope, Value)> {
+        let (key, proposal, deleted) = self
+            .db
+            .query_row(
+                "SELECT c.*, m.proposal_json, c.deleted IS NOT NULL AS gone FROM messages m
+                 JOIN chat_proposals p ON p.message=m.id
+                 JOIN conversations c ON c.id=m.conversation WHERE m.id=?",
+                [id],
+                |r| {
+                    Ok((
+                        Key::from_row(r)?,
+                        decode(r.get("proposal_json")?)?,
+                        r.get::<_, bool>("gone")?,
+                    ))
+                },
+            )
+            .optional()?
+            .context("找不到已验证的提案")?;
+        ensure!(!deleted, "提案所在的对话已删除");
+        Ok((key.into_scope(), proposal))
+    }
+
+    pub fn publish_proposal<T>(&self, id: i64, save: impl FnOnce() -> Result<T>) -> Result<T> {
+        let tx = self.db.unchecked_transaction()?;
+        self.resolve(id, "applied")?;
+        let value = save()?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub fn resolve(&self, id: i64, status: &str) -> Result<()> {
+        let changed = self.db.execute(
+            "UPDATE messages SET proposal_json=json_set(proposal_json,'$.status',?)
+            WHERE id=? AND json_extract(proposal_json,'$.status')='pending'",
+            params![status, id],
+        )?;
+        ensure!(changed == 1, "提案已处理或已被替换");
+        Ok(())
+    }
+}

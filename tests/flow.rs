@@ -1532,9 +1532,128 @@ fn invalid_stale_and_unconfirmed_changes_cannot_modify_sources() -> Result<()> {
 }
 
 #[test]
+fn conversations_are_managed_apart_and_old_commands_continue_the_latest() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    let reply = |text: &str| Reply::Call("reply", json!({ "text": text }));
+    lab.script([
+        reply("一"),
+        reply("二"),
+        reply("三"),
+        Reply::Call("propose_node", json!({"summary":"改说明","body":"新说明"})),
+    ]);
+    let run = |args: &[&str]| lab.project_flow(args, 0);
+    let list = || -> Result<Vec<Value>> {
+        Ok(run(&["conversations"])?["conversations"]
+            .as_array()
+            .context("conversations")?
+            .clone())
+    };
+
+    let first = run(&["architect", "--model", "local/scripted", "--message", "甲\n第二行"])?;
+    let one = first["conversation"].to_string();
+    // The saved model carries the old command on.
+    assert_eq!(run(&["architect", "--message", "乙"])?["conversation"], first["conversation"]);
+    assert_eq!(list()?[0]["title"], "甲");
+    assert_eq!(list()?[0]["model"], "local/scripted");
+    assert_eq!(list()?[0]["effort"], "");
+
+    let second = run(&["conversation", "new", "--title", "另一个"])?;
+    let two = second["id"].to_string();
+    assert_eq!(list()?[0]["id"], second["id"]);
+    let missing = lab.project_flow(&["architect", "--message", "丙"], 1)?;
+    assert!(missing["error"].as_str().unwrap().contains("缺少 --model"));
+    let sent = run(&["conversation", "send", &two, "--model", "local/scripted", "--effort", "high", "--message", "丙"])?;
+    assert_eq!(sent["content"], "三");
+    assert_eq!(run(&["messages", "--conversation", &one])?["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(run(&["messages", "--conversation", &two])?["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(list()?[0]["effort"], "high");
+    assert_eq!(run(&["conversation", "rename", &two, "新名字"])?["title"], "新名字");
+
+    // A node conversation is bound to its node, and a proposal dies with it.
+    let node = run(&["conversation", "new", "workflow", "implement"])?;
+    assert_eq!(node["scope"], "node");
+    lab.project_flow(&["conversation", "new", "workflow", "missing"], 1)?;
+    lab.project_flow(&["conversation", "new", "workflow", "implement", "--run", "7"], 1)?;
+    let node_id = node["id"].to_string();
+    let draft = run(&["conversation", "send", &node_id, "--model", "local/scripted", "--message", "改"])?;
+    run(&["conversation", "delete", &node_id])?;
+    let gone = lab.project_flow(&["apply", &draft["id"].to_string(), "workflow"], 1)?;
+    assert!(gone["error"].as_str().unwrap().contains("已删除"), "{gone}");
+    lab.project_flow(&["messages", "--conversation", &node_id], 1)?;
+    lab.project_flow(&["conversation", "send", &node_id, "--message", "问"], 1)?;
+    lab.project_flow(&["conversation", "delete", &node_id], 1)?;
+    assert_eq!(fs::read_to_string(lab.path("workflow/nodes/implement.md"))?, "按需求做");
+    assert_eq!(list()?.len(), 2);
+    let text = lab.text(&["conversations", "--all"])?;
+    assert!(text.contains("新名字") && text.contains("建图"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn conversations_reply_side_by_side_and_each_takes_one_turn() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    // Holds every reply until the test releases it.
+    write(
+        &lab.path("agy.mjs"),
+        r#"
+        import {existsSync, readFileSync, writeFileSync} from "node:fs";
+        const args=process.argv.slice(2);
+        if(args[0]==="--version") console.log("1.5.32");
+        else if(args[0]==="login") console.log("Signed in as fake (Google OAuth).");
+        else if(args[0]!=="conversations") {
+            const input=JSON.parse(readFileSync(0,"utf8")).message.content;
+            const who=input.includes("问题甲") ? "a" : "b";
+            writeFileSync(new URL(`./asked-${who}`, import.meta.url), "");
+            while(!existsSync(new URL("./release", import.meta.url))) await new Promise(r=>setTimeout(r,30));
+            const reply={action:"reply",text:`回答${who}`,proposal_json:""};
+            console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:reply}}));
+        }
+    "#,
+    )?;
+    let db = weft::flow::Flow::open_in(lab.path("home"))?;
+    let scope = weft::flow::Scope::Architect {
+        project: lab.path("product"),
+    };
+    let new = || db.create_conversation(&scope, "", None, None);
+    let (a, b) = (new()?.id, new()?.id);
+    let send = |id: i64, text: &str| -> Result<Child> {
+        Ok(lab
+            .command_with(["--project", "product"], &["--json", "flow"])
+            .args(["conversation", "send", &id.to_string()])
+            .args(["--model", "google/gemini-offline", "--message", text])
+            .env("WEFT_AGY", lab.path("agy.mjs"))
+            .stdout(Stdio::piped())
+            .spawn()?)
+    };
+    let first = send(a, "问题甲")?;
+    let second = send(b, "问题乙")?;
+    let start = Instant::now();
+    while !(lab.path("asked-a").exists() && lab.path("asked-b").exists()) {
+        ensure!(start.elapsed() < Duration::from_secs(40), "两个对话没有同时进行");
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(db.conversations(None)?.iter().all(|c| c.busy));
+    let refused = send(a, "插话")?.wait_with_output()?;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("正在回复"));
+    assert!(db.delete_conversation(a).is_err());
+    write(&lab.path("release"), "")?;
+    for child in [first, second] {
+        assert!(child.wait_with_output()?.status.success());
+    }
+    for (id, answer) in [(a, "回答a"), (b, "回答b")] {
+        let messages = db.messages(id)?;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].message.content, answer);
+        assert!(!db.conversation(id)?.busy);
+    }
+    Ok(())
+}
+
+#[test]
 fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()> {
     use weft::flow::{
-        Conversation, Flow,
+        Flow, Scope,
         background::{Action, Job},
     };
     let lab = Lab::new(json!([implement()]))?;
@@ -1571,16 +1690,17 @@ fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()>
         .env("GOOGLE_API_KEY", "blocked")
         .env("GEMINI_API_KEY", "blocked");
     let project = lab.path("product");
-    let scope = Conversation::Architect {
+    let scope = Scope::Architect {
         project: project.clone(),
     };
+    let conversation = Flow::open_in(lab.path("home"))?.latest_or_create(&scope)?;
     let mut job = Job::spawn(
         cmd,
         &project,
         Action::Chat {
-            scope: scope.clone(),
-            model: "google/gemini-offline".into(),
-            effort: "medium".into(),
+            conversation,
+            model: Some("google/gemini-offline".into()),
+            effort: Some("medium".into()),
             text: "设计流程".into(),
         },
     )?;
@@ -1590,7 +1710,7 @@ fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()>
         thread::sleep(Duration::from_millis(80));
     }
     let db = Flow::open_in(lab.path("home"))?;
-    let history = db.messages(&scope)?;
+    let history = db.messages(conversation)?;
     assert_eq!(history.len(), 2);
     assert_eq!(history[1].message.content, "请说明审批要求");
     assert!(db.runs()?.is_empty());
@@ -1897,11 +2017,11 @@ fn readonly_node_isolation_blocks_other_node_prompts_and_canary_markers() -> Res
 
     // Store a canary marker in chat history to confirm it never enters execution.
     let db = weft::flow::Flow::open_in(lab.path("home"))?;
-    let scope = weft::flow::Conversation::Architect {
+    let scope = weft::flow::Scope::Architect {
         project: lab.path("product"),
     };
     db.append_message(
-        &scope,
+        db.latest_or_create(&scope)?,
         &weft::flow::Message {
             role: weft::flow::Speaker::User,
             content: "CANARY_CHAT_HISTORY_772".into(),

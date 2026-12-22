@@ -111,7 +111,11 @@ pub(super) const PANEL_HEADER: f32 = 32.;
 pub(super) const TITLE_HEIGHT: f32 = 38.;
 pub(super) const STATUS_HEIGHT: f32 = 24.;
 pub(super) const LEFT_WIDTH: f32 = 184.;
-pub(super) const RIGHT_WIDTH: f32 = 264.;
+/// The workflow panel as first shown, and the least it can be.
+pub(super) const PANEL_WIDTH: f32 = 460.;
+pub(super) const PANEL_MIN: f32 = 296.;
+/// The least the conversation, or the canvas beside a node, is given.
+pub(super) const CHAT_MIN: f32 = 360.;
 pub(super) const DOCK_WIDTH: f32 = 720.;
 
 fn theme_id() -> egui::Id {
@@ -508,6 +512,8 @@ pub(super) fn button(ui: &mut Ui, text: &str, kind: ButtonKind) -> Response {
 pub(super) enum Lead<'a> {
     Icon(&'a str),
     Status(&'a str),
+    /// A spinner: something is still being worked on.
+    Busy,
 }
 
 /// One-line navigation row with space reserved for a trailing label or shortcut.
@@ -544,6 +550,9 @@ pub(super) fn row(
     match lead {
         Lead::Icon(icon) => glyph(p, lead_center, icon, 16., t.fg, false),
         Lead::Status(status) => status_dot(p, lead_center, t, status, 3.5),
+        Lead::Busy => egui::Spinner::new()
+            .color(t.accent)
+            .paint_at(ui, Rect::from_center_size(lead_center, vec2(12., 12.))),
     }
     let mut right = rect.right() - 9.;
     for (i, key) in keys.iter().enumerate().rev() {
@@ -680,4 +689,77 @@ pub(super) fn kind_name(kind: weft::flow::Kind) -> &'static str {
         Kind::Command => "Command",
         Kind::Human => "Human",
     }
+}
+
+/// A framed button naming the current choice, which opens a menu.
+pub(super) fn dropdown(ui: &mut Ui, rect: Rect, id: &str, lead: &str, label: &str) -> Response {
+    let t = theme(ui.ctx());
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let p = ui.painter();
+    p.rect(
+        rect,
+        5,
+        if response.hovered() { t.hover } else { t.shell },
+        Stroke::new(1.0f32, t.groove),
+        egui::StrokeKind::Inside,
+    );
+    let middle = rect.center().y;
+    glyph(p, pos2(rect.left() + 16., middle), lead, 14., t.fg2, false);
+    line(
+        p,
+        pos2(rect.left() + 30., middle),
+        label,
+        FontId::proportional(12.),
+        t.fg2,
+        rect.width() - 56.,
+    );
+    let end = pos2(rect.right() - 16., middle);
+    glyph(p, end, icon::CARET_DOWN, 12., t.fg2, false);
+    focus_ring(ui, &response);
+    response
+}
+
+/// An underlined page switch with an optional count. Returns whether clicked.
+pub(super) fn tab_button(ui: &mut Ui, on: bool, name: &str, count: Option<usize>) -> bool {
+    let t = theme(ui.ctx());
+    let color = if on { t.strong } else { t.fg };
+    let p = ui.painter();
+    let label = p.layout_no_wrap(name.to_owned(), FontId::proportional(13.), color);
+    let badge = count
+        .filter(|&n| n > 0)
+        .map(|n| p.layout_no_wrap(n.to_string(), FontId::proportional(11.), t.fg));
+    let badge_width = badge.as_ref().map_or(0., |b| b.size().x + 12. + 6.);
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(label.size().x + badge_width + 12., PANEL_HEADER),
+        Sense::click(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, name)
+    });
+    focus_ring(ui, &response);
+    let p = ui.painter();
+    let text_left = rect.left() + 6.;
+    let width = label.size().x;
+    p.galley(
+        pos2(text_left, rect.center().y - label.size().y / 2.),
+        label,
+        color,
+    );
+    if let Some(badge) = badge {
+        let chip = Rect::from_min_size(
+            pos2(text_left + width + 6., rect.center().y - 8.),
+            vec2(badge.size().x + 12., 16.),
+        );
+        p.rect_filled(chip, 8, t.chip);
+        p.galley(chip.center() - badge.size() / 2., badge, t.fg);
+    }
+    if on {
+        p.rect_filled(
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.), rect.right_bottom()),
+            0,
+            t.accent,
+        );
+    }
+    response.clicked()
 }

@@ -27,11 +27,18 @@ const HELP: &str = "Weft 命令行
   flow list                        所有运行及状态、累计用量和费用
   flow show RUN [NODE] [--events]  节点状态、输入产出和按步骤排列的事件
   flow rerun RUN NODE              还原到节点开始前，从这里重跑
-  flow chat WORKFLOW NODE [--run RUN] --model PROVIDER/MODEL [--effort LEVEL] --message TEXT
-  flow architect --model PROVIDER/MODEL [--effort LEVEL] --message TEXT
-                                 只读对话，TEXT 为 - 时读取标准输入
+  flow chat WORKFLOW NODE [--run RUN] [--model PROVIDER/MODEL] [--effort LEVEL] --message TEXT
+  flow architect [--model PROVIDER/MODEL] [--effort LEVEL] --message TEXT
+                                 只读对话，接着最近一个，没有则新建；TEXT 为 - 时读取标准输入
+                                 对话里没有存过模型时须给 --model
                                  LEVEL 为推理强度，可选值随模型而定；省略时节点对话
-                                 跟随节点，建图对话用 medium
+                                 跟随节点，建图对话用 medium；给过的值随对话保存
+  flow conversations [--all]       当前工程（--all 为全部）的对话
+  flow conversation new [WORKFLOW NODE [--run RUN]] [--title T] [--model M] [--effort LEVEL]
+  flow conversation rename ID TITLE
+  flow conversation delete ID      从列表移除，内容仍留在本机运行库
+  flow conversation send ID [--model M] [--effort LEVEL] --message TEXT
+                                 在指定对话里发消息
   flow apply MESSAGE_ID workflow|rerun|ignore
                                  保存提案、仅本次应用并重跑或忽略
   flow workflows                   列出当前工程的工作流
@@ -52,7 +59,9 @@ const HELP: &str = "Weft 命令行
   flow try --case DIR [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL]
                                  在隔离目录单变量独立试跑节点，不修改原运行
   flow save FILE [--dir PATH]      保存 view 的 JSON，默认写入工程 workflows/<名称>
-  flow messages SCOPE [--append FILE]  按会话查询或追加消息，参数均为 JSON 文件
+  flow messages SCOPE [--append FILE]
+  flow messages --conversation ID [--append FILE]
+                                 查询或追加消息，SCOPE 指该范围最近的对话，参数均为 JSON 文件
   flow todo                        所有等你处理的事
   flow decide RUN pass|reject [--note TEXT] [--constraints TEXT] [--step ID]
                                  处理人工确认（通过时可附生效约束，打回时必填 --note）

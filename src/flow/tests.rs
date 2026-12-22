@@ -263,6 +263,109 @@ fn existing_db_upgrades_and_observers_see_incremental_changes() -> Result<()> {
     Ok(())
 }
 
+/// The message tables as v0.2 created and wrote them.
+const V02_MESSAGES: &str = "
+CREATE TABLE messages(
+  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, workflow TEXT,
+  run_id INTEGER REFERENCES runs(id), node_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL,
+  proposal_json TEXT, created TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE INDEX conversation ON messages(scope,project,workflow,run_id,node_id,id);
+CREATE TABLE chat_proposals(message INTEGER PRIMARY KEY REFERENCES messages(id));
+";
+const V02_INSERT: &str = "INSERT INTO messages(scope,project,workflow,run_id,node_id,role,content,proposal_json,created)
+    VALUES(?,?,?,?,?,?,?,?,?)";
+
+#[test]
+fn old_histories_become_conversations_and_later_old_writes_join_them() -> Result<()> {
+    use super::Scope;
+    use super::store::*;
+    let home = tempfile::tempdir()?;
+    let path = home.path();
+    let db = Store::open(path)?;
+    db.add_run(1, "old", path, path, "task", "base", "branch")?;
+    db.set_run(1, RunStatus::Done, None)?;
+    drop(db);
+    let old = rusqlite::Connection::open(path.join("flow.sqlite"))?;
+    old.execute_batch(&format!(
+        "DROP TABLE chat_proposals; DROP TABLE messages; DROP TABLE conversations; {V02_MESSAGES}"
+    ))?;
+    let (one, two) = (path.join("one"), path.join("two"));
+    let text = |p: &Path| std::path::absolute(p).unwrap().to_str().unwrap().to_owned();
+    let workflow = text(&one.join("flow"));
+    let proposal = json!({"kind":"propose_node","status":"pending","change":{}}).to_string();
+    let insert = |scope: &str, project: &Path, node: bool, run: Option<i64>, role: &str, content: &str, proposal: Option<&str>| {
+        old.execute(
+            V02_INSERT,
+            rusqlite::params![
+                scope,
+                text(project),
+                node.then_some(&workflow),
+                run,
+                node.then_some("a"),
+                role,
+                content,
+                proposal,
+                "2026-01-02 03:04:05",
+            ],
+        )
+    };
+    insert("architect", &one, false, None, "user", "建图问题\n细节", None)?;
+    insert("architect", &two, false, None, "user", "另一个工程", None)?;
+    insert("node", &one, true, None, "user", "节点问题", None)?;
+    insert("node", &one, true, Some(1), "user", "运行里的问题", None)?;
+    insert("architect", &one, false, None, "assistant", "建图回答", None)?;
+    insert("node", &one, true, None, "assistant", "节点提案", Some(&proposal))?;
+    let proposed = old.last_insert_rowid();
+    old.execute("INSERT INTO chat_proposals(message) VALUES(?)", [proposed])?;
+
+    let db = Store::open(path)?;
+    let contents = |id| -> Result<Vec<String>> {
+        Ok(db.messages(id)?.into_iter().map(|m| m.message.content).collect())
+    };
+    let architect = Scope::Architect { project: one.clone() };
+    let node = |run_id| Scope::Node {
+        project: one.clone(),
+        workflow: one.join("flow"),
+        run_id,
+        node_id: "a".into(),
+    };
+    let id = |scope: &Scope| -> Result<i64> { db.latest_conversation(scope)?.context("缺少对话") };
+    assert_eq!(db.conversations(None)?.len(), 4);
+    assert_eq!(db.conversations(Some(&one))?.len(), 3);
+    assert_eq!(db.conversations(Some(&two))?[0].title, "另一个工程");
+    assert_eq!(contents(id(&architect)?)?, ["建图问题\n细节", "建图回答"]);
+    assert_eq!(contents(id(&node(None))?)?, ["节点问题", "节点提案"]);
+    assert_eq!(contents(id(&node(Some(1)))?)?, ["运行里的问题"]);
+    let adopted = db.conversation(id(&architect)?)?;
+    assert_eq!((adopted.title.as_str(), adopted.updated.as_str()), ("建图问题", "2026-01-02 03:04:05"));
+    assert_eq!(adopted.scope, Scope::Architect { project: text(&one).into() });
+    assert_eq!(db.proposal(proposed)?.0, db.conversation(id(&node(None))?)?.scope);
+
+    // An old program still writes, into what it sees as one history per scope.
+    let newer = db.create_conversation(&architect, "新的", "", "")?;
+    insert("architect", &one, false, None, "user", "旧版又问", None)?;
+    insert("architect", &two, false, None, "assistant", "旧版又答", None)?;
+    drop(db);
+    let db = Store::open(path)?;
+    assert_eq!(db.conversations(None)?.len(), 5);
+    assert_eq!(db.messages(newer)?[0].message.content, "旧版又问");
+    assert_eq!(db.messages(adopted.id)?.len(), 2);
+    let other = db.conversations(Some(&two))?;
+    assert_eq!((other.len(), db.messages(other[0].id)?.len()), (1, 2));
+    drop(db);
+
+    // With nothing to adopt, opening takes no write lock. Holding the run
+    // lock keeps the unrelated recovery of cut-off runs out of the way.
+    let db = Store::open(path)?;
+    let _running = db.lock()?;
+    old.execute_batch("BEGIN IMMEDIATE")?;
+    let started = std::time::Instant::now();
+    Store::open(path)?;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    old.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
 #[test]
 fn concurrent_readers_never_mix_workflow_generations() -> Result<()> {
     let root = tempfile::tempdir()?;

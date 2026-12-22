@@ -477,7 +477,8 @@ impl App {
                 .load_workflow(dir.clone(), None)
                 .and_then(|_| self.choose_node(&node_id, false));
             if r.is_ok() {
-                self.tab = Tab::Definition;
+                self.layout.show(panel::PanelTab::Workflow);
+                self.page = panel::Detail::Definition;
                 self.trial.open = false;
                 if let Some(view) = &self.work.view
                     && let Ok(node) = view.workflow.node(&node_id)

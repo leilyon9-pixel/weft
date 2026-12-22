@@ -330,13 +330,13 @@ impl App {
             .map(|e| e.archived_versions.clone())
             .unwrap_or_default();
         self.editors.role_draft = Some(RoleDraft::from_role(&role, used_by, archived));
-        self.show_right = true;
+        self.layout.show(panel::PanelTab::Roles);
         Ok(())
     }
 
     pub(super) fn open_new_role_editor(&mut self) {
         self.editors.role_draft = Some(RoleDraft::blank());
-        self.show_right = true;
+        self.layout.show(panel::PanelTab::Roles);
     }
 
     pub(super) fn role_editor_panel(&mut self, ui: &mut Ui) {
@@ -582,6 +582,7 @@ impl App {
         }
         if let Some((path, node_id)) = jump_workflow {
             self.editors.role_draft = None;
+            self.layout.show(panel::PanelTab::Workflow);
             let res = self
                 .load_workflow(path, None)
                 .and_then(|_| self.choose_node(&node_id, true));
@@ -973,7 +974,8 @@ impl App {
                         .and_then(|_| self.load_workflow(dir, None))
                         .and_then(|_| self.choose_node(&id, true));
                     if r.is_ok() {
-                        self.tab = Tab::Definition;
+                        self.layout.show(panel::PanelTab::Workflow);
+                        self.page = panel::Detail::Definition;
                         self.status = format!("已添加节点 {id}");
                     }
                     self.report(r);
