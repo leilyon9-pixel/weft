@@ -195,6 +195,8 @@ fn job(t: &Theme, spans: &[Span], size: f32, strong: bool) -> LayoutJob {
         };
         if span.code {
             format.background = t.chip;
+            // Sits on the line of the text around it, not at the top of its row.
+            format.line_height = None;
         }
         if span.link.is_some() {
             format.underline = Stroke::new(1.0_f32, t.accent);
