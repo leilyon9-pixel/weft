@@ -51,6 +51,20 @@ impl Code<'_> {
         Ok(())
     }
 
+    /// The paths that differ between two trees.
+    pub fn changed(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let names = self.run(&[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            from,
+            to,
+        ])?;
+        Ok(names.lines().map(str::to_owned).collect())
+    }
+
     /// Writes everything changed since the run began, as of `tree`.
     pub fn changes(&self, tree: &str, file: &Path) -> Result<()> {
         let mut cmd = self.git(&["-c", "core.quotepath=false", "diff", "--no-ext-diff"]);

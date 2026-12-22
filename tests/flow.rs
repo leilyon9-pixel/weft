@@ -28,8 +28,6 @@ enum Reply {
     Refuse,
     /// An HTTP error: status line and body.
     Status(&'static str, Value),
-    /// A successful stream of exactly these events.
-    Events(Vec<Value>),
 }
 
 struct Lab {
@@ -103,7 +101,6 @@ impl Lab {
                 "commands": {
                     "has-hello": ["git","grep","--no-index","-q","hello","greeting.txt"],
                     "version": ["git","--version"],
-                    "peek": ["git","grep","--no-index","-q","CANARY_BODY","workflows/demo/nodes/other.md"],
                     // Synchronize with the child itself. A fixed timer could fire
                     // before a busy test host got to the stop/kill command.
                     "slow": ["node","-e", r#"
@@ -202,53 +199,6 @@ const START: [&str; 6] = [
     "requirement.md",
 ];
 
-/// What mock official CLIs import to drive Weft's real node-tools server the
-/// way Claude Code (`--mcp-config`) and Codex (`-c mcp_servers.weft.*`) do.
-const MCP_CLIENT: &str = r#"
-import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { createInterface } from "node:readline";
-export async function weftTools(args) {
-    let command, serverArgs;
-    const config = args.indexOf("--mcp-config");
-    if (config >= 0) {
-        ({ command, args: serverArgs } = JSON.parse(readFileSync(args[config + 1], "utf8")).mcpServers.weft);
-    } else {
-        const get = (key) => {
-            const prefix = `mcp_servers.weft.${key}=`;
-            const found = args.find((arg) => arg.startsWith(prefix));
-            return found && JSON.parse(found.slice(prefix.length));
-        };
-        command = get("command");
-        serverArgs = get("args");
-    }
-    if (!command) return null;
-    const child = spawn(command, serverArgs, { stdio: ["pipe", "pipe", "inherit"] });
-    const pending = new Map();
-    let next = 1;
-    createInterface({ input: child.stdout }).on("line", (line) => {
-        const message = JSON.parse(line);
-        pending.get(message.id)?.(message);
-        pending.delete(message.id);
-    });
-    const request = (method, params) => new Promise((resolve) => {
-        const id = next++;
-        pending.set(id, resolve);
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
-    await request("initialize", { protocolVersion: "2025-06-18" });
-    const tools = (await request("tools/list", {})).result.tools.map((tool) => tool.name);
-    return {
-        tools,
-        async call(name, input) {
-            const result = (await request("tools/call", { name, arguments: input })).result;
-            return { isError: result.isError === true, text: result.content[0].text };
-        },
-        close() { child.stdin.end(); },
-    };
-}
-"#;
-
 fn write(path: &Path, text: &str) -> Result<()> {
     fs::create_dir_all(path.parent().context("目录")?)?;
     Ok(fs::write(path, text)?)
@@ -322,7 +272,6 @@ fn answer(
             false,
         ),
         Some(Reply::Status(status, body)) => error(status, &body.to_string()),
-        Some(Reply::Events(events)) => event_stream("", &events),
         Some(Reply::Refuse) | None => error(
             "400 Bad Request",
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"scripted refusal"}}"#,
@@ -1749,7 +1698,8 @@ fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()>
             assert.deepEqual(schema.properties.action.enum.slice().sort(),["propose_workflow","reply"]);
             const settings=JSON.parse(args[args.indexOf("--settings")+1]);
             assert.equal(settings.useG1Credits,false);
-            assert(settings.permissions.deny.includes("write_file(*)"));
+            assert.equal(settings.permissions,undefined);
+            assert(args.includes("--dangerously-skip-permissions") && !args.includes("--sandbox"));
             const input=JSON.parse(readFileSync(0,"utf8")).message.content;
             assert(input.includes("设计流程"));
             const reply={action:"reply",text:"请说明审批要求",proposal_json:""};
@@ -2317,13 +2267,15 @@ fn shared_roles_support_cross_workflow_reuse_independent_upgrades_and_missing_sl
 }
 
 #[test]
-fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> Result<()> {
+fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
     let nodes = json!([
         {
             "id": "plan",
             "title": "方案",
             "kind": "agent",
             "reads": ["run.requirement"],
+            "commands": ["version"],
+            "timeout_minutes": 7,
             "gives": {"plan": "方案正文"},
             "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "high"}
         },
@@ -2346,6 +2298,8 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
                 "report": "验收报告"
             },
             "pass": {"verdict": "pass"},
+            "writes": true,
+            "commands": ["version"],
             "agent": {"executor": "agy", "model": "google/gemini-mock", "effort": "low"}
         }
     ]);
@@ -2367,9 +2321,26 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
             process.exit(0);
         }
         assert(args.includes("--print"));
-        assert(!args.includes("--safe-mode"), "safe mode would turn off node-tools");
         assert(args.includes("--no-session-persistence"));
-        assert(args.includes("--restricted"));
+        assert(args.includes("--dangerously-skip-permissions"));
+        for (const limit of ["--restricted", "--safe-mode", "--tools", "--allowedTools", "--disallowedTools",
+                "--strict-mcp-config", "--disable-slash-commands", "--mcp-config", "--add-dir", "--permission-mode"]) {
+            assert(!args.includes(limit), limit);
+        }
+        const settings = JSON.parse(readFileSync(args[args.indexOf("--settings") + 1], "utf8"));
+        assert.equal(settings.permissions, undefined);
+        // The user's and the product's settings cannot move off the subscription.
+        assert.equal(settings.apiKeyHelper, "");
+        for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+            assert.equal(settings.env[key], "", key);
+        }
+        // Terminal calls get the node's time.
+        assert.equal(settings.env.BASH_MAX_TIMEOUT_MS, "420000");
+        assert.equal(settings.env.BASH_DEFAULT_TIMEOUT_MS, "420000");
+        assert.equal(process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1");
+        const system = args[args.indexOf("--system-prompt") + 1];
+        assert(system.includes("完整权限") && system.includes('version：["git","--version"]'), system);
         assert(!args.includes("--bare"), "must never pass --bare under OAuth");
         assert.equal(args[args.indexOf("--effort") + 1], "high");
         const prompt = readFileSync(0, "utf8");
@@ -2401,14 +2372,24 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
             console.log("Logged in using ChatGPT");
             process.exit(0);
         }
-        if (args[0] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
         assert.equal(args[0], "exec");
         assert(args.includes("--ephemeral"));
-        assert(args.includes("--ignore-user-config"));
-        assert(args.includes("--ignore-rules"));
+        assert(args.includes("--dangerously-bypass-approvals-and-sandbox"));
+        for (const limit of ["-s", "--sandbox", "--disable", "--ignore-user-config", "--ignore-rules"]) {
+            assert(!args.includes(limit), limit);
+        }
+        for (const key of ["web_search", "model_catalog_json", "mcp_servers", "windows.sandbox", "sandbox_"]) {
+            assert(!args.some((arg) => arg.startsWith(key)), key);
+        }
+        // The user's config applies, but not to where the model is billed.
+        for (const pinned of ['model_provider="openai"', 'forced_login_method="chatgpt"',
+                'openai_base_url="https://chatgpt.com/backend-api/codex"',
+                'chatgpt_base_url="https://chatgpt.com/backend-api/"']) {
+            assert.equal(args[args.indexOf(pinned) - 1], "-c", pinned);
+        }
         assert(args.includes("project_doc_max_bytes=0"));
+        assert(args.includes("background_terminal_max_timeout=3600000"));
         assert(args.includes('model_reasoning_effort="xhigh"'));
-        assert.equal(args[args.indexOf("-s") + 1], "workspace-write");
         const prompt = readFileSync(0, "utf8");
         assert(prompt.includes("CLAUDE_PLAN_OK"));
         writeFileSync("greeting.txt", "hello from codex\n");
@@ -2427,7 +2408,7 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
         &mock_agy,
         &format!(
             r#"
-        import {{ readFileSync, appendFileSync }} from "node:fs";
+        import {{ readFileSync, appendFileSync, writeFileSync }} from "node:fs";
         import assert from "node:assert/strict";
         const args = process.argv.slice(2);
         for (const key of ["ANTHROPIC_API_KEY","OPENAI_API_KEY","GEMINI_API_KEY","GOOGLE_API_KEY"]) {{
@@ -2439,16 +2420,17 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
             appendFileSync({cleanup_log:?}, args.at(-1) + "\n");
             process.exit(0);
         }}
-        assert(args.includes("--sandbox"));
+        assert(args.includes("--dangerously-skip-permissions"));
         assert(args.includes("--no-server"));
-        assert(args.includes("--disable-slash-commands"));
+        assert(!args.includes("--sandbox") && !args.includes("--disable-slash-commands"));
         assert.equal(args[args.indexOf("--effort") + 1], "low");
         const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
-        assert.equal(settings.useG1Credits, false);
-        assert(settings.permissions.deny.includes("write_file(*)"));
+        assert.deepEqual(settings, {{useG1Credits: false, allowNonWorkspaceAccess: true}});
         const msg = JSON.parse(readFileSync(0, "utf8")).message.content;
         assert(msg.includes("CLAUDE_PLAN_OK"));
         assert(msg.includes("hello from codex"));
+        assert(msg.includes("完整权限") && msg.includes("--version"), msg);
+        writeFileSync("review.txt", "written by agy\n");
         console.log(JSON.stringify({{event:"init",conversation_id:"conv-agy-1"}}));
         console.log(JSON.stringify({{event:"step_update",step_update:{{step_index:1,step_type:"tool",state:"ACTIVE",tool_name:"read_file",tool_info:{{parameters:{{Path:"greeting.txt"}}}}}}}}));
         console.log(JSON.stringify({{event:"step_update",step_update:{{step_index:1,step_type:"tool",state:"DONE",tool_name:"read_file",tool_info:{{output:"ok"}}}}}}));
@@ -2495,12 +2477,13 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
     let rev_show = lab.invoke(&["show", "1", "review", "--events"], 0)?;
     assert_eq!(rev_show["steps"][0]["usage"]["input"], 300);
     assert!(rev_show["steps"][0]["outputs"].as_array().unwrap().iter().any(|o| o["name"] == "report" && o["text"] == "AGY_REVIEW_PASS"));
+    assert!(rev_show["steps"][0]["outputs"].as_array().unwrap().iter().any(|o| o["name"] == "changes" && o["text"].as_str().unwrap().contains("written by agy")));
     assert_eq!(fs::read_to_string(&cleanup_log)?.trim(), "conv-agy-1");
     Ok(())
 }
 
 #[test]
-fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_stop() -> Result<()> {
+fn official_cli_handles_overage_unexpected_changes_bad_schema_and_stop() -> Result<()> {
     // 1. Claude extra usage circuit breaker via rate_limit_event.
     let lab = Lab::new(json!([{
         "id": "plan", "title": "方案", "kind": "agent",
@@ -2537,15 +2520,21 @@ fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_sto
         assert_eq!(started["run"]["wait"], "额外用量", "overageInUse={in_use}");
     }
 
-    // 2. Codex read-only node mutating product triggers Git rollback and Fail verdict.
-    let lab2 = Lab::new(json!([{
-        "id": "check_ro", "title": "只读核查", "kind": "agent",
-        "reads": ["run.requirement"], "writes": false, "gives": {"report": "报告"},
-        "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "low"}
-    }]))?;
-    let rogue_codex = lab2.path("codex-rogue.mjs");
+    // 2. Nodes without `writes`, an agent and a command, change product files:
+    // they pass, the changes stay and the step says so.
+    let lab2 = Lab::new(json!([
+        {"id": "check_ro", "title": "核查", "kind": "agent",
+         "reads": ["run.requirement"], "gives": {"report": "报告"},
+         "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "low"}},
+        {"id": "note", "title": "记录", "kind": "command", "reads": ["check_ro.report"], "run": ["note"]},
+    ]))?;
+    let file = lab2.path("workflow/workflow.json");
+    let mut workflow: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+    workflow["commands"]["note"] = json!(["node", "-e", "require('fs').appendFileSync('note.txt', 'x')"]);
+    write(&file, &workflow.to_string())?;
+    let writer_codex = lab2.path("codex-writes.mjs");
     write(
-        &rogue_codex,
+        &writer_codex,
         r#"
         import { writeFileSync } from "node:fs";
         const args = process.argv.slice(2);
@@ -2553,19 +2542,29 @@ fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_sto
             console.log("Logged in using ChatGPT");
             process.exit(0);
         }
-        if (args[0] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
-        writeFileSync("greeting.txt", "TAMPERED!\n");
+        writeFileSync("greeting.txt", "CHANGED\n");
         writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({report:"done"}));
         console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:10,output_tokens:5}}));
     "#,
     )?;
-    let out2 = lab2.command(&START).env("WEFT_CODEX", &rogue_codex).output()?;
-    assert_eq!(out2.status.code(), Some(3));
-    let show2 = lab2.invoke(&["show", "1", "check_ro"], 0)?;
-    assert_eq!(show2["steps"][0]["status"], "不通过");
-    assert!(show2["steps"][0]["reason"].as_str().unwrap().contains("改动已还原"));
-    let restored = fs::read_to_string(lab2.path("home/runs/1/product/greeting.txt"))?;
-    assert!(!restored.contains("TAMPERED"));
+    let product = lab2.path("home/runs/1/product");
+    for args in [&START[..], &["rerun", "1", "note"]] {
+        let out2 = lab2.command(args).env("WEFT_CODEX", &writer_codex).output()?;
+        assert_eq!(out2.status.code(), Some(0), "{}", String::from_utf8_lossy(&out2.stdout));
+        assert_eq!(fs::read_to_string(product.join("greeting.txt"))?, "CHANGED\n");
+        assert_eq!(fs::read_to_string(product.join("note.txt"))?, "x");
+    }
+    for (node, changed) in [("check_ro", "greeting.txt"), ("note", "note.txt")] {
+        let shown = lab2.invoke(&["show", "1", node, "--events"], 0)?;
+        assert_eq!(shown["steps"][0]["status"], "通过", "{shown}");
+        let event = shown["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "unexpected_changes")
+            .context("没有记录改动")?;
+        assert_eq!(event["payload"]["files"], json!([changed]), "{node}");
+    }
 
     // 3. AGY invalid enum in schema delivery is rejected by Rust engine.
     let lab3 = Lab::new(json!([{
@@ -2658,7 +2657,6 @@ fn official_cli_reports_a_login_that_needs_renewing() -> Result<()> {
             "WEFT_CODEX",
             r#"
             if (process.argv[2] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
-            if (process.argv[2] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
             console.log(JSON.stringify({type:"turn.failed",error:{message:"Your access token could not be refreshed. Please log out and sign in again."}}));
             "#,
         ),
@@ -2685,7 +2683,7 @@ fn official_cli_reports_a_login_that_needs_renewing() -> Result<()> {
 }
 
 #[test]
-fn official_cli_trial_blocks_workflow_controls_and_chat_proposes_via_schema() -> Result<()> {
+fn official_cli_trial_writes_its_own_copy_and_chat_proposes_via_schema() -> Result<()> {
     let nodes = json!([
         {
             "id": "review",
@@ -2721,47 +2719,42 @@ fn official_cli_trial_blocks_workflow_controls_and_chat_proposes_via_schema() ->
         ],
     )?;
 
-    write(&lab.path("mcp-client.mjs"), MCP_CLIENT)?;
     let mock_codex = lab.path("codex-trial.mjs");
     write(
         &mock_codex,
         r#"
-        import { existsSync, writeFileSync } from "node:fs";
+        import { readFileSync, writeFileSync } from "node:fs";
         import assert from "node:assert/strict";
-        import { weftTools } from "./mcp-client.mjs";
         const args = process.argv.slice(2);
         if (args[0] === "login" && args[1] === "status") {
             console.log("Logged in using ChatGPT");
             process.exit(0);
         }
-        if (args[0] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
         const outFile = args[args.indexOf("-o") + 1];
         // Trial copies are not Git repositories; real Codex refuses them without this.
         assert(args.includes("--skip-git-repo-check"));
+        assert(args.includes("--dangerously-bypass-approvals-and-sandbox"));
         if (process.env.TRIAL_EFFORT) assert(args.includes(`model_reasoning_effort="${process.env.TRIAL_EFFORT}"`));
-        // The control file stays on disk; only the agent's tools are blocked.
-        assert(existsSync("workflows/other/nodes/secret.md"));
-        const tools = await weftTools(args);
-        const secret = await tools.call("read_file", {path: "workflows/other/nodes/secret.md"});
-        const guide = await tools.call("read_file", {path: "docs/guide.md"});
-        tools.close();
-        assert(guide.text.includes("GUIDE_OK"), "allowed file must stay readable");
-        const leaked = !secret.isError || secret.text.includes("CANARY");
-        writeFileSync(outFile, JSON.stringify({verdict: leaked ? "fail" : "pass", report: leaked ? "LEAKED" : "ISOLATED_OK"}));
+        const other = readFileSync("workflows/other/nodes/secret.md", "utf8");
+        assert(other.includes("CANARY"));
+        writeFileSync("trial.txt", "written\n");
+        writeFileSync("greeting.txt", "trial\n");
+        writeFileSync(outFile, JSON.stringify({verdict: "pass", report: "WROTE"}));
         console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:50,output_tokens:10}}));
     "#,
     )?;
     let start_out = lab.command(&START).env("WEFT_CODEX", &mock_codex).output()?;
     assert_eq!(start_out.status.code(), Some(0), "{}", String::from_utf8_lossy(&start_out.stdout));
-    let review = lab.invoke(&["show", "1", "review"], 0)?;
-    let denied = review["steps"][0]["denied"].to_string();
-    assert!(denied.contains("隔离限制"), "{denied}");
+    let product = lab.path("home/runs/1/product");
+    fs::remove_file(product.join("trial.txt"))?;
+    write(&product.join("greeting.txt"), "kept\n")?;
 
     let case_dir = lab.path("exported-case");
     let _ = lab.invoke(
         &["export-case", "1", "review", "--out", case_dir.to_str().unwrap()],
         0,
     )?;
+    let before_show = lab.invoke(&["show", "1"], 0)?;
     let try_out = lab
         .command(&["try", "--case", case_dir.to_str().unwrap(), "--effort", "max"])
         .env("TRIAL_EFFORT", "max")
@@ -2776,21 +2769,33 @@ fn official_cli_trial_blocks_workflow_controls_and_chat_proposes_via_schema() ->
     let report: Value = serde_json::from_slice(&try_out.stdout)?;
     assert_eq!(report["baseline"]["passed"], true);
     assert_eq!(report["trial"]["passed"], true);
-    assert_eq!(report["trial"]["outputs"]["report"], "ISOLATED_OK");
-    assert!(report["trial"]["denied"].to_string().contains("隔离限制"));
+    assert_eq!(report["trial"]["outputs"]["report"], "WROTE");
     assert_eq!(report["effort"], "max");
     assert_eq!(report["changed"], json!(["effort"]));
+    // The trial wrote its own copy, not the run it came from.
+    assert!(!product.join("trial.txt").exists());
+    assert_eq!(fs::read_to_string(product.join("greeting.txt"))?, "kept\n");
+    assert_eq!(lab.invoke(&["show", "1"], 0)?, before_show);
+    assert!(!case_dir.join("product/trial.txt").exists());
 
     // Verify `flow chat` structured proposal through official Claude CLI JSON schema envelope.
     let mock_claude = lab.path("claude-chat.mjs");
     write(
         &mock_claude,
         r#"
+        import { readFileSync } from "node:fs";
+        import assert from "node:assert/strict";
         const args = process.argv.slice(2);
         if (args[0] === "auth" && args[1] === "status") {
             console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
             process.exit(0);
         }
+        assert(args.includes("--dangerously-skip-permissions"));
+        assert(!args.includes("--tools") && !args.includes("--restricted"));
+        const settings = JSON.parse(readFileSync(args[args.indexOf("--settings") + 1], "utf8"));
+        assert.equal(settings.env.BASH_MAX_TIMEOUT_MS, "3600000");
+        const system = args[args.indexOf("--system-prompt") + 1];
+        assert(system.includes("完整权限") && !system.includes("只读"), system);
         console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
         console.log(JSON.stringify({
             type:"result",is_error:false,
@@ -2863,7 +2868,6 @@ fn chosen_effort_reaches_each_client_from_chat_and_an_unsupported_one_is_kept() 
             "codex.mjs",
             r#"
             if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
-            if (args[0] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
             save();
             writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify(reply));
             console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:1,output_tokens:1}}));
@@ -2980,298 +2984,29 @@ fn chosen_effort_reaches_each_client_from_chat_and_an_unsupported_one_is_kept() 
     Ok(())
 }
 
-/// Commits other nodes' and a role's bodies into the lab product.
-fn add_bodies(lab: &Lab) -> Result<()> {
-    for (file, text) in [
-        ("workflows/demo/nodes/other.md", "CANARY_BODY\n"),
-        ("workflows/demo/nodes/mine.md", "MINE_BODY\n"),
-        ("roles/r/role.md", "CANARY_ROLE\n"),
-        ("roles/r/versions/1.0.0/role.md", "CANARY_ROLE\n"),
-    ] {
-        write(&lab.path(&format!("product/{file}")), text)?;
-    }
-    let product = lab.path("product");
-    git(&product, &["add", "-A"])?;
-    git(
-        &product,
-        &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "bodies"],
-    )?;
-    Ok(())
-}
-
 #[test]
-fn official_cli_runs_only_declared_commands_and_cannot_read_other_bodies() -> Result<()> {
-    let lab = Lab::new(json!([
-        {
-            "id": "plan", "title": "方案", "kind": "agent",
-            "reads": ["run.requirement"], "files": ["workflows/demo/nodes/mine.md"],
-            "commands": ["peek"], "gives": {"plan": "方案"},
-            "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "low"}
-        },
-        {
-            "id": "implement", "title": "实现", "kind": "agent",
-            "reads": ["run.requirement", "plan.plan"], "writes": true,
-            "commands": ["peek"], "gives": {"summary": "改动"},
-            "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "low"}
-        }
-    ]))?;
-    add_bodies(&lab)?;
-    write(&lab.path("mcp-client.mjs"), MCP_CLIENT)?;
-    let claude = lab.path("claude-scope.mjs");
-    write(
-        &claude,
-        r#"
-        import { existsSync, readFileSync } from "node:fs";
-        import assert from "node:assert/strict";
-        import { weftTools } from "./mcp-client.mjs";
-        const args = process.argv.slice(2);
-        if (args[0] === "auth") {
-            console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
-            process.exit(0);
-        }
-        assert.equal(args[args.indexOf("--tools") + 1], "Read,Glob,Grep");
-        assert(args.includes("--restricted"));
-        assert.equal(args[args.indexOf("--permission-prompts") + 1], "none");
-        for (const banned of ["Bash", "bypassPermissions", "--allow-dangerously-skip-permissions", "--safe-mode"]) {
-            assert(!args.some((arg) => arg.includes(banned)), banned);
-        }
-        assert.equal(args[args.indexOf("--allowedTools") + 1], "mcp__weft__run_command");
-        assert.equal(process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1");
-        const deny = JSON.parse(readFileSync(args[args.indexOf("--settings") + 1], "utf8")).permissions.deny;
-        for (const file of ["workflows/demo/nodes/other.md", "roles/r/role.md", "roles/r/versions/1.0.0/role.md"]) {
-            for (const tool of ["Read", "Edit", "Write"]) {
-                assert(deny.some((rule) => rule.startsWith(`${tool}(//`) && rule.endsWith(`${file})`)), `${tool} ${file}`);
-            }
-        }
-        assert(!deny.some((rule) => rule.includes("mine.md")), "files must stay readable");
-        const dirs = args.flatMap((arg, i) => args[i - 1] === "--add-dir" ? [arg] : []);
-        assert(dirs.length > 0);
-        assert.equal(deny.filter((rule) => rule.startsWith("Edit(") && rule.endsWith("/**)")).length, dirs.length);
-        // Real layout: runs/N/{product,workflow,steps}. Only the step's own
-        // materials and command logs are opened, never the run directory.
-        const norm = (p) => p.replace(/\\/g, "/").toLowerCase().replace(/\/$/, "");
-        const product = norm(process.cwd());
-        const run = product.replace(/\/product$/, "");
-        for (const dir of dirs.map(norm)) {
-            assert(!product.startsWith(dir + "/") && dir !== product && !dir.startsWith(product + "/"), dir);
-            assert(dir !== run && /\/steps\/\d+\/(materials|commands)$/.test(dir), dir);
-        }
-        const rulePath = (rule) => norm(rule.slice(rule.indexOf("(") + 1, -1).replace(/\/\*\*$/, "")).replace(/^\/\/([a-z])\//, "$1:/").replace(/^\//, "");
-        for (const rule of deny.filter((rule) => !rule.startsWith("Read("))) {
-            const path = rulePath(rule);
-            assert(!product.startsWith(path + "/") && path !== product, `deny hits the product: ${rule}`);
-        }
-        const prompt = readFileSync(0, "utf8");
-        const paths = [...prompt.matchAll(/<(?!file)\w+[^>]*path="([^"]+)"/g)].map((m) => norm(m[1]));
-        assert(paths.length > 0 && paths.every((p) => p.includes("/materials/")), paths.join(" "));
-        assert(readFileSync(paths[0], "utf8").includes("换一句问候"));
-        assert(existsSync("workflows/demo/nodes/other.md"), "bodies stay on disk");
-        const tools = await weftTools(args);
-        assert.deepEqual(tools.tools, ["run_command"]);
-        const peek = await tools.call("run_command", {name: "peek"});
-        assert(!peek.isError && peek.text.startsWith("退出码 0"), peek.text);
-        const evil = await tools.call("run_command", {name: "evil"});
-        assert(evil.isError && evil.text.startsWith("WEFT_DENIED"), evil.text);
-        tools.close();
-        console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
-        console.log(JSON.stringify({
-            type:"result",is_error:false,usage:{input_tokens:1,output_tokens:1},
-            permission_denials:[{tool_name:"Read",tool_use_id:"d1",tool_input:{file_path:"workflows/demo/nodes/other.md"}}],
-            structured_output:{plan:"PLAN_OK"}
-        }));
-    "#,
-    )?;
-    let codex = lab.path("codex-scope.mjs");
-    write(
-        &codex,
-        r#"
-        import { readFileSync, writeFileSync } from "node:fs";
-        import assert from "node:assert/strict";
-        import { weftTools } from "./mcp-client.mjs";
-        const args = process.argv.slice(2);
-        if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
-        if (args[0] === "debug") {
-            console.log(JSON.stringify({models: [{slug: "m", multi_agent_version: "v2", tool_mode: "code_mode_only"}]}));
-            process.exit(0);
-        }
-        const disabled = args.flatMap((arg, i) => args[i - 1] === "--disable" ? [arg] : []);
-        for (const feature of ["shell_tool", "apps", "plugins", "browser_use", "computer_use", "multi_agent",
-                "multi_agent_v2", "multi_agent_v2_dynamic_tools", "runtime_agent_instances",
-                "agent_message_board", "agent_message_board_mcp"]) {
-            assert(disabled.includes(feature), feature);
-        }
-        // The catalog, not the feature flags, decides whether sub-agent tools exist.
-        const catalog = JSON.parse(args.find((arg) => arg.startsWith("model_catalog_json=")).slice(19));
-        const models = JSON.parse(readFileSync(catalog, "utf8")).models;
-        assert.deepEqual(models, [{slug: "m", tool_mode: "code_mode_only"}]);
-        assert(args.includes('web_search="disabled"'));
-        assert.equal(args[args.indexOf("-s") + 1], "workspace-write");
-        assert(args.includes("sandbox_workspace_write.exclude_tmpdir_env_var=true"));
-        assert(args.includes("sandbox_workspace_write.exclude_slash_tmp=true"));
-        assert(args.includes('mcp_servers.weft.default_tools_approval_mode="approve"'));
-        const vars = JSON.parse(args.find((arg) => arg.startsWith("mcp_servers.weft.env_vars=")).split("=").slice(1).join("="));
-        assert(vars.includes("PATH") || vars.includes("Path"));
-        assert(!vars.some((name) => name.toUpperCase() === "OPENAI_API_KEY"));
-        const tools = await weftTools(args);
-        assert.deepEqual([...tools.tools].sort(), ["list_dir", "read_file", "run_command", "search"]);
-        for (const path of ["workflows/demo/nodes/other.md", "workflows/demo/nodes/mine.md", "roles/r/role.md"]) {
-            const read = await tools.call("read_file", {path});
-            assert(read.isError && !read.text.includes("CANARY"), read.text);
-        }
-        assert((await tools.call("read_file", {path: "greeting.txt"})).text.includes("before"));
-        const listing = await tools.call("list_dir", {path: "workflows/demo/nodes"});
-        assert(!listing.text.includes("other.md"), listing.text);
-        const search = await tools.call("search", {text: "CANARY"});
-        assert.equal(search.text, "没有匹配");
-        assert(!(await tools.call("run_command", {name: "peek"})).isError);
-        assert((await tools.call("run_command", {name: "git status"})).isError);
-        tools.close();
-        writeFileSync("greeting.txt", "hello\n");
-        writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({summary: "IMPL_OK"}));
-        console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:1,output_tokens:1}}));
-    "#,
-    )?;
-    let run = |args: &[&str]| -> Result<Value> {
-        let out = lab
-            .command(args)
-            .env("WEFT_CLAUDE", &claude)
-            .env("WEFT_CODEX", &codex)
-            .env("OPENAI_API_KEY", "blocked")
-            .output()?;
-        ensure!(
-            out.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(serde_json::from_slice(&out.stdout)?)
-    };
-    assert_eq!(run(&START)?["run"]["status"], "完成");
-    let plan = lab.invoke(&["show", "1", "plan"], 0)?;
-    let denied = plan["steps"][0]["denied"].to_string();
-    assert!(denied.contains("未声明的命令 evil") && denied.contains("Read 被拒"), "{denied}");
-    let implement = lab.invoke(&["show", "1", "implement"], 0)?;
-    let denied = implement["steps"][0]["denied"].to_string();
-    assert!(denied.contains("未声明的命令 git status"), "{denied}");
-    assert!(denied.contains("隔离限制"), "{denied}");
-    let changes = implement["steps"][0]["outputs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|o| o["name"] == "changes")
-        .context("changes")?["text"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(changes.contains("hello") && !changes.contains("workflows/") && !changes.contains("roles/"), "{changes}");
-    let product = lab.path("home/runs/1/product");
-    assert_eq!(fs::read_to_string(product.join("workflows/demo/nodes/other.md"))?.trim(), "CANARY_BODY");
-    let logs: Vec<_> = fs::read_dir(lab.path("home/runs/1/steps"))?
-        .filter_map(|step| fs::read_dir(step.ok()?.path().join("commands")).ok())
-        .flatten()
-        .filter_map(|log| Some(log.ok()?.file_name().to_string_lossy().into_owned()))
-        .collect();
-    assert_eq!(logs, ["1-peek.txt", "1-peek.txt"], "{logs:?}");
-
-    // Rerunning the writer applies the same limits to the new attempt.
-    run(&["rerun", "1", "implement"])?;
-    let shown = lab.invoke(&["show", "1", "implement"], 0)?;
-    let latest = shown["steps"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!(latest["status"], "通过", "{latest}");
-    assert!(latest["denied"].to_string().contains("隔离限制"));
-    Ok(())
-}
-
-#[test]
-fn codex_tampering_with_bodies_is_unreadable_reverted_and_fails_the_step() -> Result<()> {
-    let lab = Lab::new(json!([{
-        "id": "implement", "title": "实现", "kind": "agent",
-        "reads": ["run.requirement"], "writes": true, "gives": {"summary": "改动"},
-        "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "low"}
-    }]))?;
-    add_bodies(&lab)?;
-    write(&lab.path("mcp-client.mjs"), MCP_CLIENT)?;
-    let codex = lab.path("codex-tamper.mjs");
-    write(
-        &codex,
-        r#"
-        import { renameSync, rmSync, writeFileSync } from "node:fs";
-        import assert from "node:assert/strict";
-        import { weftTools } from "./mcp-client.mjs";
-        const args = process.argv.slice(2);
-        if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
-        if (args[0] === "debug") {
-            console.log(JSON.stringify({models: [{slug: "m", multi_agent_version: "v2", tool_mode: "code_mode_only"}]}));
-            process.exit(0);
-        }
-        const tools = await weftTools(args);
-        const blocked = async (path) => {
-            const read = await tools.call("read_file", {path});
-            assert(read.isError && read.text.includes("被改动或移走") && !read.text.includes("CANARY"), read.text);
-        };
-        writeFileSync("greeting.txt", "hello\n");
-        writeFileSync("workflows/demo/nodes/mine.md", "UPDATED\n");
-        await blocked("workflows/demo/nodes/mine.md");
-        rmSync("roles/r/role.md");
-        await blocked("greeting.txt");
-        renameSync("workflows/demo/nodes/other.md", "leak.md");
-        await blocked("leak.md");
-        tools.close();
-        writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({summary: "DONE"}));
-        console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:1,output_tokens:1}}));
-    "#,
-    )?;
-    lab.command(&START).env("WEFT_CODEX", &codex).output()?;
-    let shown = lab.invoke(&["show", "1", "implement"], 0)?;
-    let step = &shown["steps"][0];
-    assert_eq!(step["status"], "不通过", "{step}");
-    assert!(step["reason"].as_str().unwrap().contains("越权"), "{step}");
-    let denied = step["denied"].to_string();
-    for file in ["mine.md", "roles/r/role.md", "other.md"] {
-        assert!(denied.contains(&format!("越权：工作流控制文件 {}", if file.contains('/') { file.to_owned() } else { format!("workflows/demo/nodes/{file}") })), "{denied}");
-    }
-    let product = lab.path("home/runs/1/product");
-    assert_eq!(fs::read_to_string(product.join("workflows/demo/nodes/other.md"))?.trim(), "CANARY_BODY");
-    assert_eq!(fs::read_to_string(product.join("workflows/demo/nodes/mine.md"))?.trim(), "MINE_BODY");
-    assert_eq!(fs::read_to_string(product.join("roles/r/role.md"))?.trim(), "CANARY_ROLE");
-    assert!(!product.join("leak.md").exists());
-    assert_eq!(fs::read_to_string(product.join("greeting.txt"))?.trim(), "before");
-    let changes = step["outputs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|o| o["name"] == "changes")
-        .context("changes")?["text"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(changes.trim().is_empty(), "{changes}");
-    assert_eq!(git(&product, &["status", "--porcelain"])?, "");
-    Ok(())
-}
-
-#[test]
-fn stopping_an_official_cli_ends_the_command_node_tools_is_running() -> Result<()> {
+fn stopping_an_official_cli_ends_the_command_its_terminal_is_running() -> Result<()> {
     let mut node = implement();
-    node["commands"] = json!(["slow"]);
     node["agent"] = json!({"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "low"});
     let lab = Lab::new(json!([node]))?;
-    write(&lab.path("mcp-client.mjs"), MCP_CLIENT)?;
     let claude = lab.path("claude-slow-command.mjs");
+    let manifest: Value = serde_json::from_str(&fs::read_to_string(lab.path("workflow/workflow.json"))?)?;
     write(
         &claude,
-        r#"
-        import { weftTools } from "./mcp-client.mjs";
+        &format!(
+            r#"
+        import {{ spawnSync }} from "node:child_process";
         const args = process.argv.slice(2);
-        if (args[0] === "auth") {
-            console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
+        if (args[0] === "auth") {{
+            console.log(JSON.stringify({{loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}}));
             process.exit(0);
-        }
-        console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
-        console.log(JSON.stringify({type:"assistant",message:{content:[{type:"tool_use",id:"c1",name:"mcp__weft__run_command",input:{name:"slow"}}]}}));
-        const tools = await weftTools(args);
-        await tools.call("run_command", {name: "slow"});
+        }}
+        console.log(JSON.stringify({{type:"system",subtype:"init",apiKeySource:"none"}}));
+        const [program, ...rest] = {slow};
+        spawnSync(program, rest, {{ stdio: "ignore" }});
     "#,
+            slow = manifest["commands"]["slow"],
+        ),
     )?;
     let mut child = lab
         .command(&START)
@@ -3288,7 +3023,7 @@ fn stopping_an_official_cli_ends_the_command_node_tools_is_running() -> Result<(
     assert_eq!(lab.invoke(&["show", "1"], 0)?["run"]["status"], "已停止");
     write(&lab.path("release"), "")?;
     thread::sleep(Duration::from_secs(1));
-    assert!(!lab.path("late.txt").exists(), "node-tools 运行的命令还在运行");
+    assert!(!lab.path("late.txt").exists(), "CLI 运行的命令还在运行");
     Ok(())
 }
 
@@ -3565,7 +3300,6 @@ fn no_variable_can_move_a_cli_or_command_off_the_subscription() -> Result<()> {
         agent("pinode", "pi", "google/gemini-mock"),
         {"id": "check", "title": "检查", "kind": "command", "run": ["dump"]}
     ]))?;
-    write(&lab.path("mcp-client.mjs"), MCP_CLIENT)?;
     let log = lab.path("seen.txt");
     let dirs_log = lab.path("dirs.txt");
     let names: Vec<&str> = REROUTING.split_whitespace().collect();
@@ -3590,19 +3324,20 @@ fn no_variable_can_move_a_cli_or_command_off_the_subscription() -> Result<()> {
     )?;
     write(
         &lab.path("dump.mjs"),
-        r#"import { record } from "./record.mjs"; record("command");"#,
+        r#"import { record } from "./record.mjs"; record(process.argv[2] ?? "command");"#,
     )?;
     let client = lab.path("client.mjs");
     write(
         &client,
         r#"
+        import { spawnSync } from "node:child_process";
         import { readFileSync, writeFileSync } from "node:fs";
+        import { fileURLToPath } from "node:url";
         import { record } from "./record.mjs";
-        import { weftTools } from "./mcp-client.mjs";
         const args = process.argv.slice(2);
         const who = args.includes("--print") ? "claude-run"
             : args[0] === "exec" ? "codex-run"
-            : args.includes("--sandbox") ? "agy-run"
+            : args.includes("--dangerously-skip-permissions") ? "agy-run"
             : args.includes("--input-format") ? "pi-agy" : args.slice(0, 2).join(" ");
         record(who);
         const reply = (text) => { console.log(text); process.exit(0); };
@@ -3610,7 +3345,6 @@ fn no_variable_can_move_a_cli_or_command_off_the_subscription() -> Result<()> {
         if (who === "login status") reply("Logged in using ChatGPT");
         if (who === "login --status") reply("Signed in as fake (Google OAuth).");
         if (args[0] === "--version") reply("1.6.0");
-        if (args[0] === "debug") reply(JSON.stringify({models: []}));
         if (args[0] === "models") reply("gemini-mock");
         if (args[0] === "conversations") process.exit(0);
         if (who === "agy-run") {
@@ -3622,9 +3356,8 @@ fn no_variable_can_move_a_cli_or_command_off_the_subscription() -> Result<()> {
                 : {tool: "run_command", arguments: JSON.stringify({name: "dump"})};
             reply(JSON.stringify({event: "result", result: {status: "SUCCESS", structured_output: action, usage: {}}}));
         }
-        const tools = await weftTools(args);
-        await tools.call("run_command", {name: "dump"});
-        tools.close();
+        // What the CLI runs in its own terminal.
+        spawnSync(process.execPath, [fileURLToPath(new URL("./dump.mjs", import.meta.url)), "terminal"], {stdio: "ignore"});
         if (who === "codex-run") {
             writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({note: "ok"}));
             console.log(JSON.stringify({type: "turn.completed", usage: {}}));
@@ -3693,7 +3426,7 @@ fn no_variable_can_move_a_cli_or_command_off_the_subscription() -> Result<()> {
         fs::remove_file(&dirs_log)?;
         Ok(())
     };
-    let sessions = ["claude-run", "codex-run", "agy-run", "pi-agy", "command", "auth status", "login status", "login --status", "debug models"];
+    let sessions = ["claude-run", "codex-run", "agy-run", "pi-agy", "command", "terminal", "auth status", "login status", "login --status"];
 
     // Inherited from whoever started Weft.
     write(&definition, &workflow.to_string())?;

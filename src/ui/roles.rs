@@ -397,7 +397,7 @@ impl App {
                         ui.text_edit_singleline(&mut draft.summary);
                         ui.label(title(t, "维护者", 12.));
                         ui.text_edit_singleline(&mut draft.maintainer);
-                        ui.checkbox(&mut draft.writes, "允许修改产品代码（writes）");
+                        ui.checkbox(&mut draft.writes, "交付代码改动（writes）");
 
                         ui.add_space(6.);
                         ui.label(title(t, "节点提示词正文（role.md）", 12.));
@@ -765,7 +765,7 @@ impl App {
                             );
                         });
                         if dlg.kind == Kind::Agent {
-                            ui.checkbox(&mut dlg.writes, "允许修改产品代码（writes）");
+                            ui.checkbox(&mut dlg.writes, "交付代码改动（writes）");
                             ui.horizontal(|ui| {
                                 ui.label("主要产出名：");
                                 ui.add(

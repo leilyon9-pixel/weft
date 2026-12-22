@@ -1,14 +1,11 @@
 //! Unified headless executor abstractions shared by Claude, Codex and Antigravity CLIs.
 
-use super::{Provider, claude, codex, gemini, tools};
-use crate::runner::{BYPASS_KEYS, Limit};
+use super::{Provider, claude, codex, gemini};
+use crate::runner::Limit;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::Path};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExecutorKind {
@@ -98,18 +95,12 @@ impl Usage {
 pub(crate) struct Request<'a> {
     pub model: &'a str,
     pub effort: &'a str,
-    pub writes: bool,
-    /// Declared commands by name, fully expanded. Run only through node-tools.
-    pub commands: &'a BTreeMap<&'a str, Vec<String>>,
-    /// Files inside the product the agent's own tools must not read.
-    pub protected: &'a [tools::Protected],
     pub schema: &'a Value,
     pub product: &'a Path,
     pub dir: &'a Path,
     pub system: &'a str,
     pub prompt: &'a str,
     pub env: &'a BTreeMap<String, String>,
-    pub readable: &'a [PathBuf],
     pub allow_extra_usage: bool,
     pub limit: Limit,
     pub emit: &'a dyn Fn(&str, Value) -> Result<()>,
@@ -122,47 +113,6 @@ pub(crate) struct Outcome {
     pub extra_usage: bool,
     /// Tool calls the CLI itself refused.
     pub denied: Vec<String>,
-}
-
-/// Writes this step's node-tools configuration and returns its path.
-pub(crate) fn node_tools(req: &Request<'_>, read: bool) -> Result<PathBuf> {
-    let config = tools::Config {
-        product: req.product.to_path_buf(),
-        commands: req
-            .commands
-            .iter()
-            .map(|(name, argv)| ((*name).to_owned(), argv.clone()))
-            .collect(),
-        env: req.env.clone(),
-        logs: req.dir.join("commands"),
-        denied: req.dir.join(DENIED),
-        read,
-        readable: req.readable.to_vec(),
-        protected: req.protected.to_vec(),
-    };
-    let path = req.dir.join("node-tools.json");
-    std::fs::write(&path, serde_json::to_vec_pretty(&config)?)?;
-    Ok(path)
-}
-
-const DENIED: &str = "denied.jsonl";
-
-/// Refusals node-tools recorded during the step.
-pub(crate) fn tool_denials(dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(dir.join(DENIED))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<String>(line).ok())
-        .collect()
-}
-
-/// Names of the variables a CLI should pass on to node-tools, whose commands
-/// need the user's normal environment. `BYPASS_KEYS` are never forwarded.
-pub(crate) fn forwarded_env() -> Vec<String> {
-    std::env::vars_os()
-        .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| !BYPASS_KEYS.iter().any(|key| key.eq_ignore_ascii_case(name)))
-        .collect()
 }
 
 /// Runs one stateless headless turn on the selected official CLI.
@@ -178,33 +128,6 @@ pub(crate) fn run(
         ExecutorKind::Agy => gemini::run(req, outcome, activity),
         ExecutorKind::Pi => bail!("Pi 执行器由 agent 模块直接调度"),
     }
-}
-
-/// Collects unique readable parent directories outside `product`.
-pub(crate) fn extra_readable_dirs(product: &Path, readable: &[PathBuf]) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let prod = tools::real(product);
-    for path in readable {
-        let dir = if path.is_dir() {
-            path.to_path_buf()
-        } else if let Some(parent) = path.parent() {
-            parent.to_path_buf()
-        } else {
-            continue;
-        };
-        if !dir.exists() {
-            continue;
-        }
-        let canon = tools::real(&dir);
-        // Never open the product's own directory or anything above it.
-        if canon.starts_with(&prod) || prod.starts_with(&canon) {
-            continue;
-        }
-        if !dirs.contains(&canon) {
-            dirs.push(canon);
-        }
-    }
-    dirs
 }
 
 /// Parses a JSON value from either a direct structured object or a JSON text reply
