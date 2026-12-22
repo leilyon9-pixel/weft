@@ -29,7 +29,7 @@ const HELP: &str = "Weft 命令行
   flow rerun RUN NODE              还原到节点开始前，从这里重跑
   flow chat WORKFLOW NODE [--run RUN] [--model PROVIDER/MODEL] [--effort LEVEL] --message TEXT
   flow architect [--model PROVIDER/MODEL] [--effort LEVEL] --message TEXT
-                                 只读对话，接着最近一个，没有则新建；TEXT 为 - 时读取标准输入
+                                 对话，接着最近一个，没有则新建；TEXT 为 - 时读取标准输入
                                  对话里没有存过模型时须给 --model
                                  LEVEL 为推理强度，可选值随模型而定；省略时节点对话
                                  跟随节点，建图对话用 medium；给过的值随对话保存
@@ -313,19 +313,6 @@ fn emit(result: Result<Output>, json: bool) -> Result<u8> {
 
 fn main() -> ExitCode {
     let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
-    // Internal MCP server started by official CLIs. stdout carries the
-    // protocol only, so it bypasses the normal output path.
-    if let [name, config] = raw_args.as_slice()
-        && name == "node-tools"
-    {
-        return match weft::serve_node_tools(Path::new(config)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                let _ = writeln!(io::stderr().lock(), "{error:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
     let parsed = Args::parse(raw_args.iter().cloned());
     let json = match &parsed {
         Ok(args) => args.json,

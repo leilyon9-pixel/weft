@@ -30,9 +30,9 @@ $cli = './target/release/weft-cli.exe'
 | --- | --- | --- |
 | Claude | Claude Code CLI 的 claude.ai 订阅 OAuth | `anthropic/claude-opus-5-6` |
 | GPT | Codex CLI 的 ChatGPT OAuth | `openai-codex/gpt-6.2-sol` |
-| Gemini | Antigravity CLI 的 Google OAuth，只用于只读且没有命令的节点 | `google/gemini-4-neon-low` |
+| Gemini | Antigravity CLI 的 Google OAuth | `google/gemini-4-neon-low` |
 
-Agent 节点只能做工作流声明的事：只读节点不能改文件，写入节点只能改产品副本；命令只能按名称运行 `commands` 里声明的那几条，参数不可改；其他节点和共享角色的正文读不到，`files` 列出的除外。越权的调用被拒绝并记在步骤的 `denied` 里。`auth status` 和 `flow check` 中的能力状态只在 `src/runtime/verified.json` 有本机 CLI 版本的真实账号记录时才显示「已实测」，否则显示「待验证」。
+**官方 CLI 以完整权限运行。** 节点、对话和试跑里的 agent 能用终端、联网、读写本机任意路径，也能用子代理、MCP、技能、插件和你自己的 CLI 设置，不会逐项询问。对话直接在你的项目目录里运行。只运行可信的工作流和需求。工作流的 `commands` 是写进提示词的项目常用命令，agent 也可以运行别的命令；`writes` 表示这一步交付代码改动（`changes`）。没声明 `writes` 的节点改了产品文件时，改动保留，步骤事件里记 `unexpected_changes`。人工确认、用量和回边上限、停止与超时照旧。订阅计费保护也照旧：API Key 等变量被清除，Claude 和 Codex 设置里改端点或提供方的项不生效，Claude 开始使用额外用量即中断。为了让每一步只看交给它的材料，`CLAUDE.md`、`AGENTS.md` 和自动记忆不自动注入，agent 可以自己读。过渡期的 `pi` 执行器仍按节点声明限制工具。`auth status` 和 `flow check` 中的能力状态只在 `src/runtime/verified.json` 有本机 CLI 版本的真实账号记录时才显示「已实测」，否则显示「待验证」。
 
 Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版本。可使用 PATH 上的 `agy`、`%LOCALAPPDATA%\agy\bin\agy.exe` 或 `%LOCALAPPDATA%\Weft\runtime\antigravity\antigravity.exe`。模型 ID 以该账号的 `agy models` 输出为准；模型选择器去掉其中的强度后缀，强度单独选。带后缀的 ID 仍可用，强度固定为后缀那一档。
 
@@ -43,7 +43,7 @@ Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版�
 & $cli auth login gemini
 ```
 
-已实测的范围（2026-12-22）：Claude Code 2.1.332 的文本、工具、只读、命令、交付、取消和用量；Codex CLI 0.172.0 的文本、工具、交付、取消和用量（Codex 的只读和命令还没验到）。限流、登录过期和 Claude 的额外用量熔断只做过模拟或脚本测试，显示待验证；Codex 不提供额度信号，额外用量显示未支持。CLI 版本一变，记录即失效。
+已实测的范围（2026-12-22）：Claude Code 2.1.332 和 Codex CLI 0.172.0 的文本、工具、终端命令、交付、取消和用量；Antigravity CLI 1.6.2 的文本、工具、终端命令、交付和用量（取消没验）。限流、登录过期和 Claude 的额外用量熔断只做过模拟或脚本测试，显示待验证；Codex 不提供额度信号，额外用量显示未支持。CLI 版本一变，记录即失效。
 
 重跑真实账号测试（默认忽略，需要订阅登录并消耗额度；一次只跑一家）：
 

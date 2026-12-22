@@ -129,6 +129,7 @@ impl Inspection {
                 self.live_log = Some(PathBuf::from(field("log")));
                 (format!("执行 · {}", field("name")), String::new())
             }
+            "unexpected_changes" => ("改了产品文件（未声明 writes，已保留）".into(), pretty("files")),
             "command_end" => (
                 format!("{} · 退出码 {}", field("name"), p["code"]),
                 field("error").into(),

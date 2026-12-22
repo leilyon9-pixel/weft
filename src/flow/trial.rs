@@ -327,8 +327,7 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
     effort::check(&agent_cfg.executor, &agent_cfg.model, &agent_cfg.effort)?;
 
     let mut trial_node = case.node.clone();
-    // Trials never mutate repository state or run side-effecting commands.
-    trial_node.writes = false;
+    // Commands that publish are not suggested to a trial.
     let mut blocked_commands = Vec::new();
     let mut allowed_commands = BTreeMap::new();
     for name in &trial_node.commands {
@@ -400,11 +399,11 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
             executor: &agent_cfg.executor,
             model: &agent_cfg.model,
             effort: &agent_cfg.effort,
-            writes: false,
+            writes: trial_node.writes,
             schema: agent::schema(&trial_node),
             product: &sandbox_product,
             dir: &sandbox_step,
-            system: &prompt::system_for(&trial_node, &agent_cfg.executor),
+            system: &prompt::system_for(&trial_node, &agent_cfg.executor, &commands_ref),
             prompt: &prompt_text,
             commands: commands_ref,
             env: &case.env,
@@ -444,15 +443,6 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
             } else {
                 "runtime"
             }),
-            outputs: BTreeMap::new(),
-            denied: agent_report.denied,
-            usage,
-        },
-        Ok(()) if agent_report.tampered => TrialOutcome {
-            status: StepStatus::Failed,
-            passed: false,
-            reason: "越权改动了工作流控制文件，已还原".into(),
-            failure_layer: Some("verdict"),
             outputs: BTreeMap::new(),
             denied: agent_report.denied,
             usage,

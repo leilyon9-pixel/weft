@@ -8,7 +8,8 @@ use super::{
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::{fmt::Write, fs, path::Path};
+use serde_json::json;
+use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
 
 const CONTENT_LIMIT: usize = 30_000;
 
@@ -21,13 +22,30 @@ pub struct PromptLayers {
     pub task: String,
 }
 
-pub fn system_for(node: &Node, executor: &str) -> String {
+/// `commands` are the node's declared ones by name, as far as they are known.
+pub fn system_for(node: &Node, executor: &str, commands: &BTreeMap<&str, Vec<String>>) -> String {
     let mut text = format!(
         "你执行一条工作流中的一个节点：{}。\n\n\
          - 当前目录是产品代码的一份独立副本。\n\
-         - 只依据任务给出的材料和当前目录里的内容工作。\n",
+         - 以任务给出的材料和当前目录里的内容为依据。\n",
         node.title
     );
+    if executor != "pi" {
+        text.push_str("- 你有完整权限：可以用终端、联网、读写任意路径，也可以用子代理、MCP、技能和插件。\n");
+        if node.writes {
+            text.push_str("- 这一步要交付代码改动，直接修改当前目录里的文件。\n");
+        }
+        if !commands.is_empty() {
+            text.push_str("- 项目常用命令（在终端里运行，也可以运行别的命令）：\n");
+            for (name, argv) in commands {
+                let _ = writeln!(text, "  - {name}：{}", json!(argv));
+            }
+        }
+        text.push_str(
+            "- 完成后严格按指定的 JSON Schema 输出全部产出字段（不要输出未声明的多余字段）。\n",
+        );
+        return text;
+    }
     text.push_str(if node.writes {
         "- 可以读、搜索和修改当前目录里的文件。\n"
     } else {
@@ -42,14 +60,16 @@ pub fn system_for(node: &Node, executor: &str) -> String {
             node.commands.join("、")
         );
     }
-    if executor == "pi" {
-        text.push_str("- 完成后调用 deliver 交出全部产出。没有交付就等于没有完成。\n");
-    } else {
-        text.push_str(
-            "- 完成后严格按指定的 JSON Schema 输出全部产出字段（不要输出未声明的多余字段）。\n",
-        );
-    }
+    text.push_str("- 完成后调用 deliver 交出全部产出。没有交付就等于没有完成。\n");
     text
+}
+
+/// The declared commands as written, for prompts shown outside a run.
+fn declared<'a>(workflow: &'a Workflow, node: &'a Node) -> BTreeMap<&'a str, Vec<String>> {
+    node.commands
+        .iter()
+        .filter_map(|name| Some((name.as_str(), workflow.commands.get(name)?.clone())))
+        .collect()
 }
 
 pub fn source_label(input: &Input, steps: &[Step]) -> String {
@@ -121,7 +141,7 @@ pub fn layers(
         .map(|a| a.executor.as_str())
         .unwrap_or("auto");
     Ok(PromptLayers {
-        system: system_for(node, executor),
+        system: system_for(node, executor, &declared(workflow, node)),
         role,
         bindings,
         task,
@@ -176,7 +196,7 @@ pub fn preview_definition(
         .map(|a| a.executor.as_str())
         .unwrap_or("auto");
     Ok(PromptLayers {
-        system: system_for(node, executor),
+        system: system_for(node, executor, &declared(workflow, node)),
         role,
         bindings,
         task,

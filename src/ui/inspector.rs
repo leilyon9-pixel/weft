@@ -587,7 +587,7 @@ impl App {
                 self.model_lists
                     .editor(ui, &executor, &mut draft.model, &mut draft.effort);
                 if node_role.is_none() {
-                    ui.checkbox(&mut draft.writes, "允许修改产品代码（writes）");
+                    ui.checkbox(&mut draft.writes, "交付代码改动（writes）");
                 }
             }
             if let Some(role) = &node_role {

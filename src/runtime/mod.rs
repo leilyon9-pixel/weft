@@ -6,7 +6,6 @@ mod codex;
 pub mod effort;
 pub(crate) mod executor;
 mod gemini;
-pub(crate) mod tools;
 
 use crate::{
     auth::{self, AccountSummary, AuthStatus, Provider},
@@ -97,7 +96,6 @@ pub struct Capabilities {
     pub text: Support,
     pub image: Support,
     pub tools: Support,
-    pub read_only: Support,
     pub commands: Support,
     pub structured_delivery: Support,
     pub cancel: Support,
@@ -127,12 +125,11 @@ const RECORDS: &str = include_str!("verified.json");
 
 impl Capabilities {
     /// Every capability: record name, label and level. The only list of them.
-    fn items(&mut self) -> [(&'static str, &'static str, &mut Support); 11] {
+    fn items(&mut self) -> [(&'static str, &'static str, &mut Support); 10] {
         [
             ("text", "文本", &mut self.text),
             ("image", "图片", &mut self.image),
             ("tools", "工具", &mut self.tools),
-            ("read_only", "只读", &mut self.read_only),
             ("commands", "命令", &mut self.commands),
             ("structured_delivery", "交付", &mut self.structured_delivery),
             ("cancel", "取消", &mut self.cancel),
@@ -221,7 +218,6 @@ fn capabilities_for(
         text: Support::Untested,
         image,
         tools: Support::Untested,
-        read_only: Support::Untested,
         commands: Support::Untested,
         structured_delivery: Support::Untested,
         cancel: Support::Untested,
