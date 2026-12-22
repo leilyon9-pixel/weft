@@ -224,19 +224,17 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             let [workflow] = exact(positional, "flow check WORKFLOW [--product PATH]")?;
             let workflow = flow::check(Path::new(workflow), product.map(Path::new))?;
             let nodes: Vec<_> = workflow.order().iter().map(|n| &n.id).collect();
-            let mut providers = std::collections::BTreeSet::new();
+            // Report the runtime each node really resolves to, not just its provider.
+            let mut capabilities = Vec::new();
             for node in workflow.nodes.iter().filter(|n| n.kind == flow::Kind::Agent) {
-                if let Ok(agent) = workflow.agent(node)
-                    && let Some(prefix) = agent.model.split('/').next()
-                    && let Some(provider) = weft::auth::Provider::from_model_prefix(prefix)
+                let agent = workflow.agent(node)?;
+                if let Some(found) =
+                    weft::auth::executor_capabilities(&agent.executor, &agent.model)?
+                    && !capabilities.contains(&found)
                 {
-                    providers.insert(provider);
+                    capabilities.push(found);
                 }
             }
-            let capabilities: Vec<_> = providers
-                .into_iter()
-                .map(weft::auth::capabilities)
-                .collect();
             let scope = match product {
                 Some(_) => "可以开始运行",
                 None => "没有问题。加 --product 再查产品仓库的条件",

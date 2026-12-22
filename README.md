@@ -6,10 +6,10 @@ Weft 是 Windows 原生工作流工作台。你可以在 Git 仓库中通过对�
 
 ## 构建与启动
 
-准备 Git、Rust stable（支持 2024 edition）和 Node.js 22.19+。执行模型节点和运行离线假模型测试都需要 Pi 1.6.1。推荐按以下方式安装到 Weft 的本地运行时目录。
+准备 Git、Rust stable（支持 2024 edition）和 Node.js 22.19+。模型节点默认由官方 Claude Code 和 Codex CLI 执行；离线假模型测试和过渡期的 `"executor": "pi"` 仍需要 Pi 1.6.1。推荐按以下方式安装到 Weft 的本地运行时目录。
 
 ```powershell
-npm.cmd install --prefix "$env:LOCALAPPDATA\Weft\runtime" @earendil-works/pi-coding-agent@1.6.1
+npm.cmd install --prefix "$env:LOCALAPPDATA\Weft\runtime" @anthropic-ai/claude-code @openai/codex @earendil-works/pi-coding-agent@1.6.1
 ./build.ps1
 ./build.ps1 -Test
 $cli = './target/release/weft-cli.exe'
@@ -28,9 +28,11 @@ $cli = './target/release/weft-cli.exe'
 
 | 账号 | 执行路径 | 工作流模型示例 |
 | --- | --- | --- |
-| Claude | Pi 的 Anthropic OAuth | `anthropic/claude-opus-5-5` |
-| GPT | Pi 的 ChatGPT OAuth | `openai-codex/gpt-6.2-sol` |
-| Gemini | Antigravity CLI 的 Google OAuth，Pi 负责工具循环 | `google/gemini-4-neon-low` |
+| Claude | Claude Code CLI 的 claude.ai 订阅 OAuth | `anthropic/claude-opus-5-5` |
+| GPT | Codex CLI 的 ChatGPT OAuth | `openai-codex/gpt-6.2-sol` |
+| Gemini | Antigravity CLI 的 Google OAuth，只用于只读且没有命令的节点 | `google/gemini-4-neon-low` |
+
+Agent 节点只能做工作流声明的事：只读节点不能改文件，写入节点只能改产品副本；命令只能按名称运行 `commands` 里声明的那几条，参数不可改；其他节点和共享角色的正文读不到，`files` 列出的除外。越权的调用被拒绝并记在步骤的 `denied` 里。`auth status` 和 `flow check` 中的能力状态只在 `src/runtime/verified.json` 有本机 CLI 版本的真实账号记录时才显示「已实测」，否则显示「待验证」。
 
 Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版本。可使用 PATH 上的 `agy`、`%LOCALAPPDATA%\agy\bin\agy.exe` 或 `%LOCALAPPDATA%\Weft\runtime\antigravity\antigravity.exe`。模型 ID 以该账号的 `agy models` 输出为准。
 

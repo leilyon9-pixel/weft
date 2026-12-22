@@ -1,7 +1,7 @@
 //! Unified headless executor abstractions shared by Claude, Codex and Antigravity CLIs.
 
-use super::{Provider, claude, codex, gemini};
-use crate::runner::Limit;
+use super::{Provider, claude, codex, gemini, tools};
+use crate::runner::{BILLING_KEYS, Limit};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -99,7 +99,10 @@ pub(crate) struct Request<'a> {
     pub model: &'a str,
     pub effort: &'a str,
     pub writes: bool,
-    pub has_commands: bool,
+    /// Declared commands by name, fully expanded. Run only through node-tools.
+    pub commands: &'a BTreeMap<&'a str, Vec<String>>,
+    /// Files inside the product the agent's own tools must not read.
+    pub protected: &'a [tools::Protected],
     pub schema: &'a Value,
     pub product: &'a Path,
     pub dir: &'a Path,
@@ -117,6 +120,49 @@ pub(crate) struct Outcome {
     pub structured: Option<Value>,
     pub usage: Usage,
     pub extra_usage: bool,
+    /// Tool calls the CLI itself refused.
+    pub denied: Vec<String>,
+}
+
+/// Writes this step's node-tools configuration and returns its path.
+pub(crate) fn node_tools(req: &Request<'_>, read: bool) -> Result<PathBuf> {
+    let config = tools::Config {
+        product: req.product.to_path_buf(),
+        commands: req
+            .commands
+            .iter()
+            .map(|(name, argv)| ((*name).to_owned(), argv.clone()))
+            .collect(),
+        env: req.env.clone(),
+        logs: req.dir.join("commands"),
+        denied: req.dir.join(DENIED),
+        read,
+        readable: req.readable.to_vec(),
+        protected: req.protected.to_vec(),
+    };
+    let path = req.dir.join("node-tools.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&config)?)?;
+    Ok(path)
+}
+
+const DENIED: &str = "denied.jsonl";
+
+/// Refusals node-tools recorded during the step.
+pub(crate) fn tool_denials(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(DENIED))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<String>(line).ok())
+        .collect()
+}
+
+/// Names of the variables a CLI should pass on to node-tools, whose commands
+/// need the user's normal environment. Billing keys are never forwarded.
+pub(crate) fn forwarded_env() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| !BILLING_KEYS.iter().any(|key| key.eq_ignore_ascii_case(name)))
+        .collect()
 }
 
 /// Runs one stateless headless turn on the selected official CLI.
@@ -137,7 +183,7 @@ pub(crate) fn run(
 /// Collects unique readable parent directories outside `product`.
 pub(crate) fn extra_readable_dirs(product: &Path, readable: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let prod = std::fs::canonicalize(product).unwrap_or_else(|_| product.to_path_buf());
+    let prod = tools::real(product);
     for path in readable {
         let dir = if path.is_dir() {
             path.to_path_buf()
@@ -149,8 +195,9 @@ pub(crate) fn extra_readable_dirs(product: &Path, readable: &[PathBuf]) -> Vec<P
         if !dir.exists() {
             continue;
         }
-        let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
-        if canon.starts_with(&prod) {
+        let canon = tools::real(&dir);
+        // Never open the product's own directory or anything above it.
+        if canon.starts_with(&prod) || prod.starts_with(&canon) {
             continue;
         }
         if !dirs.contains(&canon) {

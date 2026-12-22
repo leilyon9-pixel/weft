@@ -5,3 +5,5 @@ pub mod runner;
 mod runtime;
 pub mod sys;
 pub mod view_control;
+
+pub use runtime::tools::serve as serve_node_tools;

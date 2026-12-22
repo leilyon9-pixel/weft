@@ -1,6 +1,8 @@
 //! Shared subscription status. Credentials stay in the official clients.
 use crate::runtime;
-pub use crate::runtime::{Capabilities, Support, VERIFIED_PI_VERSION, capabilities};
+pub use crate::runtime::{
+    Capabilities, Record, Support, VERIFIED_PI_VERSION, capabilities, executor_capabilities,
+};
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use std::{

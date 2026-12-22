@@ -1,12 +1,16 @@
 //! Dispatches agent nodes and read-only chats to the resolved executor
 //! (official stateless CLIs by default, with transitional Pi 1.6.1 compatibility).
 
-use super::definition::{Give, Kind, Node, Workflow};
+use super::{
+    Input,
+    definition::{Give, Kind, Node, Workflow},
+};
 use crate::{
     runner::{Limit, Pipe, packaged_with_env, pi_turn},
     runtime::{
         self,
         executor::{self, ExecutorKind},
+        tools,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -25,27 +29,35 @@ const EXTENSION: &str = include_str!("../../assets/weft-node.mjs");
 pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
     let mut pairs = BTreeSet::new();
     let mut needs_pi = false;
+    let mut problems = Vec::new();
     for node in workflow.nodes.iter().filter(|n| n.kind == Kind::Agent) {
         let agent = workflow.agent(node)?;
         let Some(provider) = agent.model.split('/').next() else {
             continue;
         };
+        if let Ok((ExecutorKind::Agy, _)) = executor::resolve(&agent.executor, &agent.model)
+            && let Err(error) = agy_scope(node.writes, !node.commands.is_empty())
+        {
+            problems.push(format!("节点 {}：{error}", node.id));
+        }
         if agent.executor == "pi" || provider == "local" {
             needs_pi = true;
         }
         pairs.insert((agent.executor.as_str(), provider));
     }
     if pairs.is_empty() {
-        return Ok(vec![]);
+        return Ok(problems);
     }
-    let mut problems = Vec::new();
-    if needs_pi
-        && let Err(error) = runtime::require_pi()
-    {
-        problems.push(format!("需要 Pi 1.6.1：{error}"));
-    }
+    let pi_missing = needs_pi
+        && match runtime::require_pi() {
+            Ok(()) => false,
+            Err(error) => {
+                problems.push(format!("需要 Pi 1.6.1：{error}"));
+                true
+            }
+        };
     for (exec, provider) in pairs {
-        if exec == "pi" && !problems.is_empty() && needs_pi {
+        if exec == "pi" && pi_missing {
             continue;
         }
         if let Err(err) = runtime::preflight_for(exec, provider) {
@@ -74,7 +86,8 @@ pub(super) struct Job<'a> {
     pub env: &'a BTreeMap<String, String>,
     /// Files outside the product copy that may be read.
     pub readable: Vec<PathBuf>,
-    /// Block active reads into `workflows/*/nodes/*` unless explicitly allowed.
+    /// Pi only: block active reads into `workflows/*/nodes/*` unless explicitly
+    /// allowed. Official CLIs always block other nodes' bodies.
     pub isolate_workflows: bool,
     pub allowed_files: Vec<String>,
     pub allow_extra_usage: bool,
@@ -117,6 +130,8 @@ pub(super) struct Report {
     pub denied: Vec<String>,
     pub usage: Usage,
     pub extra_usage: bool,
+    /// The agent changed files it may not touch; they were put back.
+    pub tampered: bool,
 }
 
 impl Report {
@@ -133,22 +148,47 @@ pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)
     if kind == ExecutorKind::Pi {
         return run_pi(job, report, activity);
     }
+    // Official CLIs have no hook into their tools, so every node is isolated
+    // through permission rules (Claude) or node-tools (Codex).
+    let originals = protected_files(job.product, &job.allowed_files)?
+        .into_iter()
+        .map(|path| Ok((fs::read(&path)?, path)))
+        .collect::<Result<Vec<_>>>()?;
+    let protected: Vec<_> = originals
+        .iter()
+        .map(|(bytes, path)| tools::Protected {
+            path: path.clone(),
+            digest: tools::digest(bytes),
+        })
+        .collect();
+    if kind == ExecutorKind::Agy {
+        agy_scope(job.writes, !job.commands.is_empty())?;
+        ensure!(
+            protected.is_empty(),
+            "Antigravity 无法拦截读取其他节点正文，产品副本含工作流或角色正文时不能使用"
+        );
+    }
     let provider_prefix = job.model.split('/').next().unwrap_or_default();
     runtime::preflight_for(job.executor, provider_prefix)?;
 
+    let logs = job.dir.join("commands");
+    fs::create_dir_all(&logs)?;
+    let mut readable = job.readable.clone();
+    readable.push(logs);
     let mut outcome = executor::Outcome::default();
     let req = executor::Request {
         model: &model_id,
         effort: job.effort,
         writes: job.writes,
-        has_commands: !job.commands.is_empty(),
+        commands: &job.commands,
+        protected: &protected,
         schema: &job.schema,
         product: job.product,
         dir: job.dir,
         system: job.system,
         prompt: job.prompt,
         env: job.env,
-        readable: &job.readable,
+        readable: &readable,
         allow_extra_usage: job.allow_extra_usage,
         limit: job.limit.clone(),
         emit: job.emit,
@@ -156,9 +196,122 @@ pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)
     let result = executor::run(kind, &req, &mut outcome, activity);
     report.usage.add(&Usage::from_exec(&outcome.usage));
     report.extra_usage |= outcome.extra_usage;
+    report.denied.extend(outcome.denied);
+    report.denied.extend(executor::tool_denials(job.dir));
+    restore_protected(job.product, &originals, report)?;
     result?;
     if let Some(raw) = outcome.structured {
         report.outputs = Some(executor::validate_delivery(raw, &job.schema)?);
+    }
+    Ok(())
+}
+
+/// Antigravity cannot confine writes or commands to what a node declares.
+fn agy_scope(writes: bool, commands: bool) -> Result<()> {
+    ensure!(
+        !writes && !commands,
+        "Antigravity 无法把写入和命令限定在声明范围内，只能用于只读且没有命令的节点"
+    );
+    Ok(())
+}
+
+/// Other nodes' and roles' bodies in the product copy that this node's own
+/// tools must not read: `workflows/*/nodes/**` and `roles/**/*.md`, except
+/// what the node lists in `files`. They stay on disk for declared commands.
+fn protected_files(product: &Path, allowed_files: &[String]) -> Result<Vec<PathBuf>> {
+    let normalize = |rel: &str| {
+        rel.replace('\\', "/")
+            .trim_start_matches("./")
+            .to_ascii_lowercase()
+    };
+    let allowed: BTreeSet<String> = allowed_files.iter().map(|p| normalize(p)).collect();
+    let mut found = Vec::new();
+    let workflows = product.join("workflows");
+    if workflows.is_dir() {
+        for workflow in fs::read_dir(&workflows)? {
+            collect_files(&workflow?.path().join("nodes"), &mut found)?;
+        }
+    }
+    let mut roles = Vec::new();
+    collect_files(&product.join("roles"), &mut roles)?;
+    found.extend(
+        roles
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))),
+    );
+    Ok(found
+        .into_iter()
+        .filter(|path| {
+            let rel = path.strip_prefix(product).unwrap_or(path);
+            !allowed.contains(&normalize(&rel.to_string_lossy()))
+        })
+        .collect())
+}
+
+/// Puts back protected files the agent changed, deleted or moved, and marks
+/// the step as overreaching. The caller reverts the rest of the step's changes,
+/// such as a moved copy.
+fn restore_protected(
+    product: &Path,
+    originals: &[(Vec<u8>, PathBuf)],
+    report: &mut Report,
+) -> Result<()> {
+    for (bytes, path) in originals {
+        if fs::read(path).ok().as_ref() == Some(bytes) {
+            continue;
+        }
+        fs::write(path, bytes)?;
+        let rel = path.strip_prefix(product).unwrap_or(path);
+        report.denied.push(format!(
+            "越权：工作流控制文件 {} 被改动、删除或移走，已还原",
+            rel.to_string_lossy().replace('\\', "/")
+        ));
+        report.tampered = true;
+    }
+    Ok(())
+}
+
+/// Copies of this step's materials in a directory that holds nothing else.
+/// Official CLIs can only be given whole directories to read, and the
+/// materials' own directories also hold other nodes' files. Pi reads the
+/// originals as before.
+pub(super) fn materials(
+    executor: &str,
+    model: &str,
+    dir: &Path,
+    inputs: &[Input],
+) -> Result<Vec<Input>> {
+    if executor::resolve(executor, model)?.0 == ExecutorKind::Pi {
+        return Ok(inputs.to_vec());
+    }
+    let materials = dir.join("materials");
+    fs::create_dir_all(&materials)?;
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(index, input)| {
+            let name = input.path.file_name().context("材料没有文件名")?;
+            let copy = materials.join(format!("{}-{}", index + 1, name.to_string_lossy()));
+            fs::copy(&input.path, &copy)?;
+            Ok(Input {
+                path: copy,
+                ..input.clone()
+            })
+        })
+        .collect()
+}
+
+fn collect_files(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            collect_files(&entry.path(), found)?;
+        } else {
+            found.push(entry.path());
+        }
     }
     Ok(())
 }
@@ -378,7 +531,8 @@ pub(super) fn chat(
         model: &model_id,
         effort: "off",
         writes: false,
-        has_commands: false,
+        commands: &BTreeMap::new(),
+        protected: &[],
         schema: &envelope_schema,
         product,
         dir: dir.path(),

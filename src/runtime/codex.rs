@@ -2,11 +2,14 @@
 
 use super::{
     AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
-    executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
+    executor::{
+        Outcome, Request, Usage, classify_error, forwarded_env, node_tools,
+        parse_structured_text,
+    },
 };
 use crate::{
-    runner::{Pipe, probe_combined, subscription_env},
-    sys::{command, data_dir},
+    runner::{Pipe, probe, probe_combined, subscription_env},
+    sys::{cli_exe, command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -181,6 +184,54 @@ impl RuntimeAdapter for Codex {
             client: None,
         })
     }
+
+    fn version_output(&self) -> Result<String> {
+        let mut cmd = codex_cmd(&Default::default())?;
+        cmd.current_dir(std::env::temp_dir()).arg("--version");
+        Ok(probe_combined(&mut cmd)?.1)
+    }
+}
+
+/// Built-in Codex tools a node never gets (checked against `codex features list`).
+/// Sub-agents would run outside node-tools, so every way to spawn or talk to
+/// one is off too.
+const DISABLED_FEATURES: [&str; 14] = [
+    "shell_tool",
+    "apps",
+    "plugins",
+    "goals",
+    "image_generation",
+    "tool_suggest",
+    "browser_use",
+    "computer_use",
+    "multi_agent",
+    "multi_agent_v2",
+    "multi_agent_v2_dynamic_tools",
+    "runtime_agent_instances",
+    "agent_message_board",
+    "agent_message_board_mcp",
+];
+
+/// Codex gives some models sub-agent tools through the catalog's
+/// `multi_agent_version`, whatever the feature flags say. Sub-agents would work
+/// outside node-tools, so the node gets the catalog without that field.
+fn model_catalog(req: &Request<'_>) -> Result<PathBuf> {
+    let mut cmd = codex_cmd(req.env)?;
+    cmd.current_dir(std::env::temp_dir()).args(["debug", "models"]);
+    let (status, out) = probe(&mut cmd)?;
+    ensure!(status.success(), "无法读取 Codex 模型目录，没有启动节点以免它拿到子代理工具");
+    let mut catalog: Value = serde_json::from_str(&out).context("Codex 模型目录不是 JSON")?;
+    for model in catalog["models"]
+        .as_array_mut()
+        .context("Codex 模型目录缺少 models")?
+    {
+        if let Some(model) = model.as_object_mut() {
+            model.remove("multi_agent_version");
+        }
+    }
+    let file = req.dir.join("codex-models.json");
+    fs::write(&file, serde_json::to_vec(&catalog)?)?;
+    Ok(file)
 }
 
 fn map_effort(effort: &str) -> &'static str {
@@ -208,19 +259,54 @@ pub(crate) fn run(
     cmd.args([
         "exec",
         "--ephemeral",
+        // Trial copies are plain directories, not Git repositories.
+        "--skip-git-repo-check",
         "--ignore-user-config",
         "--ignore-rules",
         "-c",
         "project_doc_max_bytes=0",
         "-c",
         &format!("model_reasoning_effort=\"{}\"", map_effort(req.effort)),
-        "-s",
-        if req.writes {
-            "workspace-write"
-        } else {
-            "read-only"
-        },
+        "-c",
+        "web_search=\"disabled\"",
     ]);
+    // No shell: commands run only through node-tools, which also provides the
+    // read tools. Connectors, plugins and other built-ins are outside any node's
+    // declared scope.
+    for feature in DISABLED_FEATURES {
+        cmd.args(["--disable", feature]);
+    }
+    cmd.arg("-c").arg(format!(
+        "model_catalog_json={}",
+        json!(model_catalog(req)?)
+    ));
+    if req.writes {
+        // The system temp directories are writable by default; keep writes in
+        // the product copy.
+        cmd.args([
+            "-s",
+            "workspace-write",
+            "-c",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "-c",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+        ]);
+    } else {
+        cmd.args(["-s", "read-only"]);
+    }
+    let config = node_tools(req, true)?;
+    let toml = |value: Value| value.to_string();
+    let server = |key: &str, value: String| format!("mcp_servers.weft.{key}={value}");
+    for setting in [
+        server("command", toml(json!(cli_exe()?))),
+        server("args", toml(json!(["node-tools", config]))),
+        server("env_vars", toml(json!(forwarded_env()))),
+        server("default_tools_approval_mode", toml(json!("approve"))),
+        server("startup_timeout_sec", "30".into()),
+        server("tool_timeout_sec", req.limit.timeout.as_secs().to_string()),
+    ] {
+        cmd.arg("-c").arg(setting);
+    }
     #[cfg(windows)]
     {
         cmd.args([
@@ -355,6 +441,13 @@ pub(crate) fn run(
     }
 
     let status = pipe.wait_status()?;
+    // Codex reports patches its sandbox refused only on stderr.
+    outcome.denied.extend(
+        pipe.stderr_summary()
+            .lines()
+            .filter_map(|line| line.split_once("error=patch rejected: "))
+            .map(|(_, reason)| format!("apply_patch 被拒 {reason}")),
+    );
     if let Some(err) = turn_error {
         bail!("{}", classify_error("Codex", &err));
     }

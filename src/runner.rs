@@ -53,23 +53,26 @@ pub(crate) fn packaged_with_env(
     Ok(cmd)
 }
 
+/// Credentials that would bill per request instead of the subscription.
+pub(crate) const BILLING_KEYS: [&str; 13] = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "AGY_ADC_AUTH",
+    "GOOGLE_GEMINI_BASE_URL",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_BASE_URL",
+];
+
 /// Always apply this after workflow overrides, including on login and preflight.
 pub(crate) fn subscription_env(cmd: &mut Command) -> &mut Command {
-    for key in [
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_OAUTH_TOKEN",
-        "ANTHROPIC_FEDERATION_RULE_ID",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_GENAI_USE_VERTEXAI",
-        "AGY_ADC_AUTH",
-        "GOOGLE_GEMINI_BASE_URL",
-        "OPENAI_BASE_URL",
-        "ANTHROPIC_BASE_URL",
-    ] {
+    for key in BILLING_KEYS {
         cmd.env_remove(key);
     }
     cmd
@@ -95,7 +98,8 @@ pub(crate) fn probe_combined(cmd: &mut Command) -> Result<(ExitStatus, String, S
             .stdout(Stdio::piped())
             .spawn()?,
     );
-    let mut stdout = tree.0.stdout.take().unwrap().take(64 * 1024);
+    // Room for Codex's model catalog, which is close to 1 MiB.
+    let mut stdout = tree.0.stdout.take().unwrap().take(4 * 1024 * 1024);
     let mut stderr = tree.0.stderr.take().unwrap().take(64 * 1024);
     let read_out = thread::spawn(move || {
         let mut text = String::new();
