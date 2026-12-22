@@ -5,7 +5,7 @@ use super::{
     executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
 };
 use crate::{
-    runner::{Pipe, probe, subscription_env},
+    runner::{Pipe, client_env, probe},
     sys::{command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -55,8 +55,7 @@ fn agy_with_env(env: &std::collections::BTreeMap<String, String>) -> Result<Comm
     } else {
         command(path)
     };
-    cmd.envs(env);
-    subscription_env(&mut cmd);
+    client_env(&mut cmd, env);
     Ok(cmd)
 }
 

@@ -2,6 +2,8 @@ use crate::sys::{command, data_dir};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -33,7 +35,7 @@ pub fn packaged(name: &str) -> Result<Command> {
 
 pub(crate) fn packaged_with_env(
     name: &str,
-    env: &std::collections::BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
 ) -> Result<Command> {
     let rel = match name {
         "pi" => "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
@@ -167,6 +169,38 @@ pub(crate) fn subscription_env(cmd: &mut Command) -> &mut Command {
         cmd.env_remove(key);
     }
     cmd
+}
+
+/// Variables the official clients find their saved login by. A workflow may set
+/// them for its commands, never for a client.
+const LOGIN_DIR_KEYS: [&str; 7] = [
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CODEX_HOME",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "USERPROFILE",
+    "APPDATA",
+];
+
+/// What Weft itself inherited for each of them, `None` when unset.
+pub(crate) fn inherited_login_dirs() -> impl Iterator<Item = (&'static str, Option<OsString>)> {
+    LOGIN_DIR_KEYS
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+}
+
+/// Environment of an official client: the workflow's `env`, except where the
+/// login is found, and nothing that bypasses the subscription.
+pub(crate) fn client_env(cmd: &mut Command, env: &BTreeMap<String, String>) {
+    cmd.envs(env);
+    for (key, value) in inherited_login_dirs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    subscription_env(cmd);
 }
 
 /// Bound probes so a stalled OAuth refresh cannot permanently lock the menu.

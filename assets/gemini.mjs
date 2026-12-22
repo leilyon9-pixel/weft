@@ -20,7 +20,17 @@ const settings = {
   permissions: { deny: ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"] },
 };
 
-async function request(client, model, context, options) {
+// The login directories are the ones Weft inherited: the workflow's env, which
+// this process carries for its commands, must not move the client's login.
+function clientEnv(loginDirs) {
+  const fold = (name) => (process.platform === "win32" ? name.toUpperCase() : name);
+  const moved = new Set(Object.keys(loginDirs).map(fold));
+  const kept = Object.entries(process.env).filter(([name]) => !moved.has(fold(name)));
+  const inherited = Object.entries(loginDirs).filter(([, value]) => value !== null);
+  return Object.fromEntries([...kept, ...inherited]);
+}
+
+async function request(client, env, model, context, options) {
   if (options.apiKey) throw new Error("拒绝使用外部凭据调用 Gemini");
   const names = getCurrentTools(context.messages).map((tool) => tool.name);
   const schema = {
@@ -46,7 +56,7 @@ async function request(client, model, context, options) {
     const stdout = await new Promise((resolve, reject) => {
       const script = client.endsWith(".mjs");
       const child = execFile(script ? process.execPath : client, script ? [client, ...args] : args,
-        { cwd, windowsHide: true, signal: options.signal, maxBuffer: 16 * 1024 * 1024 },
+        { cwd, env, windowsHide: true, signal: options.signal, maxBuffer: 16 * 1024 * 1024 },
         (err, out) => err ? reject(new Error("Gemini 调用失败，请检查 Google OAuth、模型和额度")) : resolve(out));
       child.stdin.on("error", () => reject(new Error("Gemini 输入通道已关闭")));
       child.stdin.end(JSON.stringify(data) + "\n");
@@ -63,7 +73,8 @@ async function request(client, model, context, options) {
   }
 }
 
-export function registerGemini(pi, id, client) {
+export function registerGemini(pi, id, client, loginDirs) {
+  const env = clientEnv(loginDirs);
   const provider = "weft-gemini";
   const api = "weft-agy";
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -74,7 +85,7 @@ export function registerGemini(pi, id, client) {
       usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
     };
     events.push({ type: "start", partial: msg });
-    request(client, model, context, options).then(({ action, usage }) => {
+    request(client, env, model, context, options).then(({ action, usage }) => {
       const args = JSON.parse(action.arguments);
       const call = { type: "toolCall", id: randomUUID(), name: action.tool, arguments: args };
       Object.assign(msg.usage, {

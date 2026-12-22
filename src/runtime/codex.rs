@@ -8,7 +8,7 @@ use super::{
     },
 };
 use crate::{
-    runner::{Pipe, probe, probe_combined, subscription_env},
+    runner::{Pipe, client_env, probe, probe_combined},
     sys::{cli_exe, command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -65,8 +65,7 @@ fn codex_cmd(env: &std::collections::BTreeMap<String, String>) -> Result<Command
     } else {
         command(path)
     };
-    cmd.envs(env);
-    subscription_env(&mut cmd);
+    client_env(&mut cmd, env);
     Ok(cmd)
 }
 

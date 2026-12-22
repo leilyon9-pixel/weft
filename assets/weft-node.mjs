@@ -48,7 +48,7 @@ export default async function (pi) {
   const { provider, model, client } = config.adapter;
   if (provider === "weft-gemini") {
     const { registerGemini } = await import("./gemini.mjs");
-    registerGemini(pi, model, client);
+    registerGemini(pi, model, client, config.login_dirs);
   }
 
   // Check the actual resolved model inside the process, including resumed runs.

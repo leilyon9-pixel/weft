@@ -6,7 +6,7 @@ use super::{
     definition::{Give, Kind, Node, Workflow},
 };
 use crate::{
-    runner::{Limit, Pipe, packaged_with_env, pi_turn},
+    runner::{Limit, Pipe, inherited_login_dirs, packaged_with_env, pi_turn},
     runtime::{
         self,
         executor::{self, ExecutorKind},
@@ -410,6 +410,9 @@ pub(super) fn start(
         &config,
         serde_json::to_string_pretty(&json!({
             "adapter": adapter,
+            "login_dirs": inherited_login_dirs()
+                .map(|(key, value)| (key, value.map(|v| v.to_string_lossy().into_owned())))
+                .collect::<BTreeMap<_, _>>(),
             "tools": tools,
             "readable": readable,
             "commands": job.commands,

@@ -9,7 +9,7 @@ use super::{
     tools,
 };
 use crate::{
-    runner::{Pipe, probe_combined, subscription_env},
+    runner::{Pipe, client_env, probe_combined},
     sys::{cli_exe, command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -82,8 +82,7 @@ fn claude_cmd(env: &std::collections::BTreeMap<String, String>) -> Result<Comman
     } else {
         command(path)
     };
-    cmd.envs(env);
-    subscription_env(&mut cmd);
+    client_env(&mut cmd, env);
     Ok(cmd)
 }
 
