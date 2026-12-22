@@ -624,7 +624,8 @@ impl Workflow {
     }
 
     /// The agent a new node needs written on it: none while the workflow has a
-    /// default, else another node's, else `DEFAULT_MODEL`.
+    /// default, else another node's, else `DEFAULT_MODEL`. The service tier is
+    /// that node's own choice and is not taken along.
     fn agent_for_new(&self) -> Option<Agent> {
         if self.agent.is_some() {
             return None;
@@ -632,6 +633,10 @@ impl Workflow {
         self.nodes
             .iter()
             .find_map(|n| n.agent.clone())
+            .map(|agent| Agent {
+                service_tier: service_tier::follow(),
+                ..agent
+            })
             .or_else(|| {
                 Some(Agent {
                     executor: default_executor(),

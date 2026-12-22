@@ -596,7 +596,16 @@ fn drawn_lines_and_default_nodes_keep_the_graph_sound() -> Result<()> {
 
     // A body file already in the folder keeps its name from a new node.
     std::fs::write(dir.join("nodes/agent.md"), "用户的文件")?;
+    // Without a default agent a new node takes another's, but not its tier.
+    let mut json = serde_json::to_value(&workflow)?;
+    json.as_object_mut().context("定义")?.remove("agent");
+    json["nodes"][0]["agent"] = serde_json::json!({"executor":"auto",
+        "model":"openai-codex/gpt-5.4","effort":"medium","service_tier":"fast"});
+    workflow = serde_json::from_value(json)?;
     assert_eq!(workflow.add_default_node(dir, Kind::Agent)?, "agent2");
+    let new = serde_json::to_value(workflow.node("agent2")?)?;
+    assert_eq!(new["agent"]["model"], "openai-codex/gpt-5.4");
+    assert!(new["agent"].get("service_tier").is_none(), "{new}");
     assert_eq!(workflow.add_default_node(dir, Kind::Human)?, "confirm");
     Ok(())
 }

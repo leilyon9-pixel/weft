@@ -289,7 +289,15 @@ impl App {
         let widget = box_id(&dir, self.canvas.selected, &field);
         let mut text = match &self.work.typing {
             Some(typing) if typing.widget == widget => typing.text.clone(),
-            _ => current.to_owned(),
+            _ => {
+                // The box may have been another node's, and undoing in it must
+                // not bring back that one's text.
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), widget) {
+                    state.clear_undoer();
+                    state.store(ui.ctx(), widget);
+                }
+                current.to_owned()
+            }
         };
         let input = match field.rows() {
             None => egui::TextEdit::singleline(&mut text),
@@ -1314,6 +1322,35 @@ mod tests {
         ui.type_text(&mut app, "新标题");
         ui.key(&mut app, Key::Enter, Modifiers::NONE);
         assert_eq!(disk(&dir).node("design")?.title, "新标题");
+        Ok(())
+    }
+
+    #[test]
+    fn undoing_in_a_box_never_brings_text_of_another_node() -> Result<()> {
+        let (_repo, dir, ctx, mut app, mut ui) = window()?;
+        let nodes = disk(&dir).nodes;
+        let last = nodes.last().context("节点")?.clone();
+        // A node added after the last one takes its place once that is gone.
+        app.perform(edit::Command::Copy(last.id.clone()));
+        ui.settle(&mut app);
+        let copy = app.canvas.selected_id().context("副本")?.to_owned();
+        fill(&mut ui, &mut app, &ctx, Field::Title, "副本");
+        app.layout.max = true;
+        ui.size = vec2(1180., 4000.);
+        app.choose_node(&last.id, false)?;
+        ui.settle(&mut app);
+        fill(&mut ui, &mut app, &ctx, Field::Title, "前一个节点");
+        app.perform(edit::Command::Delete(last.id.clone()));
+        ui.settle(&mut app);
+        assert!(disk(&dir).node(&last.id).is_err(), "{}", app.status);
+        app.choose_node(&copy, false)?;
+        ui.settle(&mut app);
+        write(&mut ui, &mut app, &ctx, Field::Title, "改过");
+        for _ in 0..5 {
+            ui.key(&mut app, Key::Z, Modifiers::COMMAND);
+            let typing = app.work.typing.as_ref().context("输入")?;
+            assert!(["副本", "改过"].contains(&typing.text.as_str()), "{}", typing.text);
+        }
         Ok(())
     }
 
