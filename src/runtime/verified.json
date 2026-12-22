@@ -1,1 +1,16 @@
-[]
+[
+  {
+    "runtime": "claude-cli",
+    "version": "2.1.332",
+    "date": "2026-12-22",
+    "items": ["text", "tools", "read_only", "commands", "structured_delivery", "cancel", "usage_events"],
+    "evidence": "tests/real_cli: claude_workflow, claude_read_only, claude_limits, claude_stop"
+  },
+  {
+    "runtime": "codex-cli",
+    "version": "0.172.0",
+    "date": "2026-12-22",
+    "items": ["commands", "cancel"],
+    "evidence": "tests/real_cli: codex_limits, codex_stop"
+  }
+]
