@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use weft::{
     effort,
-    flow::{self, Agent, Apply, Conversation, SavedMessage, Scope, Speaker},
+    flow::{self, Agent, Apply, Conversation, NodeSubject, SavedMessage, Scope, Speaker},
 };
 
 /// What a conversation without a title is called.
@@ -26,6 +26,10 @@ pub(super) struct Panel {
     scope: Option<Scope>,
     /// Empty until the conversation is stored and named.
     title: String,
+    /// The node the conversation is about, if it is about one.
+    subject: Option<NodeSubject>,
+    /// The conversation to go back to from a node conversation, and its scope.
+    back: Option<(Current, Scope)>,
     /// Every project's conversations, for the sidebar.
     pub(super) listed: Vec<Conversation>,
     /// The data version and time `listed` was read at.
@@ -104,8 +108,9 @@ impl Panel {
     }
 
     pub(super) fn current_name(&self) -> String {
-        match self.current {
-            Some(Current::Saved(id)) => self.name_of(id, &self.title),
+        match (&self.current, &self.subject) {
+            (Some(Current::Saved(id)), _) => self.name_of(*id, &self.title),
+            (_, Some(subject)) => subject.title.clone(),
             _ => UNNAMED.into(),
         }
     }
@@ -116,10 +121,17 @@ impl Panel {
     }
 
     fn select(&mut self, current: Current, scope: Scope, choice: (String, String)) {
-        if let (Some(previous), Some(c)) = (self.current.take(), self.composer.take())
+        let previous = self.current.take();
+        if let (Some(previous), Some(c)) = (&previous, self.composer.take())
             && !c.text().is_empty()
         {
-            self.drafts.push((previous, c.text()));
+            self.drafts.push((previous.clone(), c.text()));
+        }
+        if matches!(scope, Scope::Node { .. })
+            && let (Some(previous), Some(from @ Scope::Architect { .. })) =
+                (previous, self.scope.take())
+        {
+            self.back = Some((previous, from));
         }
         let mut composer = composer::Composer::new("");
         if let Some(i) = self.drafts.iter().position(|(key, _)| key == &current) {
@@ -178,7 +190,94 @@ impl App {
         let agent = self.scope_agent(&scope);
         let choice = flow::chat_choice(agent.as_ref(), (&saved.0, &saved.1), None, None);
         self.chat.select(current, scope, choice);
+        self.refresh_subject();
         self.sync_chat()
+    }
+
+    /// Takes up the node's names again, which a changed definition may alter.
+    pub(super) fn refresh_subject(&mut self) {
+        self.chat.subject = self
+            .db
+            .as_ref()
+            .zip(self.chat.scope.as_ref())
+            .and_then(|(db, scope)| db.subject(scope));
+        self.chat.version = None;
+        self.chat.listed_at = None;
+    }
+
+    /// Whether the canvas has this definition or run on it.
+    fn shows_workflow(&self, workflow: &Path, run_id: Option<i64>) -> bool {
+        let absolute = |path: &Path| std::path::absolute(path).ok();
+        self.work.preview.is_none()
+            && self.work.run_id == run_id
+            && self
+                .work
+                .dir
+                .as_deref()
+                .is_some_and(|dir| absolute(dir) == absolute(workflow))
+    }
+
+    /// The node on the canvas that the conversation is about.
+    pub(super) fn talking_node(&self) -> Option<String> {
+        match &self.chat.scope {
+            Some(Scope::Node {
+                project,
+                workflow,
+                run_id,
+                node_id,
+            }) if self.project.as_deref() == Some(project.as_path())
+                && self.shows_workflow(workflow, *run_id) =>
+            {
+                Some(node_id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Chooses the node under discussion on the canvas and brings it into view.
+    fn locate_subject(&mut self) -> Result<()> {
+        let Some(Scope::Node {
+            workflow,
+            run_id,
+            node_id,
+            ..
+        }) = self.chat.scope.clone()
+        else {
+            return Ok(());
+        };
+        self.layout.show(panel::PanelTab::Workflow);
+        if !self.shows_workflow(&workflow, run_id) {
+            match run_id {
+                Some(id) => self.show_run(id)?,
+                None => self.load_workflow(workflow, None)?,
+            }
+        }
+        self.choose_node(&node_id, true)
+    }
+
+    /// Returns to the conversation a node conversation was opened from, or
+    /// else the project's latest one about no node.
+    fn leave_node_chat(&mut self) -> Result<()> {
+        let db = self.db.as_ref().context("运行库不可用")?;
+        let project = self.project.clone().context("请先打开工程")?;
+        let back = self.chat.back.take().filter(|(current, scope)| {
+            std::path::absolute(&project).is_ok_and(|p| scope.project() == &p)
+                && match current {
+                    Current::Saved(id) => db.conversation(*id).is_ok(),
+                    Current::Draft(_) => true,
+                }
+        });
+        let current = match back {
+            Some((current, _)) => current,
+            None => db
+                .conversations(Some(&project))?
+                .into_iter()
+                .find(|c| matches!(c.scope, Scope::Architect { .. }))
+                .map_or(Current::Draft(Scope::Architect { project }), |c| {
+                    Current::Saved(c.id)
+                }),
+        };
+        self.open_chat(current)
     }
 
     /// A conversation about a new workflow, not yet stored.
@@ -221,7 +320,11 @@ impl App {
             None => Current::Draft(scope),
         };
         self.layout.max = false;
-        self.open_chat(current)
+        self.open_chat(current)?;
+        if let Some(composer) = &mut self.chat.composer {
+            composer.focus();
+        }
+        Ok(())
     }
 
     /// Shows a conversation from the sidebar, opening its project first.
@@ -374,15 +477,20 @@ impl App {
         else {
             return;
         };
-        let name = self.chat.current_name();
-        let heading = match &scope {
-            Scope::Node {
-                node_id, run_id, ..
-            } => format!(
-                "{name}  ·  {node_id} · {}",
+        let heading = self.chat.current_name();
+        let subject = self.chat.subject.clone();
+        let detail = match (&scope, &subject) {
+            (
+                Scope::Node {
+                    node_id, run_id, ..
+                },
+                Some(subject),
+            ) => Some(format!(
+                "节点对话 · {} · {node_id} · {}",
+                subject.workflow,
                 run_id.map_or("工作流定义".into(), |r| format!("#{r}"))
-            ),
-            Scope::Architect { .. } => name,
+            )),
+            _ => None,
         };
         let hint = if matches!(scope, Scope::Architect { .. }) {
             "描述目标、步骤和验收条件。提案确认后才会写入 workflows 目录。"
@@ -395,6 +503,7 @@ impl App {
         };
         let mut action = None;
         let mut send = false;
+        let (mut locate, mut leave) = (false, false);
         let can_replay = self.work.run_id.is_some() && self.job.is_none() && !self.work.busy();
         let previewing = self.work.preview;
         let idle = !saved.is_some_and(|id| self.chat.replying(id));
@@ -408,6 +517,9 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.set_width(column);
             ui.add(egui::Label::new(title(t, heading, 14.)).truncate());
+            if let Some(detail) = detail {
+                ui.add(egui::Label::new(RichText::new(detail).size(12.).color(t.fg2)).truncate());
+            }
             let history = (ui.available_height() - editor.height - 8.).max(70.);
             egui::ScrollArea::vertical()
                 .id_salt(("chat_history", &editor_id))
@@ -467,7 +579,11 @@ impl App {
                 let model = &mut self.chat.model;
                 let level = &mut self.chat.effort;
                 let lists = &mut self.model_lists;
-                send = editor.chat(ui, !idle, &mut |ui| {
+                let about = subject.as_ref().map(|s| s.title.as_str());
+                if let Some(about) = about {
+                    (locate, leave) = subject_marker(ui, about);
+                }
+                send = editor.chat(ui, !idle, about, &mut |ui| {
                     lists.inline_editor(ui, "auto", model, level);
                     !model.ends_with('/') && effort::levels("auto", model).contains(&level.as_str())
                 });
@@ -478,7 +594,13 @@ impl App {
                 ui.ctx().request_repaint();
             }
         });
-        if send {
+        if locate {
+            let result = self.locate_subject();
+            self.report(result);
+        } else if leave {
+            let result = self.leave_node_chat();
+            self.report(result);
+        } else if send {
             let message = editor.text();
             let result = self.send_chat(scope, message);
             self.report(result);
@@ -523,10 +645,10 @@ impl App {
                 text: text.clone(),
             },
         )?;
-        let name = if self.chat.title.is_empty() {
-            short(first_line(&text), 20)
-        } else {
-            self.chat.title.clone()
+        let name = match &self.chat.subject {
+            _ if !self.chat.title.is_empty() => self.chat.title.clone(),
+            Some(subject) => subject.title.clone(),
+            None => short(first_line(&text), 20),
         };
         self.chat.pending.insert(id, (job, text, name));
         if let Some(composer) = &mut self.chat.composer {
@@ -570,6 +692,35 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// Above the message box of a node conversation: the node under discussion and
+/// a way out. Returns whether to locate the node and whether to leave.
+fn subject_marker(ui: &mut Ui, title: &str) -> (bool, bool) {
+    let t = theme(ui.ctx());
+    ui.horizontal(|ui| {
+        let text = RichText::new(format!("{}  正在讨论节点：{title}", icon::CHAT_CIRCLE))
+            .size(12.)
+            .color(t.accent);
+        // Leaves room for the button after it.
+        ui.spacing_mut().interact_size.x = 0.;
+        let width = (ui.available_width() - 30.).max(60.);
+        let locate = ui
+            .scope(|ui| {
+                ui.set_max_width(width);
+                ui.add(
+                    egui::Button::new(text)
+                        .stroke(Stroke::new(1.0_f32, t.accent))
+                        .truncate(),
+                )
+            })
+            .inner
+            .on_hover_text("在画布上定位该节点")
+            .clicked();
+        let leave = icon_button_with(ui, icon::X, "回到之前的对话", 22., false).clicked();
+        (locate, leave)
+    })
+    .inner
 }
 
 /// What the user said, set off from the replies.
@@ -779,6 +930,86 @@ mod tests {
         assert!(matches!(&app.chat.scope,Some(Scope::Node{node_id,..}) if node_id=="b"));
         assert!(app.chat.messages.is_empty());
         assert!(app.composer.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_node_conversation_is_named_marked_and_left_by_clicking() -> Result<()> {
+        use super::super::probe::Probe;
+        let root = tempfile::tempdir()?;
+        sys::git(root.path(), &["init"])?;
+        flow::Workflow::load(Path::new("workflows/weft-dev"))?
+            .save(&root.path().join("workflows/weft-dev"))?;
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Some(root.path().into()),
+        );
+        let mut ui = Probe::new(&ctx);
+        ui.settle(&mut app);
+        let before = app.chat.current.clone();
+        let node = app.work.view.as_ref().unwrap().workflow.nodes[0].clone();
+        let other = app.work.view.as_ref().unwrap().workflow.nodes[1].clone();
+
+        let at = ui.find(|text, _| text == node.title);
+        ui.click(&mut app, at);
+        let at = ui.find(|text, _| text.contains("就此节点对话"));
+        ui.click(&mut app, at);
+        let marker = format!("正在讨论节点：{}", node.title);
+        let detail = format!("节点对话 · Weft 开发 · {} · 工作流定义", node.id);
+        let bar = format!(
+            "{}  /  {}",
+            app.project.as_ref().unwrap().file_name().unwrap().to_string_lossy(),
+            node.title
+        );
+        assert_eq!(app.chat.current_name(), node.title);
+        assert_eq!(app.canvas.talking.as_deref(), Some(node.id.as_str()));
+        ui.type_text(&mut app, "直接输入");
+        assert_eq!(app.chat.composer.as_ref().unwrap().text(), "直接输入");
+        for palette in THEMES {
+            apply_theme(&ctx, palette);
+            for size in [vec2(1180., 760.), vec2(820., 520.)] {
+                ui.size = size;
+                ui.settle(&mut app);
+                for part in [&marker, &detail, &bar] {
+                    assert!(ui.shows(part), "缺少 {part} {:?}", ui.labels());
+                }
+            }
+        }
+        ui.size = vec2(1180., 760.);
+        ui.settle(&mut app);
+
+        // The marker brings the node back after another one was chosen.
+        app.choose_node(&other.id, false)?;
+        app.layout.open = false;
+        ui.settle(&mut app);
+        assert!(ui.shows(&marker));
+        let at = ui.find(|text, _| text.contains("正在讨论节点"));
+        ui.click(&mut app, at);
+        assert!(app.layout.open);
+        assert_eq!(app.canvas.selected_id(), Some(node.id.as_str()));
+
+        // Once stored it goes by the same name in the list, until renamed.
+        let scope = app.chat.scope.clone().unwrap();
+        let db = app.db.as_ref().unwrap();
+        let id = db.create_conversation(&scope, "", None, None)?.id;
+        app.chat.listed_at = None;
+        app.open_chat(Current::Saved(id))?;
+        ui.settle(&mut app);
+        ui.find(|text, at| text == node.title && at.x < LEFT_WIDTH);
+        assert!(ui.shows(&bar), "{:?}", ui.labels());
+        app.rename_chat(id, "我起的名字")?;
+        ui.settle(&mut app);
+        ui.find(|text, at| text == "我起的名字" && at.x < LEFT_WIDTH);
+        assert!(ui.shows(&marker) && ui.shows("/  我起的名字"));
+
+        // The cross beside the marker goes back to the conversation before.
+        let row = ui.find(|text, _| text.contains("正在讨论节点")).y;
+        let at = ui.find(|text, at| text == icon::X && (at.y - row).abs() < 6.);
+        ui.click(&mut app, at);
+        assert_eq!(app.chat.current, before);
+        assert!(!ui.shows("正在讨论节点"));
+        assert_eq!(app.canvas.talking, None);
         Ok(())
     }
 }

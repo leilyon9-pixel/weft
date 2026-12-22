@@ -28,7 +28,7 @@ $cli = './target/release/weft-cli.exe'
 
 | 账号 | 执行路径 | 工作流模型示例 |
 | --- | --- | --- |
-| Claude | Claude Code CLI 的 claude.ai 订阅 OAuth | `anthropic/claude-opus-5-5` |
+| Claude | Claude Code CLI 的 claude.ai 订阅 OAuth | `anthropic/claude-opus-5-6` |
 | GPT | Codex CLI 的 ChatGPT OAuth | `openai-codex/gpt-6.2-sol` |
 | Gemini | Antigravity CLI 的 Google OAuth，只用于只读且没有命令的节点 | `google/gemini-4-neon-low` |
 
@@ -64,6 +64,8 @@ cargo test --release --test flow -- --ignored real_cli::codex
 | GPT（Codex） | `low` `medium` `high` `xhigh` `max` |
 | Gemini（Antigravity） | 按模型族给 `low` 到 `high` 或 `xhigh`；带后缀的 ID 固定为后缀值；Orchestrator 只有 `off` |
 
+Claude 的模型列表以官方 CLI 启动时报告的账号可用模型为准（不调用模型），另加订阅可用但 CLI 还没列出的 `claude-opus-5-6` 和 `claude-sonnet-5-6`；查询失败时用内置列表。没人选过模型的新对话和新建工作流用 `anthropic/claude-opus-5-6`。
+
 `off` 表示不传参数，沿用客户端自己的设置。省略 `--effort` 时：`edit` 和 `try` 保留原值，节点对话跟随节点（换了不支持该强度的模型时取默认值），建图对话用 `medium`。换模型不会改写已保存的强度；不受支持时 `flow check` 和界面会指出，改选后才能运行。
 
 `ready` 表示通过凭据检查。模型可用性和剩余额度仍以实际请求为准。若出现 HTTP 429，查看「Loop 过程」中的错误，等额度恢复后再继续。模型进程和工作流命令拿不到能改走按量计费或别的服务商的环境变量（密钥、令牌、服务商开关、接口地址），Claude 报告额外用量时默认中断。用量和估算费用供排查，实际扣费以提供方为准。
@@ -75,7 +77,7 @@ cargo test --release --test flow -- --ignored real_cli::codex
 一个工程可以有多个对话，也可以同时回复。删除只是从列表移除，内容仍留在本机运行库；回复中的对话不能删。
 
 1. **建图。** 点「新对话」描述需求。回复带提案时，面板里预览拓扑，核对节点正文、命令和写入权限。确认后保存到 `workflows/<name>/`，不会覆盖同名目录或自动提交。面板顶部的选择器用于切换工作流和运行、新建空白工作流或打开外部共享目录。
-2. **微调节点。** 单击画布节点查看和编辑它，中间的对话不变；点「就此节点对话」打开该节点的对话。对话可以选模型和强度，模型只读浏览项目，参考上游产出、运行结果和日志。核对提案差异和下游影响后，可写回源工作流、仅应用到当前运行并重跑，或忽略。选择对话模型本身不会修改节点。也可在「定义与产出」编辑正文、模型和强度。
+2. **微调节点。** 单击画布节点查看和编辑它，中间的对话不变；点「就此节点对话」打开该节点的对话：标题默认就是节点标题（改名后用新名字），下面一行写明工作流、节点 ID 和定义或运行号，输入框上方的「正在讨论节点」标记点一下在画布上定位该节点，旁边的 × 回到之前的对话，画布上该节点带对话记号。对话可以选模型和强度，模型只读浏览项目，参考上游产出、运行结果和日志。核对提案差异和下游影响后，可写回源工作流、仅应用到当前运行并重跑，或忽略。选择对话模型本身不会修改节点。也可在「定义与产出」编辑正文、模型和强度。
 3. **运行与审批。** 在面板的画布底部填写需求，按 Ctrl+Enter 执行（面板停靠且选中节点或连线时不显示输入框，按 Esc 取消选中）。「Loop 过程」显示事件、工具调用、日志和代码差异。点「等我处理」中的待办查看材料，人工节点由你在详情区底部通过或打回。关闭桌面窗口不会停止后台运行和回复。
 4. **审阅结果。** 运行从产品仓库 HEAD 开始，未提交的产品改动不会带入。产物留在独立工作副本中。含提交步骤的工作流将成果提交到 `weft/run-<编号>`，审阅后再合并。运行前确保你信任工作流中的命令。
 
@@ -116,13 +118,13 @@ cargo test --release --test flow -- --ignored real_cli::codex
 
 ```powershell
 & $cli --project . --json flow conversations
-& $cli --project . --json flow conversation new --title '登录页验证码' --model anthropic/claude-opus-5-5
+& $cli --project . --json flow conversation new --title '登录页验证码' --model anthropic/claude-opus-5-6
 & $cli --project . --json flow conversation send 1 --message '继续'
 & $cli --project . --json flow conversation rename 1 '验证码'
 & $cli --project . --json flow conversation delete 1
 ```
 
-`conversations --all` 列出所有工程的对话；`conversation new WORKFLOW NODE [--run RUN]` 建节点对话。`conversation send` 省略 `--model` 时依次用对话里存的、节点的、默认的 `anthropic/claude-opus-5-5`。
+`conversations --all` 列出所有工程的对话；`conversation new WORKFLOW NODE [--run RUN]` 建节点对话。`conversation send` 省略 `--model` 时依次用对话里存的、节点的、默认的 `anthropic/claude-opus-5-6`。
 
 对话返回的 `id` 是助手消息号，`conversation` 是对话号。只有待处理提案可以应用。同一提案的三种处理方式互斥。
 

@@ -9,7 +9,7 @@ use super::{
     tools,
 };
 use crate::{
-    runner::{Pipe, client_env, probe_combined},
+    runner::{Limit, Pipe, client_env, probe_combined},
     sys::{cli_exe, command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -18,11 +18,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 pub(super) struct Claude;
 
-const DEFAULT_CLAUDE_MODELS: &[&str] = &[
+/// Offered when the CLI cannot be asked for the account's models.
+const FALLBACK_MODELS: &[&str] = &[
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
@@ -33,6 +35,11 @@ const DEFAULT_CLAUDE_MODELS: &[&str] = &[
     "claude-sonnet-4-6",
     "claude-haiku-4-5",
 ];
+
+/// Models that answer on a subscription although the CLI does not list them yet.
+const UNLISTED_MODELS: &[&str] = &["claude-opus-5-6", "claude-sonnet-5-6"];
+
+const MODEL_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) fn locate() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("WEFT_CLAUDE") {
@@ -84,6 +91,74 @@ fn claude_cmd(env: &std::collections::BTreeMap<String, String>) -> Result<Comman
     };
     client_env(&mut cmd, env);
     Ok(cmd)
+}
+
+/// The account's models as the CLI reports them when it starts up, which asks
+/// no model. The CLI is ended with its process tree if it outlives the answer.
+fn reported_models() -> Result<Vec<String>> {
+    let mut cmd = claude_cmd(&Default::default())?;
+    cmd.args([
+        "--print",
+        "--restricted",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]);
+    let request = json!({"type":"control_request","request_id":"models",
+        "request":{"subtype":"initialize"}});
+    let limit = Limit {
+        cancel: Default::default(),
+        timeout: MODEL_QUERY_TIMEOUT,
+    };
+    let pipe = Pipe::open_headless(
+        cmd,
+        &std::env::temp_dir(),
+        Some(format!("{request}\n")),
+        limit,
+    )?;
+    while let Some(line) = pipe.next_line()? {
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let response = &event["response"];
+        if event["type"] == "control_response" && response["request_id"] == "models" {
+            let ids: Vec<String> = response["response"]["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["resolvedModel"].as_str())
+                .map(str::to_owned)
+                .collect();
+            ensure!(!ids.is_empty(), "Claude Code 没有报告模型");
+            return Ok(ids);
+        }
+    }
+    bail!("Claude Code 没有回答模型查询")
+}
+
+/// Newest version first, and Opus, Sonnet, Haiku, Fable within one. A release
+/// date at the end of an ID is no part of its version.
+fn model_order(id: &str) -> (std::cmp::Reverse<(u32, u32)>, usize) {
+    let mut parts = id.strip_prefix("claude-").unwrap_or_default().split('-');
+    let family = parts.next().unwrap_or_default();
+    let mut number = || {
+        parts
+            .next()
+            .filter(|part| part.len() <= 2)
+            .and_then(|part| part.parse().ok())
+            .unwrap_or(0)
+    };
+    let version = (number(), number());
+    let rank = ["opus", "sonnet", "haiku", "fable"]
+        .iter()
+        .position(|name| *name == family)
+        .unwrap_or(usize::MAX);
+    (std::cmp::Reverse(version), rank)
 }
 
 impl AuthAdapter for Claude {
@@ -138,10 +213,12 @@ impl AuthAdapter for Claude {
 
 impl RuntimeAdapter for Claude {
     fn models(&self) -> Result<Vec<String>> {
-        Ok(DEFAULT_CLAUDE_MODELS
-            .iter()
-            .map(|id| (*id).to_owned())
-            .collect())
+        let mut ids = reported_models()
+            .unwrap_or_else(|_| FALLBACK_MODELS.iter().map(|id| (*id).to_owned()).collect());
+        ids.extend(UNLISTED_MODELS.iter().map(|id| (*id).to_owned()));
+        ids.sort_by_cached_key(|id| (model_order(id), id.clone()));
+        ids.dedup();
+        Ok(ids)
     }
 
     fn configure(&self, model: &str) -> Result<ModelConfig> {

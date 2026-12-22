@@ -3,6 +3,7 @@ use egui::Ui;
 use weft::{
     auth::{self, Provider},
     effort,
+    flow::DEFAULT_MODEL,
 };
 use std::{
     collections::BTreeMap,
@@ -134,7 +135,9 @@ impl ModelLists {
                 List::Loaded(Err(_)) => caption = "加载失败，点击重试",
                 List::Loaded(Ok(ids)) => {
                     let preferred = match provider {
-                        Provider::Claude => "claude-opus-5-5",
+                        Provider::Claude => {
+                            DEFAULT_MODEL.split_once('/').map_or(DEFAULT_MODEL, |(_, id)| id)
+                        }
                         Provider::Gpt => "gpt-6.2-sol",
                         Provider::Gemini => "gemini-4-neon",
                     };
@@ -563,7 +566,7 @@ mod tests {
         install_fonts(&ctx, CODE_FONTS[0]);
         let mut lists = ModelLists::default();
         for (provider, ids) in [
-            (Provider::Claude, ["claude-opus-5-5", "claude-sonnet-5-5"]),
+            (Provider::Claude, ["claude-opus-5-6", "claude-sonnet-5-5"]),
             (Provider::Gpt, ["gpt-6.2-sol", "gpt-6.3-astra"]),
             (Provider::Gemini, ["gemini-4-neon", "gemini-4-carbon"]),
         ] {
@@ -577,7 +580,7 @@ mod tests {
                 (
                     Provider::Claude,
                     "anthropic/",
-                    "anthropic/claude-opus-5-5",
+                    DEFAULT_MODEL,
                     "claude-sonnet-5-5",
                 ),
                 (

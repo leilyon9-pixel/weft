@@ -496,3 +496,43 @@ fn saving_a_stale_editor_cannot_overwrite_an_external_change() -> Result<()> {
     assert_eq!(Workflow::load(dir)?.bodies["a"], "外部编辑");
     Ok(())
 }
+
+#[test]
+fn a_node_conversation_goes_by_its_node_until_the_user_names_it() -> Result<()> {
+    use super::{Flow, Message, Scope, Speaker, Workflow};
+    let home = tempfile::tempdir()?;
+    let repo = tempfile::tempdir()?;
+    crate::sys::git(repo.path(), &["init"])?;
+    let dir = Workflow::create_blank(repo.path(), "demo", super::DEFAULT_MODEL, "medium")?;
+    let title = Workflow::load(&dir)?.node("step1")?.title.clone();
+    let db = Flow::open_in(home.path().into())?;
+    let scope = Scope::Node {
+        project: repo.path().into(),
+        workflow: dir.clone(),
+        run_id: None,
+        node_id: "step1".into(),
+    };
+    let ask = |id, text: &str| {
+        let message = Message {
+            role: Speaker::User,
+            content: text.into(),
+            proposal_json: None,
+        };
+        db.append_message(id, &message)
+    };
+    let id = db.create_conversation(&scope, "", None, None)?.id;
+    ask(id, "第一句话")?;
+    assert_eq!(db.conversation(id)?.title, title);
+    assert_eq!(db.conversations(None)?[0].title, title);
+    assert_eq!(db.subject(&scope).context("缺少节点")?.workflow, "demo");
+    // What an older version saved as the title of the same conversation.
+    db.rename_conversation(id, "第一句话")?;
+    assert_eq!(db.conversation(id)?.title, title);
+    db.rename_conversation(id, "我起的名字")?;
+    assert_eq!(db.conversation(id)?.title, "我起的名字");
+    // A definition that is gone leaves the node ID.
+    let other = db.create_conversation(&scope, "", None, None)?.id;
+    std::fs::remove_dir_all(&dir)?;
+    assert_eq!(db.conversation(other)?.title, "step1");
+    Ok(())
+}

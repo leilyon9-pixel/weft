@@ -25,7 +25,7 @@ use std::{
 mod agent;
 pub mod background;
 mod chat;
-pub use chat::{Applied, Apply, chat_choice, preview};
+pub use chat::{Applied, Apply, DEFAULT_MODEL, NodeSubject, chat_choice, preview};
 mod code;
 mod conversation;
 pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
