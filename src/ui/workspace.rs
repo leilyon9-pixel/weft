@@ -3,6 +3,7 @@ use super::*;
 use anyhow::{Context, ensure};
 use weft::flow::{
     self, Flow, RoleEntry, Run, RunStatus, Step, Workflow, WorkflowEntry, WorkflowView,
+    layout::{self, Layout},
 };
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,8 @@ pub(super) struct Workspace {
     last_tick: Option<Instant>,
     pub starting: Option<i64>,
     pub follow: bool,
+    /// Why the node positions on show are not the ones on disk.
+    pub layout_error: Option<String>,
 }
 
 impl Workspace {
@@ -87,7 +90,15 @@ impl App {
             None => Vec::new(),
         };
         let same = self.work.dir.as_ref() == Some(&dir);
-        let view = workflow.view();
+        let mut view = workflow.view();
+        // A run is arranged like the workflow it came from.
+        let layout_error = match layout::load(&dir) {
+            Ok(positions) => {
+                view.layout = positions;
+                None
+            }
+            Err(e) => Some(format!("节点位置没有读到，按自动排列显示：{e:#}")),
+        };
         let mut canvas = Canvas::from_view(&view);
         canvas.update_steps(&view, &steps);
         if same && run == self.work.run_id {
@@ -105,6 +116,7 @@ impl App {
         self.work.inspect = Default::default();
         self.work.starting = None;
         self.work.follow = false;
+        self.work.layout_error = layout_error;
         self.last_error = None;
         self.page = if run.is_some() {
             panel::Detail::Process
@@ -142,6 +154,49 @@ impl App {
         self.sync_inspector()
     }
 
+    /// Remembers where a drag set a node down. A run writes to the workflow it
+    /// came from; a proposal preview only keeps it on screen.
+    pub(super) fn keep_position(&mut self, id: &str) {
+        let positions = self.canvas.positions();
+        let (Some(view), Some(&position)) = (&mut self.work.view, positions.get(id)) else {
+            return;
+        };
+        // The others are written down too, so that none of them shifts to keep
+        // out of the way of the one moved.
+        let others: Layout = positions
+            .into_iter()
+            .filter(|(other, _)| other != id && !view.layout.contains_key(other))
+            .collect();
+        view.layout.extend(others.clone());
+        view.layout.insert(id.into(), position);
+        if let Some(dir) = self.work.dir.as_deref().filter(|dir| dir.is_dir()) {
+            self.work.layout_error = layout::place(dir, id, position, &others)
+                .err()
+                .map(|e| format!("节点位置没有保存，仅本次有效：{e:#}"));
+        }
+        self.update_status();
+    }
+
+    /// Forgets the positions set by hand.
+    pub(super) fn arrange(&mut self) {
+        let Some(view) = &mut self.work.view else {
+            return;
+        };
+        if let Some(dir) = self.work.dir.as_deref().filter(|dir| dir.is_dir()) {
+            self.work.layout_error = layout::clear(dir)
+                .err()
+                .map(|e| format!("节点位置没有清除，仅本次有效：{e:#}"));
+        }
+        view.layout.clear();
+        let mut canvas = Canvas::from_view(view);
+        canvas.update_steps(view, &self.work.steps);
+        canvas.keep_view(&self.canvas);
+        canvas.selected_edge = self.canvas.selected_edge.clone();
+        canvas.fit();
+        self.canvas = canvas;
+        self.update_status();
+    }
+
     /// Leaves the canvas with no workflow on it.
     pub(super) fn clear_canvas(&mut self) {
         self.work.run_id = None;
@@ -152,6 +207,7 @@ impl App {
         self.work.inspect = Default::default();
         self.work.starting = None;
         self.work.follow = false;
+        self.work.layout_error = None;
         self.canvas = Canvas::default();
         self.composer = None;
         self.update_status();
@@ -204,6 +260,10 @@ impl App {
         } else {
             "对话建图 · 确认后保存到工程".into()
         };
+        // In front, where a narrow window does not cut it off.
+        if let Some(error) = &self.work.layout_error {
+            self.status = format!("{error}  ·  {}", self.status);
+        }
     }
 
     pub(super) fn launch(&mut self, action: Action) -> Result<()> {
@@ -289,7 +349,11 @@ impl App {
         } else if let Some(id) = self.work.run_id {
             let steps = db.steps(id)?;
             if steps.len() != self.work.steps.len() {
-                let view = db.workflow(id)?.view();
+                let mut view = db.workflow(id)?.view();
+                // Positions on screen stay, saved or not.
+                if let Some(old) = &self.work.view {
+                    view.layout = old.layout.clone();
+                }
                 let mut canvas = Canvas::from_view(&view);
                 canvas.keep_view(&self.canvas);
                 self.work.view = Some(view);

@@ -85,17 +85,32 @@ impl Probe {
 
     fn press(&mut self, app: &mut App, pos: Pos2, button: PointerButton) {
         self.hover(app, pos);
-        for pressed in [true, false] {
-            self.run(
-                app,
-                vec![Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }],
-            );
-        }
+        self.button(app, pos, button, true);
+        self.button(app, pos, button, false);
+        self.settle(app);
+    }
+
+    fn button(&mut self, app: &mut App, pos: Pos2, button: PointerButton, pressed: bool) {
+        self.run(
+            app,
+            vec![Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+
+    /// Takes hold at `from` and, still holding, moves to `to`.
+    pub(super) fn drag(&mut self, app: &mut App, from: Pos2, to: Pos2) {
+        self.hover(app, from);
+        self.button(app, from, PointerButton::Primary, true);
+        self.hover(app, to);
+    }
+
+    pub(super) fn release(&mut self, app: &mut App, at: Pos2) {
+        self.button(app, at, PointerButton::Primary, false);
         self.settle(app);
     }
 

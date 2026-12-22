@@ -90,6 +90,17 @@ pub fn update(dir: &Path, changes: &BTreeMap<String, Option<[i32; 2]>>) -> Resul
     })
 }
 
+/// Places a node that was just moved, and writes down where `others` stand
+/// unless they are placed already.
+pub fn place(dir: &Path, id: &str, position: [i32; 2], others: &Layout) -> Result<()> {
+    change(dir, |layout| {
+        for (other, position) in others {
+            layout.entry(other.clone()).or_insert(*position);
+        }
+        layout.insert(id.into(), position);
+    })
+}
+
 /// The position follows its node to a new name.
 pub fn rename(dir: &Path, old: &str, new: &str) -> Result<()> {
     if old == new {

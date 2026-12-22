@@ -1,6 +1,7 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Vec2, pos2};
 use weft::flow::Kind;
+use weft::flow::layout::Layout;
 use weft::view_control::ViewState;
 use std::collections::HashSet;
 
@@ -11,6 +12,18 @@ const MAX_ZOOM: f32 = 1.90;
 use weft::flow::{self, Step, WorkflowView};
 use std::collections::HashMap;
 const ROW: f32 = 86.;
+/// Between the columns of the automatic arrangement.
+const COLUMN: f32 = CARD.x + 52.;
+/// Kept right of the graph for what a return edge says.
+const RETURN_LABEL: f32 = 70.;
+
+struct Drag {
+    id: String,
+    /// From the card's origin to where it was picked up, on the canvas.
+    grab: Vec2,
+    start: Pos2,
+}
+
 struct Link {
     from: usize,
     to: usize,
@@ -61,6 +74,9 @@ pub(super) struct Canvas {
     viewport: Option<Rect>,
     /// The node the conversation on show is about.
     pub(super) talking: Option<String>,
+    drag: Option<Drag>,
+    /// The node a drag has just set down, for the window to remember.
+    pub(super) dropped: Option<String>,
     pan: Vec2,
     zoom: f32,
     target: Option<usize>,
@@ -84,6 +100,8 @@ impl Default for Canvas {
             pending_connect: None,
             viewport: None,
             talking: None,
+            drag: None,
+            dropped: None,
             pan: Vec2::ZERO,
             zoom: 1.,
             target: None,
@@ -139,10 +157,27 @@ impl Canvas {
                 origin: Pos2::ZERO,
             });
         }
+        // Cards with a recorded position first, so that the others, arranged
+        // by layer, can keep out of their way.
+        let mut taken = Vec::new();
+        for card in &mut canvas.cards {
+            if let Some(&[x, y]) = view.layout.get(&card.id) {
+                card.origin = pos2(x as f32, y as f32);
+                taken.push(card.rect());
+            }
+        }
         for (row, layer) in layers.iter().enumerate() {
             for (column, &index) in layer.iter().enumerate() {
-                let x = (column as f32 - (layer.len() - 1) as f32 / 2.) * (CARD.x + 52.);
-                canvas.cards[index].origin = pos2(x, row as f32 * ROW);
+                let card = &mut canvas.cards[index];
+                if view.layout.contains_key(&card.id) {
+                    continue;
+                }
+                let x = (column as f32 - (layer.len() - 1) as f32 / 2.) * COLUMN;
+                card.origin = pos2(x, row as f32 * ROW);
+                while taken.iter().any(|r| r.intersects(card.rect().expand(8.))) {
+                    card.origin.x += COLUMN;
+                }
+                taken.push(card.rect());
             }
         }
         for edge in &view.edges {
@@ -214,29 +249,36 @@ impl Canvas {
         if let Some(id) = old.selected_id() {
             let _ = self.select_id(id);
         }
+        // A rebuild does not interrupt a drag.
+        if let Some(drag) = &old.drag
+            && let Some(dragged) = old.cards.iter().find(|c| c.id == drag.id)
+            && let Some(card) = self.cards.iter_mut().find(|c| c.id == drag.id)
+        {
+            card.origin = dragged.origin;
+            self.drag = Some(Drag {
+                id: drag.id.clone(),
+                grab: drag.grab,
+                start: drag.start,
+            });
+        }
         self.pan = old.pan;
         self.zoom = old.zoom;
         self.fit = false;
         self.initial_view = false;
     }
 
+    /// Everything an overview has to show: the cards, the lines and the room
+    /// for the labels of return edges.
     fn bounds(&self) -> Rect {
         let mut r = self
             .cards
             .iter()
             .fold(Rect::NOTHING, |r, c| r.union(c.rect()));
-        let skips = self
-            .links
-            .iter()
-            .filter(|link| self.cards[link.to].origin.y - self.cards[link.from].origin.y > ROW)
-            .count();
-        if skips > 0 {
-            r.min.x -= 22. + skips as f32 * 13.;
+        for point in self.routes().iter().flat_map(|route| &route.points) {
+            r.extend_with(*point);
         }
         if !self.returns.is_empty() {
-            r.max.x += 100. + self.returns.len() as f32 * 14.;
-            r.min.y -= 22.;
-            r.max.y += 22.;
+            r.max.x += RETURN_LABEL;
         }
         r
     }
@@ -293,6 +335,89 @@ impl Canvas {
         self.pan = point - (point - self.pan) * (self.zoom / old);
     }
 
+    /// Card indices in the order they are painted and claim the pointer: the
+    /// selected one above the rest, the one being dragged above all.
+    fn stacking(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.cards.len()).collect();
+        let dragged = self.drag.as_ref().map(|d| d.id.as_str());
+        order.sort_by_key(|&i| {
+            (
+                dragged == Some(self.cards[i].id.as_str()),
+                self.selected == Some(i),
+            )
+        });
+        order
+    }
+
+    /// The lines to draw: every dependency, then every return edge.
+    fn wires(&self) -> Vec<route::Wire> {
+        let links = self.links.iter().map(|l| route::Wire {
+            from: l.from,
+            to: l.to,
+            back: false,
+        });
+        let returns = self.returns.iter().map(|r| route::Wire {
+            from: r.from,
+            to: r.to,
+            back: true,
+        });
+        links.chain(returns).collect()
+    }
+
+    fn routes(&self) -> Vec<route::Route> {
+        let cards: Vec<_> = self.cards.iter().map(Card::rect).collect();
+        route::routes(&cards, &self.wires())
+    }
+
+    /// Moves the dragged card with the pointer, and ends the drag once the
+    /// button is up.
+    fn drag_cards(&mut self, ui: &egui::Ui, viewport: Rect) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        let Some(card) = self.cards.iter_mut().find(|c| c.id == drag.id) else {
+            self.drag = None;
+            return;
+        };
+        let (pointer, down) =
+            ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+        if let Some(pointer) = pointer {
+            let world = (pointer - viewport.min - self.pan) / self.zoom;
+            card.origin = (world - drag.grab).to_pos2();
+        }
+        if down {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else {
+            card.origin = card.origin.round();
+            if card.origin != drag.start {
+                self.dropped = Some(drag.id.clone());
+            }
+            self.drag = None;
+        }
+    }
+
+    /// Puts a card being dragged back where it was.
+    pub(super) fn cancel_drag(&mut self) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        if let Some(card) = self.cards.iter_mut().find(|c| c.id == drag.id) {
+            card.origin = drag.start;
+        }
+        true
+    }
+
+    /// Where every card stands, in the form layout.json keeps.
+    pub(super) fn positions(&self) -> Layout {
+        self.cards
+            .iter()
+            .map(|c| {
+                let at = c.origin.round();
+                (c.id.clone(), [at.x as i32, at.y as i32])
+            })
+            .collect()
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         self.clicked = false;
         let selected = self.selected;
@@ -309,6 +434,12 @@ impl Canvas {
         self.viewport = Some(viewport);
         let paint = ui.painter_at(viewport);
         let t = theme(ui.ctx());
+        // The view holds still under a card being dragged.
+        if self.drag.is_some() {
+            self.target = None;
+            self.focus_target = None;
+            self.glide = None;
+        }
 
         let available = viewport.shrink(20.);
         let bounds = self.bounds();
@@ -394,6 +525,63 @@ impl Canvas {
             );
             return;
         }
+
+        // Cards take the pointer before anything is painted, so that this
+        // frame shows where a dragged one now is.
+        let mut focus = None;
+        let mut cards = Vec::new();
+        for i in self.stacking() {
+            let id = self.cards[i].id.clone();
+            let dragged = self.drag.as_ref().is_some_and(|d| d.id == id);
+            let r = self.screen_rect(viewport.min, self.cards[i].rect());
+            if !dragged && !viewport.intersects(r) {
+                continue;
+            }
+            let card = ui.interact(
+                r.intersect(viewport),
+                ui.id().with(("graph_node", &id)),
+                Sense::click_and_drag(),
+            );
+            if card.drag_started_by(egui::PointerButton::Primary)
+                && let Some(press) = ui.input(|i| i.pointer.press_origin())
+            {
+                let origin = self.cards[i].origin;
+                let world = (press - viewport.min - self.pan) / self.zoom;
+                self.glide = None;
+                self.drag = Some(Drag {
+                    id: id.clone(),
+                    grab: world - origin.to_vec2(),
+                    start: origin,
+                });
+            } else if card.dragged()
+                && !card.dragged_by(egui::PointerButton::Primary)
+            {
+                self.glide = None;
+                self.pan += ui.input(|i| i.pointer.delta());
+            }
+            if card.clicked() {
+                if let Some(src_idx) = self.connect_from.take() {
+                    if src_idx != i {
+                        self.pending_connect = Some((self.cards[src_idx].id.clone(), id));
+                    }
+                } else {
+                    self.clicked = true;
+                    self.selected = Some(i);
+                    self.selected_edge = None;
+                }
+            }
+            if card.double_clicked()
+                || (card.has_focus()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)))
+            {
+                focus = Some(i);
+                ui.ctx().request_repaint();
+            }
+            cards.push((i, card));
+        }
+        self.drag_cards(ui, viewport);
+
+        let z = self.zoom;
         let screen: Vec<_> = self
             .cards
             .iter()
@@ -410,125 +598,87 @@ impl Canvas {
         };
 
         let mut ports = Vec::new();
-        let mut hit_edges: Vec<(SelectedEdge, Vec<Pos2>)> = Vec::new();
-        let mut lane = 0;
-        let z = self.zoom;
-        let world = screen.iter().fold(Rect::NOTHING, |r, c| r.union(*c));
-        for link in &self.links {
-            let (src, dst) = (link.from, link.to);
-            let from = screen[src].center_bottom();
-            let to = screen[dst].center_top();
-            let edge_key = SelectedEdge {
-                from: self.cards[src].id.clone(),
-                to: self.cards[dst].id.clone(),
-                back: false,
+        let mut lines = Vec::new();
+        let mut labels = Vec::new();
+        for (index, (wire, route)) in self.wires().into_iter().zip(self.routes()).enumerate() {
+            let edge = SelectedEdge {
+                from: self.cards[wire.from].id.clone(),
+                to: self.cards[wire.to].id.clone(),
+                back: wire.back,
             };
-            let is_selected_edge = self.selected_edge.as_ref() == Some(&edge_key);
-            let dimmed = !is_selected_edge && (dim(src) || dim(dst));
-            let direct = is_selected_edge || selected.is_some_and(|i| i == src || i == dst);
-            let color = if is_selected_edge || (selected.is_some() && !dimmed) {
+            let picked = self.selected_edge.as_ref() == Some(&edge);
+            let dimmed = !picked && (dim(wire.from) || dim(wire.to));
+            let touched = selected.is_some_and(|i| i == wire.from || i == wire.to);
+            let color = if picked || (selected.is_some() && !dimmed) {
                 t.accent
+            } else if wire.back {
+                t.wire
             } else {
                 t.branch
             };
-            let p = faded(dimmed);
-            let width_scale = if is_selected_edge { z * 1.7 } else { z };
-            let (label_at, pts) = if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
-                let x = world.left() - (22. + 13. * lane as f32) * z;
-                let pad = (10. + (lane % 4) as f32 * 4.) * z;
-                lane += 1;
-                let pts = routed_points(from, to, x, pad);
-                routed(&p, from, to, x, pad, color, width_scale, false);
-                (pos2(x - 4. * z, (from.y + to.y) * 0.5), pts)
-            } else {
-                wire(&p, from, to, false, color, width_scale, false);
-                (
-                    pos2((from.x + to.x) * 0.5 + 6. * z, (from.y + to.y) * 0.5),
-                    vec![from, to],
-                )
-            };
-            hit_edges.push((edge_key, pts));
-            if direct && z >= 0.65 && !link.items.is_empty() {
-                let align = if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
-                    Align2::RIGHT_CENTER
-                } else {
-                    Align2::LEFT_CENTER
-                };
-                p.text(
-                    label_at,
-                    align,
-                    link.items.join(" · "),
-                    FontId::proportional((10.5 * z).clamp(9.5, 13.)),
-                    if is_selected_edge { t.accent } else { t.fg2 },
-                );
-            }
-            ports.push((from, to, dimmed, color));
-        }
-        for (i, edge) in self.returns.iter().enumerate() {
-            let a = screen[edge.from];
-            let b = screen[edge.to];
-            let edge_key = SelectedEdge {
-                from: self.cards[edge.from].id.clone(),
-                to: self.cards[edge.to].id.clone(),
-                back: true,
-            };
-            let is_selected_edge = self.selected_edge.as_ref() == Some(&edge_key);
-            let dimmed = !is_selected_edge && (dim(edge.from) || dim(edge.to));
-            let p = faded(dimmed);
-            let color = if is_selected_edge || (selected.is_some() && !dimmed) {
-                t.accent
-            } else {
-                t.wire
-            };
-            let x = world.right() + (22. + 14. * i as f32) * z;
-            let offset = vec2(CARD.x * 0.27 * z, 0.);
-            let from = a.center_bottom() + offset;
-            let to = b.center_top() + offset;
-            let pad = (12. + 4. * (i % 3) as f32) * z;
-            hit_edges.push((edge_key, routed_points(from, to, x, pad)));
-            routed(
-                &p,
-                from,
-                to,
-                x,
-                pad,
-                color,
-                if is_selected_edge { z * 1.7 } else { z },
-                true,
-            );
-            let base = to - vec2(0., 8.) * z;
-            let wing = vec2(4., 0.) * z;
-            p.add(egui::Shape::convex_polygon(
-                vec![to, base + wing, base - wing],
-                color,
-                Stroke::NONE,
-            ));
-            if z >= 0.47 {
-                let at = pos2(
-                    world.right() + (22. + 14. * self.returns.len() as f32) * z,
-                    a.center().y,
-                );
-                let detail = if (is_selected_edge
-                    || selected.is_some_and(|s| s == edge.from || s == edge.to))
-                    && !edge.items.is_empty()
-                {
-                    format!("已用 {}/{} · {}", edge.used, edge.max, edge.items.join("、"))
-                } else {
-                    format!("已用 {}/{}", edge.used, edge.max)
-                };
-                p.text(
-                    at,
-                    Align2::LEFT_CENTER,
-                    detail,
-                    FontId::proportional((11. * z).clamp(10., 14.)),
-                    if is_selected_edge {
+            let points: Vec<_> = route
+                .points
+                .iter()
+                .map(|p| viewport.min + self.pan + p.to_vec2() * z)
+                .collect();
+            let text = if wire.back {
+                let back = &self.returns[index - self.links.len()];
+                (z >= 0.47).then(|| {
+                    let mut detail = format!("已用 {}/{}", back.used, back.max);
+                    if (picked || touched) && !back.items.is_empty() {
+                        detail = format!("{detail} · {}", back.items.join("、"));
+                    }
+                    let tint = if picked {
                         t.accent
-                    } else if edge.used > 0 {
+                    } else if back.used > 0 {
                         t.run
                     } else {
                         t.fg2
-                    },
-                );
+                    };
+                    (detail, (11. * z).clamp(10., 14.), tint)
+                })
+            } else {
+                let items = &self.links[index].items;
+                ((picked || touched) && z >= 0.65 && !items.is_empty()).then(|| {
+                    let tint = if picked { t.accent } else { t.fg2 };
+                    (items.join(" · "), (10.5 * z).clamp(9.5, 13.), tint)
+                })
+            };
+            if let Some((detail, size, tint)) = text {
+                // Data beside a channel on the left of its cards reads outward.
+                let leftward = !wire.back
+                    && route
+                        .channel
+                        .is_some_and(|x| x < self.cards[wire.from].origin.x);
+                let galley = paint.layout_no_wrap(detail, FontId::proportional(size), tint);
+                labels.push((galley, points.clone(), leftward, dimmed, tint));
+            }
+            if !wire.back {
+                ports.push((wire.from, points[0], dimmed, color));
+                ports.push((wire.to, points[points.len() - 1], dimmed, color));
+            }
+            lines.push((picked, edge, points, color, dimmed, wire.back));
+        }
+
+        // Lines go under the cards, the selected one over the others.
+        lines.sort_by_key(|line| line.0);
+        for (picked, _, points, color, dimmed, back) in &lines {
+            let p = faded(*dimmed);
+            let width = if *picked { z * 1.7 } else { z };
+            let base = if *back { 1.35 } else { 1.5 };
+            let stroke = Stroke::new((base * width).max(1.), *color);
+            if *back {
+                p.extend(egui::Shape::dashed_line(points, stroke, 4. * z, 4. * z));
+                let tip = points[points.len() - 1];
+                let foot = tip - vec2(0., 8.) * z;
+                let wing = vec2(4., 0.) * z;
+                p.add(egui::Shape::convex_polygon(
+                    vec![tip, foot + wing, foot - wing],
+                    *color,
+                    Stroke::NONE,
+                ));
+            } else {
+                p.add(egui::Shape::line(points.clone(), stroke));
             }
         }
         if let Some(src_idx) = self.connect_from
@@ -543,35 +693,53 @@ impl Canvas {
                 4. * z,
             ));
         }
-        if bg.clicked() {
-            self.connect_from = None;
-            let mut picked_edge = None;
-            if let Some(pos) = bg.interact_pointer_pos() {
-                let mut best = 10.0_f32;
-                for (edge, pts) in &hit_edges {
-                    let d = dist_to_polyline(pos, pts);
-                    if d < best {
-                        best = d;
-                        picked_edge = Some(edge.clone());
-                    }
+
+        // A label takes the first spot along its line clear of cards, other
+        // labels and, if it can, other lines. With none, it goes under the cards.
+        let mut placed: Vec<Rect> = Vec::new();
+        let mut above = Vec::new();
+        for (galley, points, leftward, dimmed, tint) in labels {
+            let size = galley.size();
+            let sides = if leftward { [-1., 1.] } else { [1., -1.] };
+            let spots: Vec<Rect> = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8]
+                .into_iter()
+                .flat_map(|fraction| {
+                    let at = route::along(&points, fraction);
+                    sides.map(|side: f32| {
+                        let x = if side > 0. { at.x + 6. } else { at.x - 6. - size.x };
+                        Rect::from_min_size(pos2(x, at.y - size.y * 0.5), size)
+                    })
+                })
+                .collect();
+            let apart = |spot: &Rect| {
+                !screen.iter().any(|card| card.expand(1.).intersects(*spot))
+                    && !placed.iter().any(|other| other.intersects(*spot))
+            };
+            let uncrossed = |spot: &Rect| {
+                !lines.iter().any(|line| {
+                    line.2
+                        .windows(2)
+                        .any(|s| spot.intersects(Rect::from_two_pos(s[0], s[1])))
+                })
+            };
+            let spot = spots
+                .iter()
+                .find(|s| apart(s) && uncrossed(s))
+                .or_else(|| spots.iter().find(|s| apart(s)));
+            match spot {
+                Some(&spot) => {
+                    placed.push(spot);
+                    above.push((spot, galley, dimmed, tint));
                 }
+                None => faded(dimmed).galley(spots[0].min, galley, tint),
             }
-            self.selected = None;
-            self.selected_edge = picked_edge;
         }
-        let mut focus = None;
-        for (i, node) in self.cards.iter().enumerate() {
-            let r = screen[i];
-            if !viewport.intersects(r) {
-                continue;
-            }
-            let card = ui.interact(
-                r.intersect(viewport),
-                ui.id().with(("graph_node", &node.id)),
-                Sense::click(),
-            );
+
+        for (i, response) in &cards {
+            let (i, r) = (*i, screen[*i]);
+            let node = &self.cards[i];
             let talking = self.talking.as_deref() == Some(node.id.as_str());
-            card.widget_info(|| {
+            response.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::SelectableLabel,
                     true,
@@ -590,46 +758,48 @@ impl Canvas {
                 r,
                 node,
                 t,
-                self.zoom,
+                z,
                 selected == Some(i) || self.connect_from == Some(i),
-                card.hovered(),
+                response.hovered(),
                 talking,
             );
-            focus_ring(ui, &card);
-            if card.clicked() {
-                if let Some(src_idx) = self.connect_from.take() {
-                    if src_idx != i {
-                        self.pending_connect =
-                            Some((self.cards[src_idx].id.clone(), node.id.clone()));
-                    }
-                } else {
-                    self.clicked = true;
-                    self.selected = Some(i);
-                    self.selected_edge = None;
-                }
+            focus_ring(ui, response);
+            // Painted with their card, so a card above covers them too.
+            for &(_, at, dimmed, color) in ports.iter().filter(|p| p.0 == i) {
+                port(&faded(dimmed), at, t, color, z);
             }
-            if card.double_clicked()
-                || (card.has_focus()
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)))
-            {
-                focus = Some(i);
-                ui.ctx().request_repaint();
-            }
-            card.on_hover_text(format!(
-                "{} · {}\n{}\n{}\n双击聚焦 · F 回到可读大小",
+        }
+        for (spot, galley, dimmed, tint) in above {
+            let p = faded(dimmed);
+            p.rect_filled(spot.expand2(vec2(2., 0.)), 2, t.well);
+            p.galley(spot.min, galley, tint);
+        }
+
+        if bg.clicked() {
+            self.connect_from = None;
+            let picked_edge = bg.interact_pointer_pos().and_then(|pos| {
+                lines
+                    .iter()
+                    .map(|line| (route::distance(pos, &line.2), &line.1))
+                    .filter(|(distance, _)| *distance < 8.)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, edge)| edge.clone())
+            });
+            self.selected = None;
+            self.selected_edge = picked_edge;
+        }
+        if let Some(i) = focus {
+            self.smooth_focus(i);
+        }
+        for (i, response) in cards {
+            let node = &self.cards[i];
+            response.on_hover_text(format!(
+                "{} · {}\n{}\n{}\n拖动摆放 · 双击聚焦 · F 回到可读大小",
                 kind_name(node.kind),
                 node.id,
                 node.title,
                 format!("{} · {} {}", node.status, node.caption, node.activity)
             ));
-        }
-        if let Some(i) = focus {
-            self.smooth_focus(i);
-        }
-        for (from, to, dimmed, color) in ports {
-            let painter = faded(dimmed);
-            port(&painter, from, t, color, self.zoom);
-            port(&painter, to, t, color, self.zoom);
         }
     }
 
@@ -667,64 +837,6 @@ impl Canvas {
     fn fit_to(&mut self, viewport: Rect, bounds: Rect, scale: f32) {
         self.zoom = scale.clamp(MIN_ZOOM, 1.);
         self.pan = viewport.size() * 0.5 - bounds.center().to_vec2() * self.zoom;
-    }
-}
-
-fn routed_points(from: Pos2, to: Pos2, x: f32, pad: f32) -> Vec<Pos2> {
-    let y1 = from.y + pad;
-    let y2 = to.y - pad;
-    vec![
-        from,
-        pos2(from.x, y1),
-        pos2(x, y1),
-        pos2(x, y2),
-        pos2(to.x, y2),
-        to,
-    ]
-}
-
-fn dist_to_polyline(p: Pos2, pts: &[Pos2]) -> f32 {
-    pts.windows(2)
-        .map(|seg| dist_to_segment(p, seg[0], seg[1]))
-        .fold(f32::INFINITY, f32::min)
-}
-
-fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
-    let ab = b - a;
-    let len_sq = ab.length_sq();
-    if len_sq <= 1e-6 {
-        return p.distance(a);
-    }
-    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
-    p.distance(a + ab * t)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn routed(
-    p: &egui::Painter,
-    from: Pos2,
-    to: Pos2,
-    x: f32,
-    pad: f32,
-    color: egui::Color32,
-    z: f32,
-    dashed: bool,
-) {
-    let y1 = from.y + pad;
-    let y2 = to.y - pad;
-    let path = [
-        from,
-        pos2(from.x, y1),
-        pos2(x, y1),
-        pos2(x, y2),
-        pos2(to.x, y2),
-        to,
-    ];
-    let stroke = Stroke::new((1.35 * z).max(1.), color);
-    if dashed {
-        p.extend(egui::Shape::dashed_line(&path, stroke, 4. * z, 4. * z));
-    } else {
-        p.add(egui::Shape::line(path.to_vec(), stroke));
     }
 }
 
@@ -850,7 +962,7 @@ impl App {
                         12.,
                     ))
                     .on_hover_ui(|ui| {
-                        ui.label("双击节点聚焦 · 拖动空白平移 · 滚轮缩放");
+                        ui.label("拖动节点摆放 · 双击聚焦 · 拖动空白平移 · 滚轮缩放");
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.canvas_tools(ui);
@@ -882,6 +994,9 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(graph), |ui| {
             self.canvas.draw(ui);
         });
+        if let Some(id) = self.canvas.dropped.take() {
+            self.keep_position(&id);
+        }
         if let Some((from, to)) = self.canvas.pending_connect.take() {
             let default_out = self
                 .work
@@ -969,6 +1084,14 @@ impl App {
             self.canvas.focus_selected();
         }
         ui.menu_button(RichText::new(icon::DOTS_THREE).size(16.), |ui| {
+            if ui
+                .add_enabled(self.work.view.is_some(), egui::Button::new("自动排列"))
+                .on_hover_text("清除手动摆放的位置")
+                .clicked()
+            {
+                self.arrange();
+                ui.close_menu();
+            }
             ui.label(
                 RichText::new("双击节点聚焦 · Esc 取消选择")
                     .size(12.)
@@ -1033,18 +1156,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::probe::Probe;
     use super::*;
-
-    #[test]
-    fn vertical_wire_renders_with_bounded_geometry() {
-        let ctx = egui::Context::default();
-        let frame = ctx.run(egui::RawInput::default(), |ctx| {
-            let from = pos2(140., 120.);
-            let to = pos2(140., 228.);
-            wire(&ctx.debug_painter(), from, to, false, theme(ctx).branch, 1., true);
-        });
-        assert!((2..32).contains(&frame.shapes.len()));
-    }
+    use anyhow::Context as _;
 
     #[test]
     fn zoom_keeps_pointer_anchor_and_limits() {
@@ -1161,6 +1275,11 @@ mod tests {
         Ok(())
     }
 
+    /// What the run recorded as its definition.
+    fn home_snapshot(engine: &flow::Flow) -> Result<String> {
+        Ok(serde_json::to_string(&engine.workflow(1)?.view())?)
+    }
+
     #[test]
     fn app_follows_live_run_to_the_human_form_and_preserves_manual_selection() -> Result<()> {
         use std::fs;
@@ -1216,7 +1335,29 @@ mod tests {
         assert!(labels.iter().any(|s| s == "从此节点重跑"));
         assert_eq!(app.work.inspect.count, 4);
         app.work.poll_at = None;
+        // A card held while the run moves on stays with the pointer, and its
+        // place goes to the source workflow alone.
+        render_app(&mut app, &ctx, vec2(1180., 760.));
+        let snapshot = home_snapshot(&engine)?;
+        let mut ui = Probe::new(&ctx);
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        let from = at(&app, "approve");
+        ui.drag(&mut app, from, from + vec2(40., 30.));
+        let held = app.canvas.positions()["approve"];
+        app.work.poll_at = None;
         engine.rerun(1, "check", &|_| {})?;
+        ui.settle(&mut app);
+        assert_eq!(app.work.latest().unwrap().attempt, 2);
+        assert_eq!(app.canvas.positions()["approve"], held);
+        ui.hover(&mut app, from + vec2(70., 50.));
+        ui.release(&mut app, from + vec2(70., 50.));
+        let placed = app.canvas.positions()["approve"];
+        assert_ne!(placed, held);
+        assert_eq!(flow::layout::load(&path)?["approve"], placed);
+        assert_eq!(home_snapshot(&engine)?, snapshot);
+        assert!(!engine.product(1).with_file_name("workflow").join("layout.json").exists());
         render_app(&mut app, &ctx, vec2(1180., 760.));
         assert_eq!(app.canvas.selected_id(), Some("check"));
         assert_eq!(app.work.inspect.count, 4);
@@ -1301,6 +1442,243 @@ mod tests {
         render(&mut canvas, 680.);
         assert_eq!(canvas.zoom, 1.);
         render(&mut canvas, 320.);
+        Ok(())
+    }
+
+    /// A window on a project holding the development workflow, fully in view.
+    fn window() -> Result<(tempfile::TempDir, PathBuf, egui::Context, App, Probe)> {
+        let repo = tempfile::tempdir()?;
+        sys::git(repo.path(), &["init"])?;
+        let dir = repo.path().join("workflows/weft-dev");
+        flow::Workflow::load(Path::new("workflows/weft-dev"))?.save(&dir)?;
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some(repo.path().into()));
+        let mut ui = Probe::new(&ctx);
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        // The application resolves the project, so take its spelling.
+        let dir = app.work.dir.clone().unwrap_or(dir);
+        Ok((repo, dir, ctx, app, ui))
+    }
+
+    fn at(app: &App, id: &str) -> Pos2 {
+        let canvas = &app.canvas;
+        let card = canvas.cards.iter().find(|c| c.id == id).unwrap();
+        canvas
+            .screen_rect(canvas.viewport.unwrap().min, card.rect())
+            .center()
+    }
+
+    fn move_node(app: &mut App, ui: &mut Probe, id: &str, by: Vec2) {
+        let from = at(app, id);
+        ui.drag(app, from, from + by);
+        ui.release(app, from + by);
+    }
+
+    #[test]
+    fn dragging_places_a_node_and_the_place_is_kept() -> Result<()> {
+        let (repo, dir, ctx, mut app, mut ui) = window()?;
+        let manifest = std::fs::read(dir.join("workflow.json"))?;
+        let before = app.canvas.positions();
+
+        // A click chooses, a drag on empty space pans: neither writes.
+        let card = at(&app, "plan");
+        ui.click(&mut app, card);
+        assert_eq!(app.canvas.selected_id(), Some("plan"));
+        let pan = app.canvas.pan;
+        let empty = app.canvas.viewport.unwrap().left_bottom() + vec2(12., -12.);
+        ui.drag(&mut app, empty, empty + vec2(20., -10.));
+        ui.release(&mut app, empty + vec2(20., -10.));
+        assert_eq!(app.canvas.pan, pan + vec2(20., -10.));
+        assert!(!dir.join("layout.json").exists());
+
+        // Esc puts a dragged card back and keeps the selection.
+        let from = at(&app, "implement");
+        ui.drag(&mut app, from, from + vec2(60., 30.));
+        assert_ne!(app.canvas.positions()["implement"], before["implement"]);
+        ui.key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        ui.release(&mut app, from + vec2(60., 30.));
+        assert_eq!(app.canvas.positions(), before);
+        assert_eq!(app.canvas.selected_id(), Some("plan"));
+        assert!(!dir.join("layout.json").exists());
+
+        let zoom = app.canvas.zoom;
+        move_node(&mut app, &mut ui, "implement", vec2(90., 40.));
+        let moved = app.canvas.positions();
+        let [x, y] = before["implement"];
+        let expected = vec2(x as f32, y as f32) + vec2(90., 40.) / zoom;
+        let found = vec2(moved["implement"][0] as f32, moved["implement"][1] as f32);
+        assert!((found - expected).length() <= 1.5, "{found:?} {expected:?}");
+        // The first move writes everything down, so nothing else shifts.
+        assert_eq!(flow::layout::load(&dir)?, moved);
+        for (id, position) in &before {
+            assert_eq!(&moved[id] == position, id != "implement", "{id}");
+        }
+        assert_eq!(app.canvas.selected_id(), Some("plan"));
+        assert_eq!(std::fs::read(dir.join("workflow.json"))?, manifest);
+
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let again = App::new(&cc, Some(repo.path().into()));
+        assert_eq!(again.canvas.positions(), moved);
+
+        // The overview still holds everything after a card is taken far away.
+        move_node(&mut app, &mut ui, "review", vec2(-150., 110.));
+        for _ in 0..3 {
+            move_node(&mut app, &mut ui, "review", vec2(-30., 60.));
+            app.canvas.fit();
+            ui.settle(&mut app);
+        }
+        let area = app.canvas.viewport.unwrap();
+        let bounds = app.canvas.screen_rect(area.min, app.canvas.bounds());
+        assert!(area.expand(1.).contains_rect(bounds), "{area:?} {bounds:?}");
+
+        // Double click still brings a card to reading size.
+        let card = at(&app, "plan");
+        ui.click(&mut app, card);
+        ui.click(&mut app, card);
+        for _ in 0..20 {
+            ui.settle(&mut app);
+        }
+        assert_eq!(app.canvas.zoom, 1.);
+
+        // The menu puts everything back.
+        let header = ui.find(|text, _| text == "工作流画布").y;
+        let menu = ui.find(|text, at| text == icon::DOTS_THREE && (at.y - header).abs() < 6.);
+        ui.click(&mut app, menu);
+        let arrange = ui.find(|text, _| text == "自动排列");
+        ui.click(&mut app, arrange);
+        assert_eq!(app.canvas.positions(), before);
+        assert!(!dir.join("layout.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_node_without_a_position_keeps_clear_of_the_placed_ones() -> Result<()> {
+        let mut view = flow::Workflow::load(Path::new("workflows/weft-dev"))?.view();
+        let automatic = Canvas::from_view(&view).positions();
+        // One card moved onto where another would go.
+        let ids: Vec<_> = automatic.keys().cloned().collect();
+        view.layout = [(ids[0].clone(), automatic[&ids[1]])].into();
+        let canvas = Canvas::from_view(&view);
+        for (i, a) in canvas.cards.iter().enumerate() {
+            for b in &canvas.cards[i + 1..] {
+                assert!(!a.rect().intersects(b.rect()), "{} {}", a.id, b.id);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_or_unwritable_layout_is_reported_and_left_alone() -> Result<()> {
+        let (repo, dir, ctx, mut app, mut ui) = window()?;
+        let automatic = app.canvas.positions();
+        std::fs::write(dir.join("layout.json"), "{")?;
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        app = App::new(&cc, Some(repo.path().into()));
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        assert_eq!(app.canvas.positions(), automatic);
+        assert!(app.status.starts_with("节点位置没有读到"), "{}", app.status);
+        move_node(&mut app, &mut ui, "plan", vec2(80., 0.));
+        assert!(app.status.starts_with("节点位置没有保存"), "{}", app.status);
+        assert_ne!(app.canvas.positions()["plan"], automatic["plan"]);
+        assert_eq!(std::fs::read_to_string(dir.join("layout.json"))?, "{");
+        app.arrange();
+        assert!(app.work.layout_error.is_none());
+        assert!(!dir.join("layout.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_preview_moves_only_on_screen() -> Result<()> {
+        let (_repo, dir, _ctx, mut app, mut ui) = window()?;
+        let view = flow::Workflow::load(&dir)?.view();
+        app.clear_canvas();
+        app.canvas = Canvas::from_view(&view);
+        app.work.view = Some(view);
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        let before = app.canvas.positions();
+        move_node(&mut app, &mut ui, "plan", vec2(80., 20.));
+        assert_ne!(app.canvas.positions()["plan"], before["plan"]);
+        assert!(!dir.join("layout.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn lines_are_painted_under_the_cards_and_can_be_picked() -> Result<()> {
+        let mut view = flow::Workflow::load(Path::new("workflows/weft-dev"))?.view();
+        // Targets beside, above and on top of their sources.
+        let places = [[0, 0], [300, 0], [300, -150], [320, -130], [0, 200], [600, 80]];
+        view.layout = view
+            .workflow
+            .nodes
+            .iter()
+            .zip(places)
+            .map(|(node, at)| (node.id.clone(), at))
+            .collect();
+        let mut canvas = Canvas::from_view(&view);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, CODE_FONTS[0]);
+        let render = |canvas: &mut Canvas, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 700.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| canvas.draw(ui));
+            })
+        };
+        render(&mut canvas, Vec::new());
+        let shapes = render(&mut canvas, Vec::new()).shapes;
+        let size = CARD * canvas.zoom;
+        let first_card = shapes
+            .iter()
+            .position(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r) if (r.rect.size() - size).length() < 2.)
+            })
+            .context("没有画卡片")?;
+        let lines: Vec<_> = shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                matches!(s.shape, egui::Shape::Path(_) | egui::Shape::LineSegment { .. })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|&i| i < first_card), "{lines:?} {first_card}");
+
+        // A click on a stretch of line clear of every card picks it.
+        let origin = canvas.viewport.unwrap().min;
+        let (wire, point) = canvas
+            .wires()
+            .into_iter()
+            .zip(canvas.routes())
+            .find_map(|(wire, route)| {
+                let x = route.channel?;
+                let middle = (route.points[2].y + route.points[3].y) * 0.5;
+                Some((wire, pos2(x, middle)))
+            })
+            .context("没有走通道的线")?;
+        let pos = origin + canvas.pan + point.to_vec2() * canvas.zoom;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(&mut canvas, vec![egui::Event::PointerMoved(pos)]);
+        render(&mut canvas, vec![button(true)]);
+        render(&mut canvas, vec![button(false)]);
+        let picked = canvas.selected_edge.context("没有点中连线")?;
+        assert_eq!(picked.from, canvas.cards[wire.from].id);
+        assert_eq!(picked.to, canvas.cards[wire.to].id);
         Ok(())
     }
 

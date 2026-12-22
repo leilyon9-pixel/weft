@@ -11,6 +11,7 @@ mod panel;
 #[cfg(test)]
 mod probe;
 mod roles;
+mod route;
 mod sidebar;
 mod timeline;
 mod title_bar;
@@ -309,7 +310,9 @@ impl eframe::App for App {
         }
 
         if !ctx.wants_keyboard_input() {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                && !self.canvas.cancel_drag()
+            {
                 self.canvas.selected = None;
                 self.canvas.selected_edge = None;
                 self.canvas.connect_from = None;
