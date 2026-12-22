@@ -43,7 +43,7 @@ use definition::{CHANGES, COMMENT, CONSTRAINTS, LOG, REQUIREMENT, fill, split_re
 use store::{Finish, NewStep, Store};
 
 pub use definition::{
-    Agent, Edge, Give, Issue, Kind, Node, NodeEdit, OnFail, Removal, Workflow, WorkflowEntry,
+    Agent, Edge, Give, Issue, Kind, Link, Node, NodeEdit, OnFail, Removal, Workflow, WorkflowEntry,
     WorkflowView, discover,
 };
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};

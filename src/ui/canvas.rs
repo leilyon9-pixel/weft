@@ -7,6 +7,8 @@ use std::collections::HashSet;
 
 const MIN_ZOOM: f32 = 0.16;
 const READABLE_ZOOM: f32 = 0.60;
+/// Below this zoom cards offer no port to draw a line from.
+const PORT_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 1.90;
 
 use weft::flow::{self, Step, WorkflowView};
@@ -61,6 +63,26 @@ pub(super) struct SelectedEdge {
     pub back: bool,
 }
 
+/// What can be done with what the canvas shows.
+#[derive(Default, Clone)]
+pub(super) struct Offers {
+    /// The definition can be changed.
+    pub edit: bool,
+    /// Cards can be arranged, and nodes talked about.
+    pub workflow: bool,
+    /// The nodes of the run on show that can be run again.
+    pub rerun: HashSet<String>,
+    /// Shared roles as `<id>@<version>` and title.
+    pub roles: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+enum MenuTarget {
+    /// A point of the canvas with nothing on it.
+    Blank(Pos2),
+    Edge(SelectedEdge),
+}
+
 pub(super) struct Canvas {
     cards: Vec<Card>,
     links: Vec<Link>,
@@ -69,14 +91,27 @@ pub(super) struct Canvas {
     clicked: bool,
     pub(super) selected: Option<usize>,
     pub(super) selected_edge: Option<SelectedEdge>,
-    pub(super) connect_from: Option<usize>,
-    pub(super) pending_connect: Option<(String, String)>,
+    /// The node "连线到" draws a line from, until a target is clicked.
+    pub(super) connect_from: Option<String>,
+    /// The node whose lower port a line is being dragged from.
+    wiring: Option<String>,
+    /// Why the line being drawn may not go to these nodes.
+    pub(super) refusals: HashMap<String, String>,
+    /// What the menus offer, set by the window.
+    pub(super) offers: Offers,
+    /// The nodes that keep the definition from being saved.
+    pub(super) unfinished: HashSet<String>,
+    /// What a menu or a drag has just asked for, for the window to do.
+    pub(super) command: Option<edit::Command>,
+    /// What the context menu of the background is about.
+    menu: Option<MenuTarget>,
     viewport: Option<Rect>,
     /// The node the conversation on show is about.
     pub(super) talking: Option<String>,
     drag: Option<Drag>,
-    /// The node a drag has just set down, for the window to remember.
-    pub(super) dropped: Option<String>,
+    /// The node a drag has just set down and where it came from, for the window
+    /// to remember.
+    pub(super) dropped: Option<(String, [i32; 2])>,
     pan: Vec2,
     zoom: f32,
     target: Option<usize>,
@@ -97,7 +132,12 @@ impl Default for Canvas {
             selected: None,
             selected_edge: None,
             connect_from: None,
-            pending_connect: None,
+            wiring: None,
+            refusals: HashMap::new(),
+            offers: Offers::default(),
+            unfinished: HashSet::new(),
+            command: None,
+            menu: None,
             viewport: None,
             talking: None,
             drag: None,
@@ -261,6 +301,9 @@ impl Canvas {
                 start: drag.start,
             });
         }
+        self.wiring = old.wiring.clone();
+        self.menu = old.menu.clone();
+        self.offers = old.offers.clone();
         self.pan = old.pan;
         self.zoom = old.zoom;
         self.fit = false;
@@ -391,14 +434,19 @@ impl Canvas {
         } else {
             card.origin = card.origin.round();
             if card.origin != drag.start {
-                self.dropped = Some(drag.id.clone());
+                let start = [drag.start.x as i32, drag.start.y as i32];
+                self.dropped = Some((drag.id.clone(), start));
             }
             self.drag = None;
         }
     }
 
-    /// Puts a card being dragged back where it was.
+    /// Puts a card being dragged back where it was, or gives up a line being
+    /// drawn from a port.
     pub(super) fn cancel_drag(&mut self) -> bool {
+        if self.wiring.take().is_some() {
+            return true;
+        }
         let Some(drag) = self.drag.take() else {
             return false;
         };
@@ -406,6 +454,118 @@ impl Canvas {
             card.origin = drag.start;
         }
         true
+    }
+
+    /// The node a line is being drawn from, by either means.
+    pub(super) fn drawing_from(&self) -> Option<&str> {
+        self.wiring.as_deref().or(self.connect_from.as_deref())
+    }
+
+    /// Where a new node goes: where asked for, else clear of the others near
+    /// the middle of the view.
+    pub(super) fn room_for(&self, at: Option<Pos2>) -> [i32; 2] {
+        let at = at.unwrap_or_else(|| {
+            let middle = self.viewport.map_or(Vec2::ZERO, |v| v.size() * 0.5);
+            let mut card = Rect::from_min_size(
+                ((middle - self.pan) / self.zoom - CARD * 0.5).to_pos2(),
+                CARD,
+            );
+            while self.cards.iter().any(|c| c.rect().intersects(card.expand(8.))) {
+                card = card.translate(vec2(COLUMN, 0.));
+            }
+            card.min
+        });
+        let limit = layout::LIMIT as f32;
+        [at.x, at.y].map(|c| c.round().clamp(-limit, limit) as i32)
+    }
+
+    /// The entries of the menu for empty canvas, which the toolbar shows too.
+    pub(super) fn add_menu(&mut self, ui: &mut egui::Ui, at: Option<Pos2>) {
+        let mut pick = None;
+        if self.offers.edit {
+            for (label, kind) in [
+                ("新建 Agent", Kind::Agent),
+                ("新建人工确认", Kind::Human),
+                ("新建命令", Kind::Command),
+            ] {
+                if ui.button(label).clicked() {
+                    pick = Some(edit::NewNode::Kind(kind));
+                }
+            }
+            ui.menu_button("新建共享节点", |ui| {
+                for (spec, title) in &self.offers.roles {
+                    if ui.button(format!("{title} · {spec}")).clicked() {
+                        pick = Some(edit::NewNode::Shared(spec.clone()));
+                        ui.close_menu();
+                    }
+                }
+                if self.offers.roles.is_empty() {
+                    ui.weak("工程的 roles 目录里还没有共享节点");
+                }
+            });
+            ui.separator();
+        }
+        if let Some(new) = pick {
+            self.command = Some(edit::Command::Add(new, at));
+            ui.close_menu();
+        }
+        if self.offers.workflow && ui.button("自动排列").clicked() {
+            self.command = Some(edit::Command::Arrange);
+            ui.close_menu();
+        }
+        if ui.button("总览").clicked() {
+            self.fit();
+            ui.close_menu();
+        }
+    }
+
+    fn node_menu(&mut self, ui: &mut egui::Ui, id: &str) {
+        use edit::Command;
+        let mut pick = None;
+        let mut entry = |ui: &mut egui::Ui, label: &str, command: Command| {
+            if ui.button(label).clicked() {
+                pick = Some(command);
+            }
+        };
+        if self.offers.workflow {
+            entry(ui, "就此节点对话", Command::Talk(id.into()));
+        }
+        if self.offers.edit {
+            entry(ui, "连线到", Command::ConnectFrom(id.into()));
+            entry(ui, "复制", Command::Copy(id.into()));
+            entry(ui, "删除", Command::Delete(id.into()));
+        }
+        if self.offers.rerun.contains(id) {
+            entry(ui, "从此节点重跑", Command::Rerun(id.into()));
+        }
+        if pick.is_some() {
+            self.command = pick;
+            ui.close_menu();
+        }
+    }
+
+    fn background_menu(&mut self, ui: &mut egui::Ui) {
+        match self.menu.clone() {
+            Some(MenuTarget::Blank(at)) => self.add_menu(ui, Some(at)),
+            Some(MenuTarget::Edge(edge)) if self.offers.edit => {
+                let retype = if edge.back {
+                    "改类型：改为数据线"
+                } else {
+                    "改类型：改为失败回边"
+                };
+                if ui.button("删除连线").clicked() {
+                    self.command = Some(edit::Command::DeleteEdge(edge.clone()));
+                    ui.close_menu();
+                }
+                if ui.button(retype).clicked() {
+                    self.command = Some(edit::Command::Retype(edge));
+                    ui.close_menu();
+                }
+            }
+            _ => {
+                ui.close_menu();
+            }
+        }
     }
 
     /// Where every card stands, in the form layout.json keeps.
@@ -422,7 +582,13 @@ impl Canvas {
     fn draw(&mut self, ui: &mut egui::Ui) {
         self.clicked = false;
         let selected = self.selected;
-        let (viewport, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (viewport, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        // A fixed ID: its menu stays open while the panel around it changes.
+        let bg = ui.interact(
+            viewport,
+            egui::Id::new("graph_background"),
+            Sense::click_and_drag(),
+        );
         if let Some(previous) = self.viewport
             && previous != viewport
         {
@@ -561,15 +727,17 @@ impl Canvas {
                 self.pan += ui.input(|i| i.pointer.delta());
             }
             if card.clicked() {
-                if let Some(src_idx) = self.connect_from.take() {
-                    if src_idx != i {
-                        self.pending_connect = Some((self.cards[src_idx].id.clone(), id));
-                    }
+                if let Some(from) = self.connect_from.take() {
+                    self.command = Some(edit::Command::Link(from, id.clone()));
                 } else {
-                    self.clicked = true;
-                    self.selected = Some(i);
-                    self.selected_edge = None;
+                    self.choose(i);
                 }
+            }
+            if card.secondary_clicked() {
+                self.choose(i);
+            }
+            if self.offers.workflow {
+                card.context_menu(|ui| self.node_menu(ui, &id));
             }
             if card.double_clicked()
                 || (card.has_focus()
@@ -581,6 +749,51 @@ impl Canvas {
             cards.push((i, card));
         }
         self.drag_cards(ui, viewport);
+
+        // The lower port takes the pointer over its card.
+        let mut open_ports = Vec::new();
+        if self.offers.edit && self.zoom >= PORT_ZOOM {
+            let reach = (6. * self.zoom).max(8.);
+            for (i, card) in &cards {
+                let id = self.cards[*i].id.clone();
+                let at = self
+                    .screen_rect(viewport.min, self.cards[*i].rect())
+                    .center_bottom();
+                let port = ui.interact(
+                    Rect::from_center_size(at, Vec2::splat(reach * 2.)).intersect(viewport),
+                    ui.id().with(("graph_port", &id)),
+                    Sense::click_and_drag(),
+                );
+                if port.drag_started_by(egui::PointerButton::Primary) {
+                    self.glide = None;
+                    self.connect_from = None;
+                    self.wiring = Some(id);
+                } else if port.clicked() {
+                    self.choose(*i);
+                }
+                if port.hovered() || card.hovered() || self.selected == Some(*i) {
+                    open_ports.push(*i);
+                }
+            }
+        }
+        // The card a line being drawn is over.
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let from = self
+            .drawing_from()
+            .and_then(|id| self.cards.iter().position(|c| c.id == id));
+        let over = from.and_then(|_| {
+            let pointer = pointer.filter(|p| viewport.contains(*p))?;
+            self.stacking().into_iter().rev().find(|&i| {
+                self.screen_rect(viewport.min, self.cards[i].rect())
+                    .contains(pointer)
+            })
+        });
+        if self.wiring.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+            if let (Some(from), Some(to)) = (self.wiring.take(), over) {
+                let to = self.cards[to].id.clone();
+                self.command = Some(edit::Command::Link(from, to));
+            }
+        }
 
         let z = self.zoom;
         let screen: Vec<_> = self
@@ -685,19 +898,6 @@ impl Canvas {
                 p.add(egui::Shape::line(points.clone(), stroke));
             }
         }
-        if let Some(src_idx) = self.connect_from
-            && let Some(src_rect) = screen.get(src_idx)
-            && let Some(cursor) = ui.input(|i| i.pointer.hover_pos())
-        {
-            let start = src_rect.center_bottom();
-            paint.extend(egui::Shape::dashed_line(
-                &[start, cursor],
-                Stroke::new((1.8 * z).max(1.5), t.accent),
-                5. * z,
-                4. * z,
-            ));
-        }
-
         // A label takes the first spot along its line clear of cards, other
         // labels and, if it can, other lines. With none, it goes under the cards.
         let mut placed: Vec<Rect> = Vec::new();
@@ -763,14 +963,18 @@ impl Canvas {
                 node,
                 t,
                 z,
-                selected == Some(i) || self.connect_from == Some(i),
+                selected == Some(i) || from == Some(i),
                 response.hovered(),
                 talking,
+                self.unfinished.contains(&node.id),
             );
             focus_ring(ui, response);
             // Painted with their card, so a card above covers them too.
             for &(_, at, dimmed, color, _) in ports.iter().filter(|p| p.0 == i) {
                 port(&faded(dimmed), at, t, color, z);
+            }
+            if open_ports.contains(&i) {
+                port(&paint, r.center_bottom(), t, t.accent, z);
             }
         }
         for (spot, galley, dimmed, tint) in above {
@@ -779,19 +983,64 @@ impl Canvas {
             p.galley(spot.min, galley, tint);
         }
 
+        // The line being drawn, over everything, with why it cannot end here.
+        if let (Some(from), Some(cursor)) = (from, pointer) {
+            let target = over.filter(|&i| i != from);
+            let refusal = over.and_then(|i| self.refusals.get(&self.cards[i].id));
+            let color = if refusal.is_some() { t.fail } else { t.accent };
+            paint.extend(egui::Shape::dashed_line(
+                &[screen[from].center_bottom(), cursor],
+                Stroke::new((1.8 * z).max(1.5), color),
+                5. * z,
+                4. * z,
+            ));
+            if let Some(i) = target {
+                paint.rect_stroke(
+                    screen[i].expand(2.),
+                    (5. * z).round() as u8,
+                    Stroke::new(2.0_f32, color),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if let Some(reason) = refusal {
+                let width = (viewport.width() - 24.).min(320.);
+                let galley = paint.layout(reason.clone(), FontId::proportional(12.), color, width);
+                let size = galley.size();
+                let at = pos2(
+                    (cursor.x + 12.).min(viewport.right() - size.x - 8.),
+                    (cursor.y + 14.).min(viewport.bottom() - size.y - 8.),
+                );
+                paint.rect_filled(Rect::from_min_size(at, size).expand(4.), 3, t.popup);
+                paint.galley(at, galley, color);
+            }
+        }
+
+        let hit = |pos: Pos2| {
+            lines
+                .iter()
+                .map(|line| (route::distance(pos, &line.3), &line.2))
+                .filter(|(distance, _)| *distance < 8.)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, edge)| edge.clone())
+        };
         if bg.clicked() {
             self.connect_from = None;
-            let picked_edge = bg.interact_pointer_pos().and_then(|pos| {
-                lines
-                    .iter()
-                    .map(|line| (route::distance(pos, &line.3), &line.2))
-                    .filter(|(distance, _)| *distance < 8.)
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(_, edge)| edge.clone())
-            });
+            self.selected_edge = bg.interact_pointer_pos().and_then(hit);
             self.selected = None;
-            self.selected_edge = picked_edge;
         }
+        if bg.secondary_clicked()
+            && let Some(pos) = bg.interact_pointer_pos()
+        {
+            self.menu = Some(match hit(pos) {
+                Some(edge) => {
+                    self.selected = None;
+                    self.selected_edge = Some(edge.clone());
+                    MenuTarget::Edge(edge)
+                }
+                None => MenuTarget::Blank(((pos - viewport.min - self.pan) / z).to_pos2()),
+            });
+        }
+        bg.context_menu(|ui| self.background_menu(ui));
         if let Some(i) = focus {
             self.smooth_focus(i);
         }
@@ -805,6 +1054,12 @@ impl Canvas {
                 format!("{} · {} {}", node.status, node.caption, node.activity)
             ));
         }
+    }
+
+    fn choose(&mut self, i: usize) {
+        self.clicked = true;
+        self.selected = Some(i);
+        self.selected_edge = None;
     }
 
     fn focus_path(&self, selected: usize) -> HashSet<usize> {
@@ -853,6 +1108,7 @@ fn draw_card(
     selected: bool,
     hovered: bool,
     talking: bool,
+    unfinished: bool,
 ) {
     let fill = if selected {
         t.sel
@@ -865,7 +1121,11 @@ fn draw_card(
         r,
         (5. * zoom).round() as u8,
         fill,
-        Stroke::new(1.0_f32, if selected { t.accent } else { t.groove }),
+        if unfinished {
+            Stroke::new(1.5_f32, t.run)
+        } else {
+            Stroke::new(1.0_f32, if selected { t.accent } else { t.groove })
+        },
         egui::StrokeKind::Inside,
     );
     let clipped = paint.with_clip_rect(paint.clip_rect().intersect(r.shrink(1.)));
@@ -979,7 +1239,8 @@ impl App {
             header.bottom(),
             Stroke::new(1.0_f32, t.groove),
         );
-        let content = Rect::from_min_max(pos2(well.left(), header.bottom() + 1.), well.max);
+        let mut content = Rect::from_min_max(pos2(well.left(), header.bottom() + 1.), well.max);
+        let blocked = self.unsaved_notice(ui, &mut content);
         let dock = self
             .composer
             .as_ref()
@@ -995,29 +1256,16 @@ impl App {
         let previous = self.canvas.selected;
         let prev_edge = self.canvas.selected_edge.clone();
         self.canvas.talking = self.talking_node();
+        self.offer();
         ui.scope_builder(egui::UiBuilder::new().max_rect(graph), |ui| {
             self.canvas.draw(ui);
         });
-        if let Some(id) = self.canvas.dropped.take() {
-            self.keep_position(&id);
+        if let Some((id, start)) = self.canvas.dropped.take() {
+            self.keep_position(&id, start);
         }
-        if let Some((from, to)) = self.canvas.pending_connect.take() {
-            let default_out = self
-                .work
-                .view
-                .as_ref()
-                .and_then(|v| v.workflow.node_outputs(&from).ok())
-                .and_then(|outs| outs.into_iter().next())
-                .unwrap_or_default();
-            self.editors.connect = Some(roles::ConnectDialog {
-                from,
-                to,
-                mode: roles::ConnectMode::Data,
-                output: default_out,
-                slot: String::new(),
-                max: 2,
-                send: Vec::new(),
-            });
+        // From a menu here or in the toolbar, or a line just drawn.
+        if let Some(command) = self.canvas.command.take() {
+            self.perform(command);
             ui.ctx().request_repaint();
         }
         if self.canvas.selected_edge != prev_edge && self.canvas.selected_edge.is_some() {
@@ -1035,13 +1283,76 @@ impl App {
         let busy = self.job.is_some() || self.work.busy();
         let requirement = self.composer.as_mut().filter(|_| composer);
         if let Some(composer) = requirement
-            && composer.show(ui.ctx(), content, busy)
+            && composer.show(ui.ctx(), content, busy, blocked)
             && let Some(dir) = self.work.dir.clone()
         {
             let action = background::Action::Start(dir, composer.text());
             let result = self.launch(action);
             self.report(result);
         }
+    }
+
+    /// Lists what keeps the definition from being saved, above the canvas,
+    /// whose room it takes. Returns why a run cannot start meanwhile.
+    fn unsaved_notice(&mut self, ui: &mut egui::Ui, content: &mut Rect) -> Option<&'static str> {
+        let session = self.session().filter(|s| s.pending())?;
+        if self.work.run_id.is_some() {
+            return Some("工作流有未保存的改动，回到定义视图补齐或放弃后才能运行");
+        }
+        let t = theme(ui.ctx());
+        let conflict = session.conflict;
+        let issues: Vec<_> = session
+            .issues
+            .iter()
+            .map(|i| (i.node.clone(), i.message.clone()))
+            .collect();
+        let mut pick = None;
+        let mut discard = false;
+        let rows = issues.len() + usize::from(conflict);
+        let height = (36. + 20. * rows as f32).min(content.height() * 0.35);
+        let area = Rect::from_min_size(content.min, vec2(content.width(), height));
+        content.min.y = area.bottom();
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(area.shrink2(vec2(10., 3.))),
+            |ui| {
+                ui.set_clip_rect(area);
+                ui.spacing_mut().item_spacing.y = 2.;
+                ui.horizontal(|ui| {
+                    ui.colored_label(t.run, format!("未保存 · {} 项待完成", issues.len()));
+                    discard = button(ui, "放弃", ButtonKind::Secondary).clicked();
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("unsaved")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if conflict {
+                            ui.colored_label(t.fail, "文件已在别处修改，这些改动只能放弃");
+                        }
+                        for (node, message) in &issues {
+                            let link = egui::Label::new(RichText::new(message).size(12.))
+                                .truncate()
+                                .sense(egui::Sense::click());
+                            if ui.add(link).on_hover_text(message).clicked() {
+                                pick = node.clone();
+                            }
+                        }
+                    });
+            },
+        );
+        ui.painter().hline(
+            area.x_range(),
+            area.bottom(),
+            Stroke::new(1.0_f32, t.groove),
+        );
+        if let Some(id) = pick {
+            let result = self.choose_node(&id, true);
+            self.page = panel::Detail::Definition;
+            self.report(result);
+        }
+        if discard {
+            self.discard_changes();
+        }
+        Some("工作流有未保存的改动，补齐或放弃后才能运行")
     }
 
     fn canvas_tools(&mut self, ui: &mut egui::Ui) {
@@ -1104,62 +1415,58 @@ impl App {
         });
     }
 
-    /// Connecting and adding nodes, for a definition that can be edited.
-    /// Laid out from the right.
+    /// What the menus may offer for what is on show.
+    fn offer(&mut self) {
+        let editable = self.editable();
+        let offers = &mut self.canvas.offers;
+        offers.edit = editable;
+        offers.workflow = self.work.dir.is_some();
+        offers.roles = self
+            .work
+            .roles
+            .iter()
+            .map(|r| (format!("{}@{}", r.id, r.version), r.title.clone()))
+            .collect();
+        let idle = self.job.is_none()
+            && self.work.run_id.is_some()
+            && !self.work.busy();
+        offers.rerun = self
+            .work
+            .steps
+            .iter()
+            .filter(|s| idle && !s.superseded && s.status != flow::StepStatus::Waiting)
+            .map(|s| s.node.clone())
+            .collect();
+        // What a line being drawn would be refused for, by where it ends.
+        self.canvas.refusals.clear();
+        let (Some(from), Some(dir), Some(session)) =
+            (self.canvas.drawing_from(), &self.work.dir, self.session())
+        else {
+            return;
+        };
+        let refusals = session
+            .doc
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let refusal = session.doc.clone().link(dir, from, &node.id).err()?;
+                Some((node.id.clone(), format!("{refusal:#}")))
+            })
+            .collect();
+        self.canvas.refusals = refusals;
+    }
+
+    /// The menu for adding nodes, for a definition that can be edited.
     pub(super) fn edit_tools(&mut self, ui: &mut egui::Ui) {
-        if self.work.dir.is_none() || self.work.run_id.is_some() {
+        if !self.editable() {
             return;
         }
-        if button(ui, "+ 节点", ButtonKind::Ghost)
-            .on_hover_text("自由新建节点或从共享节点库组合加入当前工作流")
-            .clicked()
-        {
-            let default_read = self
-                .canvas
-                .selected_id()
-                .and_then(|id| {
-                    self.work
-                        .view
-                        .as_ref()?
-                        .workflow
-                        .node_outputs(id)
-                        .ok()?
-                        .into_iter()
-                        .next()
-                        .map(|out| format!("{id}.{out}"))
-                })
-                .or_else(|| Some("run.requirement".into()));
-            self.editors.new_node = Some(roles::NewNodeDialog::inline(default_read));
-        }
-        let connecting = self.canvas.connect_from.is_some();
-        if ui
-            .add_enabled_ui(self.canvas.selected.is_some() || connecting, |ui| {
-                button(
-                    ui,
-                    if connecting { "取消连线" } else { "连线" },
-                    if connecting {
-                        ButtonKind::Primary
-                    } else {
-                        ButtonKind::Ghost
-                    },
-                )
-            })
-            .inner
-            .on_hover_text("从当前选中节点发起连线，点击目标节点选择传递产出或失败回边")
-            .clicked()
-        {
-            if connecting {
-                self.canvas.connect_from = None;
-            } else {
-                self.canvas.connect_from = self.canvas.selected;
-                self.status = "连线模式：点击画布中的目标节点建立连线，按 Esc 取消".into();
-            }
-        }
+        ui.menu_button("+ 节点", |ui| self.canvas.add_menu(ui, None));
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::probe::Probe;
     use super::*;
     use anyhow::Context as _;
@@ -1347,6 +1654,19 @@ mod tests {
         ui.settle(&mut app);
         app.canvas.fit();
         ui.settle(&mut app);
+        // A card's menu leads to the same confirmation as the button.
+        let card = at(&app, "check");
+        ui.right_click(&mut app, card);
+        assert!(!ui.labels().contains(&"删除"));
+        let entry = ui.find(|text, at| text == "从此节点重跑" && at.distance(card) < 160.);
+        ui.click(&mut app, entry);
+        assert!(app.work.inspect.confirm_rerun, "{}", app.status);
+        assert_eq!(app.canvas.selected_id(), Some("check"));
+        assert!(ui.shows("确认重跑"), "{:?}", ui.labels());
+        app.choose_node("check", false)?;
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
         let from = at(&app, "approve");
         ui.drag(&mut app, from, from + vec2(40., 30.));
         let held = app.canvas.positions()["approve"];
@@ -1449,8 +1769,34 @@ mod tests {
         Ok(())
     }
 
+    impl Canvas {
+        pub(in crate::ui) fn viewport(&self) -> Rect {
+            self.viewport.unwrap()
+        }
+
+        pub(in crate::ui) fn zoom(&self) -> f32 {
+            self.zoom
+        }
+
+        /// A point of the line from one node to another, clear of the cards.
+        pub(in crate::ui) fn point_on(&self, from: &str, to: &str) -> Pos2 {
+            let wires = self.wires().into_iter().zip(self.routes());
+            let cards: Vec<_> = self.cards.iter().map(|c| c.rect().expand(10.)).collect();
+            let (_, route) = wires
+                .into_iter()
+                .find(|(w, _)| self.cards[w.from].id == from && self.cards[w.to].id == to)
+                .unwrap();
+            let point = [0.5, 0.4, 0.6, 0.3, 0.7]
+                .map(|f| route::along(&route.points, f))
+                .into_iter()
+                .find(|p| !cards.iter().any(|c| c.contains(*p)))
+                .unwrap();
+            self.viewport().min + self.pan + point.to_vec2() * self.zoom
+        }
+    }
+
     /// A window on a project holding the development workflow, fully in view.
-    fn window() -> Result<(tempfile::TempDir, PathBuf, egui::Context, App, Probe)> {
+    pub(in crate::ui) fn window() -> Result<(tempfile::TempDir, PathBuf, egui::Context, App, Probe)> {
         let repo = tempfile::tempdir()?;
         sys::git(repo.path(), &["init"])?;
         let dir = repo.path().join("workflows/weft-dev");
@@ -1467,7 +1813,7 @@ mod tests {
         Ok((repo, dir, ctx, app, ui))
     }
 
-    fn at(app: &App, id: &str) -> Pos2 {
+    pub(in crate::ui) fn at(app: &App, id: &str) -> Pos2 {
         let canvas = &app.canvas;
         let card = canvas.cards.iter().find(|c| c.id == id).unwrap();
         canvas
@@ -1475,7 +1821,7 @@ mod tests {
             .center()
     }
 
-    fn move_node(app: &mut App, ui: &mut Probe, id: &str, by: Vec2) {
+    pub(in crate::ui) fn move_node(app: &mut App, ui: &mut Probe, id: &str, by: Vec2) {
         let from = at(app, id);
         ui.drag(app, from, from + by);
         ui.release(app, from + by);
@@ -1775,7 +2121,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_role_library_edge_editor_and_new_node_modal_render_in_both_themes() -> Result<()> {
+    fn shared_role_library_and_edge_editor_render_in_both_themes() -> Result<()> {
         use eframe::App as _;
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -1820,12 +2166,7 @@ mod tests {
             run_frame(&mut app, palette);
             app.canvas.selected_edge = None;
 
-            // 3. New node modal (inline + shared role composition)
-            app.editors.new_node = Some(roles::NewNodeDialog::inline(Some("plan.plan".into())));
-            run_frame(&mut app, palette);
-            app.editors.new_node = None;
-
-            // 4. Single-node trial comparison workbench window
+            // 3. Single-node trial comparison workbench window
             app.trial.open = true;
             app.trial.report = Some(serde_json::json!({
                 "baseline": {"passed": false, "outputs": {"verdict": "fail", "report": "旧版漏检"}},

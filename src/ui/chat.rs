@@ -308,6 +308,10 @@ impl App {
 
     /// The conversation about the chosen node, the latest one if there are any.
     pub(super) fn open_node_chat(&mut self, node_id: String) -> Result<()> {
+        anyhow::ensure!(
+            self.work.run_id.is_some() || self.session().is_none_or(|s| s.on_disk(&node_id)),
+            "节点 {node_id} 尚未保存，保存后可用"
+        );
         let scope = Scope::Node {
             project: self.project.clone().context("请先选择工程")?,
             workflow: self.work.dir.clone().context("请先打开工作流")?,

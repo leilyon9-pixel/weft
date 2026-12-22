@@ -3,7 +3,6 @@ use super::*;
 use anyhow::{Context, ensure};
 use weft::flow::{
     self, Flow, RoleEntry, Run, RunStatus, Step, Workflow, WorkflowEntry, WorkflowView,
-    layout::{self, Layout},
 };
 use std::time::{Duration, Instant};
 
@@ -19,7 +18,13 @@ pub(super) struct Workspace {
     pub inspect: timeline::Inspection,
     pub notes: std::collections::HashMap<i64, String>,
     pub constraints: std::collections::HashMap<i64, String>,
-    pub edits: std::collections::HashMap<(PathBuf, String), inspector::Draft>,
+    /// The editing of each definition opened, by directory.
+    pub sessions: std::collections::HashMap<PathBuf, edit::Session>,
+    pub typing: Option<edit::Typing>,
+    /// A model half chosen: the node and its provider, waiting for the model.
+    pub picking: Option<(String, String)>,
+    /// The title field takes the keyboard when next drawn.
+    pub focus_title: bool,
     pub todo_collapsed: bool,
     /// The message whose proposed workflow is on the canvas, unsaved.
     pub preview: Option<i64>,
@@ -90,15 +95,26 @@ impl App {
             None => Vec::new(),
         };
         let same = self.work.dir.as_ref() == Some(&dir);
-        let mut view = workflow.view();
-        // A run is arranged like the workflow it came from.
-        let layout_error = match layout::load(&dir) {
-            Ok(positions) => {
-                view.layout = positions;
-                None
-            }
-            Err(e) => Some(format!("节点位置没有读到，按自动排列显示：{e:#}")),
+        // A run shares the positions, and their history, with the workflow it
+        // came from, which may be gone.
+        let source = match run {
+            Some(_) => Workflow::load(&dir).ok(),
+            None => Some(workflow.clone()),
         };
+        if let Some(source) = source {
+            self.work
+                .sessions
+                .entry(dir.clone())
+                .or_insert_with(|| edit::Session::new(dir.clone(), source.clone()))
+                .sync(source);
+        }
+        let session = self.work.sessions.get(&dir);
+        let mut view = match (run, session) {
+            (None, Some(session)) => session.doc.view(),
+            _ => workflow.view(),
+        };
+        let (positions, layout_error) = session.map_or_else(Default::default, |s| s.positions());
+        view.layout = positions;
         let mut canvas = Canvas::from_view(&view);
         canvas.update_steps(&view, &steps);
         if same && run == self.work.run_id {
@@ -108,6 +124,10 @@ impl App {
             self.composer = Some(composer::Composer::new(&workflow.name));
         }
         self.canvas = canvas;
+        self.canvas.unfinished = match session.filter(|_| run.is_none()) {
+            Some(session) => session.issues.iter().filter_map(|i| i.node.clone()).collect(),
+            None => Default::default(),
+        };
         self.work.dir = Some(dir);
         self.work.preview = None;
         self.work.view = Some(view);
@@ -154,47 +174,43 @@ impl App {
         self.sync_inspector()
     }
 
-    /// Remembers where a drag set a node down. A run writes to the workflow it
-    /// came from; a proposal preview only keeps it on screen.
-    pub(super) fn keep_position(&mut self, id: &str) {
-        let positions = self.canvas.positions();
-        let (Some(view), Some(&position)) = (&mut self.work.view, positions.get(id)) else {
-            return;
+    /// Redraws the canvas from the session of the definition on show.
+    pub(super) fn show_session(&mut self) -> Result<()> {
+        let Some(dir) = self.work.dir.clone() else {
+            return Ok(());
         };
-        // The others are written down too, so that none of them shifts to keep
-        // out of the way of the one moved.
-        let others: Layout = positions
-            .into_iter()
-            .filter(|(other, _)| other != id && !view.layout.contains_key(other))
-            .collect();
-        view.layout.extend(others.clone());
-        view.layout.insert(id.into(), position);
-        if let Some(dir) = self.work.dir.as_deref().filter(|dir| dir.is_dir()) {
-            self.work.layout_error = layout::place(dir, id, position, &others)
-                .err()
-                .map(|e| format!("节点位置没有保存，仅本次有效：{e:#}"));
-        }
-        self.update_status();
-    }
-
-    /// Forgets the positions set by hand.
-    pub(super) fn arrange(&mut self) {
-        let Some(view) = &mut self.work.view else {
-            return;
+        let Some(session) = self.work.sessions.get(&dir) else {
+            return Ok(());
         };
-        if let Some(dir) = self.work.dir.as_deref().filter(|dir| dir.is_dir()) {
-            self.work.layout_error = layout::clear(dir)
-                .err()
-                .map(|e| format!("节点位置没有清除，仅本次有效：{e:#}"));
-        }
-        view.layout.clear();
-        let mut canvas = Canvas::from_view(view);
-        canvas.update_steps(view, &self.work.steps);
+        let (positions, layout_error) = session.positions();
+        let definition = self.work.run_id.is_none();
+        // A run goes on showing its snapshot: only positions are read again.
+        let mut view = match self.work.view.take() {
+            Some(shown) if !definition => shown,
+            _ => session.doc.view(),
+        };
+        view.layout = positions;
+        let mut canvas = Canvas::from_view(&view);
+        canvas.update_steps(&view, &self.work.steps);
         canvas.keep_view(&self.canvas);
-        canvas.selected_edge = self.canvas.selected_edge.clone();
-        canvas.fit();
+        canvas.selected_edge = self.canvas.selected_edge.clone().filter(|edge| {
+            view.edges
+                .iter()
+                .any(|e| e.from == edge.from && e.to == edge.to && e.back == edge.back)
+        });
+        if definition {
+            canvas.unfinished = session
+                .issues
+                .iter()
+                .filter_map(|i| i.node.clone())
+                .collect();
+        }
+        if layout_error.is_some() {
+            self.work.layout_error = layout_error;
+        }
         self.canvas = canvas;
-        self.update_status();
+        self.work.view = Some(view);
+        self.sync_inspector()
     }
 
     /// Leaves the canvas with no workflow on it.

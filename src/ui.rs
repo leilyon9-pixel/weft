@@ -5,6 +5,7 @@ mod chat;
 mod chrome;
 mod composer;
 mod design;
+mod edit;
 mod inspector;
 mod models;
 mod panel;
@@ -176,6 +177,7 @@ impl App {
             self.view_control = None;
             self.view_control = Server::start(&root).ok();
         }
+        self.settle_typing();
         self.canvas = Canvas::default();
         self.composer = None;
         self.editors = Default::default();
@@ -322,6 +324,16 @@ impl eframe::App for App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
                 self.canvas.focus_selected();
             }
+            // Only with the canvas in front: nothing is changed out of sight.
+            if self.layout.open
+                && self.layout.tab == panel::PanelTab::Workflow
+                && self.editors.role_draft.is_none()
+                && self.editors.new_workflow.is_none()
+                && self.editors.extract_role.is_none()
+                && !self.trial.open
+            {
+                self.editing_keys(ctx);
+            }
         }
         self.status_bar(ctx);
         if self.show_left {
@@ -353,6 +365,13 @@ impl eframe::App for App {
                 .and_then(|dir| self.layout.save(&dir));
             self.saved_layout = self.layout.clone();
             self.report(saved);
+        }
+        // After everything that could have taken the keyboard from a field.
+        let left = self.work.typing.as_ref().is_some_and(|t| {
+            !ctx.memory(|m| m.has_focus(t.widget)) || ctx.input(|i| i.viewport().close_requested())
+        });
+        if left {
+            self.settle_typing();
         }
         self.complete_view_command(view_command);
         self.editor_modals(ctx);

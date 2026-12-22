@@ -102,24 +102,26 @@ fn change(dir: &Path, edit: impl FnOnce(&mut Layout)) -> Result<()> {
 /// Places the nodes given a position and forgets those given none. Entries not
 /// named stay as they are.
 pub fn update(dir: &Path, changes: &BTreeMap<String, Option<[i32; 2]>>) -> Result<()> {
+    record(dir, changes, &Layout::new())
+}
+
+/// `update`, also writing down where `others` stand unless they are placed
+/// already, so that none of them shifts to make way.
+pub fn record(
+    dir: &Path,
+    changes: &BTreeMap<String, Option<[i32; 2]>>,
+    others: &Layout,
+) -> Result<()> {
     change(dir, |layout| {
+        for (other, position) in others {
+            layout.entry(other.clone()).or_insert(*position);
+        }
         for (id, position) in changes {
             match position {
                 Some(position) => layout.insert(id.clone(), *position),
                 None => layout.remove(id),
             };
         }
-    })
-}
-
-/// Places a node that was just moved, and writes down where `others` stand
-/// unless they are placed already.
-pub fn place(dir: &Path, id: &str, position: [i32; 2], others: &Layout) -> Result<()> {
-    change(dir, |layout| {
-        for (other, position) in others {
-            layout.entry(other.clone()).or_insert(*position);
-        }
-        layout.insert(id.into(), position);
     })
 }
 

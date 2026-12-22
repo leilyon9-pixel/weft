@@ -236,6 +236,13 @@ impl WorkflowView {
     }
 }
 
+/// The kind of line `Workflow::link` drew.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Link {
+    Data,
+    Return,
+}
+
 /// Something that keeps a definition from being saved.
 #[derive(Clone, Debug)]
 pub struct Issue {
@@ -548,6 +555,126 @@ impl Workflow {
         self.nodes.push(node);
         self.bodies.insert(id.to_owned(), role.body);
         self.ensure_sound()
+    }
+
+    /// An ID for a new node: `base` or `base` with a number, taken by neither a
+    /// node nor a body file in `dir`.
+    pub fn free_id(&self, dir: &Path, base: &str) -> String {
+        std::iter::once(base.to_owned())
+            .chain((2..).map(|n| format!("{base}{n}")))
+            .find(|id| {
+                self.ensure_free_id(id, None).is_ok()
+                    && !dir.join("nodes").join(format!("{id}.md")).exists()
+            })
+            .expect("numbers do not run out")
+    }
+
+    /// The agent a new node needs written on it: none while the workflow has a
+    /// default, else another node's, else `DEFAULT_MODEL`.
+    fn agent_for_new(&self) -> Option<Agent> {
+        if self.agent.is_some() {
+            return None;
+        }
+        self.nodes
+            .iter()
+            .find_map(|n| n.agent.clone())
+            .or_else(|| {
+                Some(Agent {
+                    executor: default_executor(),
+                    model: super::DEFAULT_MODEL.into(),
+                    effort: effort::default_for("auto", super::DEFAULT_MODEL).into(),
+                })
+            })
+    }
+
+    /// Adds a node of `kind` with default contents and returns its ID. A command
+    /// node still needs its command chosen.
+    pub fn add_default_node(&mut self, dir: &Path, kind: Kind) -> Result<String> {
+        let (base, title, body) = match kind {
+            Kind::Agent => (
+                "agent",
+                "新 Agent",
+                "阅读本次需求并结合工程代码，完成这一步，给出清晰的结果。\n",
+            ),
+            Kind::Human => ("confirm", "人工确认", "核对材料后通过或打回。\n"),
+            Kind::Command => ("command", "运行命令", "运行选定的命令。\n"),
+        };
+        let id = self.free_id(dir, base);
+        let mut node = Node::new(&id, title, kind);
+        if kind == Kind::Agent {
+            node.agent = self.agent_for_new();
+        }
+        self.add_node(node, body.into())?;
+        Ok(id)
+    }
+
+    /// Adds a node of the shared role `role_spec` (`<id>@<ver>`), its slots left
+    /// to fill, and returns its ID.
+    pub fn add_shared_node(&mut self, dir: &Path, project: &Path, role_spec: &str) -> Result<String> {
+        let (role_id, _) = super::role::parse_ref(role_spec)?;
+        let id = self.free_id(dir, role_id);
+        let agent = self.agent_for_new();
+        let (bind, knowledge) = Default::default();
+        self.add_role_node(project, &id, None, role_spec, bind, knowledge, None)?;
+        self.node_mut(&id)?.agent = agent;
+        Ok(id)
+    }
+
+    /// Joins two nodes the way drawing a line from `from` to `to` means: `to`
+    /// reads from `from`, filling its first empty required slot if it has a
+    /// shared role. Drawn back to an upstream node, the line is `from`'s return
+    /// edge to it. Roles are those found from `dir`.
+    pub fn link(&mut self, dir: &Path, from: &str, to: &str) -> Result<Link> {
+        ensure!(from != to, "节点不能连到自己");
+        let (source, target) = (self.node(from)?, self.node(to)?);
+        if self.upstream(source).contains(to) {
+            if let Some(back) = &source.on_fail {
+                ensure!(back.goto != to, "「{from}」已经有打回到「{to}」的失败回边");
+                bail!(
+                    "「{from}」到「{to}」连实线会成环；它已有打回到「{}」的失败回边，请选中那条修改",
+                    back.goto
+                );
+            }
+            self.set_on_fail(
+                from,
+                Some(OnFail {
+                    goto: to.into(),
+                    max: 2,
+                    send: Vec::new(),
+                }),
+            )?;
+            return Ok(Link::Return);
+        }
+        ensure!(
+            !self.sources(target).contains(from),
+            "「{from}」已经连到「{to}」，要改传递内容请选中这条连线"
+        );
+        let outputs = source.outputs();
+        let output = match source.kind {
+            Kind::Human => Some(CONSTRAINTS),
+            _ => outputs.first().copied(),
+        }
+        .with_context(|| format!("「{from}」没有可传递的产出"))?;
+        let name = format!("{from}.{output}");
+        let slot = match (&target.role, super::role::find_roles_dir(dir)) {
+            (Some(spec), Some(roles)) => {
+                let (id, version) = super::role::parse_ref(spec)?;
+                super::role::Role::load_version(&roles, id, version)?
+                    .inputs
+                    .into_iter()
+                    .find(|(slot, def)| def.required && !target.bind.contains_key(slot))
+                    .map(|(slot, _)| slot)
+            }
+            _ => None,
+        };
+        self.connect(&name, to, slot.as_deref())?;
+        Ok(Link::Data)
+    }
+
+    /// Whether both hold the same definition, bodies included.
+    pub fn same_as(&self, other: &Workflow) -> bool {
+        self.bodies == other.bodies
+            && serde_json::to_vec(self).ok() == serde_json::to_vec(other).ok()
     }
 
     /// What each node with a return edge depends on, itself included.
@@ -1279,11 +1406,7 @@ impl Workflow {
         );
         if let Some(expected) = original {
             let current = Self::read_bundle(&dir)?;
-            ensure!(
-                current.bodies == expected.bodies
-                    && serde_json::to_vec(&current)? == serde_json::to_vec(expected)?,
-                "工作流已在别处修改，请刷新后重试"
-            );
+            ensure!(current.same_as(expected), "工作流已在别处修改，请刷新后重试");
         }
         self.keep_foreign_bodies(&dir, original)?;
         if !dir.try_exists()? {

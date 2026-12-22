@@ -571,6 +571,36 @@ fn layout_is_merged_entry_by_entry_and_a_damaged_file_is_left_alone() -> Result<
 }
 
 #[test]
+fn drawn_lines_and_default_nodes_keep_the_graph_sound() -> Result<()> {
+    use super::{Kind, Link};
+    let folder = tempfile::tempdir()?;
+    let dir = folder.path();
+    let mut workflow = load(
+        dir,
+        json!([
+            {"id":"a","title":"方案","kind":"agent","gives":{"result":"方案"}},
+            {"id":"b","title":"确认","kind":"human","reads":["a.result"]},
+            {"id":"c","title":"实现","kind":"agent","reads":["a.result"],"gives":{"result":"结果"}},
+        ]),
+    )?;
+    assert_eq!(workflow.link(dir, "b", "c")?, Link::Data);
+    assert!(workflow.node("c")?.reads.contains(&"b.constraints".into()));
+    for (from, to, why) in [("a", "a", "自己"), ("a", "b", "已经连到")] {
+        let refused = workflow.link(dir, from, to).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert_eq!(workflow.link(dir, "c", "a")?, Link::Return);
+    let refused = workflow.link(dir, "c", "b").unwrap_err().to_string();
+    assert!(refused.contains("成环"), "{refused}");
+
+    // A body file already in the folder keeps its name from a new node.
+    std::fs::write(dir.join("nodes/agent.md"), "用户的文件")?;
+    assert_eq!(workflow.add_default_node(dir, Kind::Agent)?, "agent2");
+    assert_eq!(workflow.add_default_node(dir, Kind::Human)?, "confirm");
+    Ok(())
+}
+
+#[test]
 fn unfinished_parts_are_told_apart_from_a_broken_graph() -> Result<()> {
     use super::{Kind, Node, OnFail};
     let folder = tempfile::tempdir()?;
