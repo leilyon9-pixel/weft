@@ -310,6 +310,18 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
         }
         Some("role") => run_role(rest, project),
         Some("node") => run_node(rest, project),
+        Some("layout") => {
+            let usage = "flow layout clear WORKFLOW";
+            let [action, dir] = positionals(rest, usage)?;
+            anyhow::ensure!(action == "clear", "用法  weft-cli {usage}");
+            let dir = Path::new(dir);
+            flow::Workflow::load(dir)?;
+            flow::layout::clear(dir)?;
+            Ok(Output::new(
+                json!({"cleared":true}),
+                "节点位置已清除，恢复自动排列".into(),
+            ))
+        }
         Some("extract-role") => {
             let usage = "flow extract-role WORKFLOW NODE --as ROLE_ID [--version VER]";
             let (positional, [role_id, version]) =
@@ -361,7 +373,16 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
         }
         Some("view") => {
             let [dir] = positionals(rest, "flow view WORKFLOW")?;
-            let view = flow::Workflow::load(Path::new(dir))?.view();
+            let dir = Path::new(dir);
+            let workflow = flow::Workflow::load(dir)?;
+            let mut view = workflow.view();
+            match flow::layout::load(dir) {
+                Ok(mut layout) => {
+                    layout.retain(|id, _| workflow.node(id).is_ok());
+                    view.layout = layout;
+                }
+                Err(e) => eprintln!("节点位置没有读到：{e:#}"),
+            }
             Ok(Output::new(
                 json!(view),
                 serde_json::to_string_pretty(&view)?,
@@ -1051,9 +1072,17 @@ fn run_role(args: &[OsString], project: &Path) -> Result<Output> {
     }
 }
 
+/// Positions are cosmetic and the definition is already saved, so one that
+/// could not be updated is only reported.
+fn warn_position(result: Result<()>) {
+    if let Err(e) = result {
+        eprintln!("节点已保存，但位置或对话没有跟上：{e:#}");
+    }
+}
+
 fn run_node(args: &[OsString], project: &Path) -> Result<Output> {
     let Some((sub, rest)) = args.split_first() else {
-        bail!("用法  flow node add|remove|detach-role|connect|disconnect|on-fail ...");
+        bail!("用法  flow node add|remove|rename|copy|move|detach-role|connect|disconnect|on-fail ...");
     };
     match sub.to_str() {
         Some("add") => {
@@ -1096,6 +1125,15 @@ fn run_node(args: &[OsString], project: &Path) -> Result<Output> {
                     parse_kv_list(knowledge)?,
                     model.map(utf8).transpose()?,
                 )?;
+                // Checked against the project's roles, which a workflow kept
+                // elsewhere cannot find from its own folder.
+                if let Some(issue) = updated
+                    .role_issues(project)
+                    .into_iter()
+                    .find(|i| i.node.as_deref() == Some(node_id))
+                {
+                    bail!(issue.message);
+                }
             } else {
                 let kind = match kind.map(utf8).transpose()? {
                     None | Some("agent") => flow::Kind::Agent,
@@ -1147,11 +1185,68 @@ fn run_node(args: &[OsString], project: &Path) -> Result<Output> {
             let node_id = utf8(node_id)?;
             let original = flow::Workflow::load(wf_path)?;
             let mut updated = original.clone();
-            let affected = updated.remove_node(node_id)?;
+            let removal = updated.remove_node(node_id)?;
             updated.save_checked(wf_path, Some(&original))?;
+            warn_position(flow::layout::update(
+                wf_path,
+                &[(node_id.to_owned(), None)].into(),
+            ));
+            let mut text = format!("已删除节点 {node_id}");
+            if !removal.cleared_back_edges.is_empty() {
+                let _ = write!(
+                    text,
+                    "；一并清掉了这些节点的失败回边：{}",
+                    removal.cleared_back_edges.join("、")
+                );
+            }
+            let mut out = json!(removal);
+            out["view"] = json!(updated.view());
+            Ok(Output::new(out, text))
+        }
+        Some("rename") => {
+            let [wf_path, old, new] = positionals(rest, "flow node rename WORKFLOW ID NEW_ID")?;
+            let wf_path = Path::new(wf_path);
+            let (old, new) = (utf8(old)?, utf8(new)?);
+            let original = flow::Workflow::load(wf_path)?;
+            let mut updated = original.clone();
+            updated.rename_node(old, new)?;
+            // Opened first: a run library that cannot be opened stops the
+            // rename rather than leaving the conversations behind.
+            let flow = Flow::open()?;
+            updated.save_checked(wf_path, Some(&original))?;
+            warn_position(flow.finish_rename(wf_path, old, new));
             Ok(Output::new(
-                json!({"view": updated.view(), "affected": affected}),
-                format!("已删除节点 {node_id}"),
+                json!(updated.view()),
+                format!("节点 {old} 已改名为 {new}"),
+            ))
+        }
+        Some("copy") => {
+            let [wf_path, from, to] = positionals(rest, "flow node copy WORKFLOW ID NEW_ID")?;
+            let wf_path = Path::new(wf_path);
+            let (from, to) = (utf8(from)?, utf8(to)?);
+            let original = flow::Workflow::load(wf_path)?;
+            let mut updated = original.clone();
+            updated.copy_node(from, to)?;
+            updated.save_checked(wf_path, Some(&original))?;
+            warn_position(flow::layout::copy(wf_path, from, to));
+            Ok(Output::new(
+                json!(updated.view()),
+                format!("已将节点 {from} 复制为 {to}"),
+            ))
+        }
+        Some("move") => {
+            let [wf_path, node_id, x, y] = positionals(rest, "flow node move WORKFLOW ID X Y")?;
+            let wf_path = Path::new(wf_path);
+            let node_id = utf8(node_id)?;
+            let coordinate = |arg| -> Result<i32> {
+                utf8(arg)?.parse().context("坐标需要整数，且在允许范围内")
+            };
+            let position = [coordinate(x)?, coordinate(y)?];
+            flow::Workflow::load(wf_path)?.node(node_id)?;
+            flow::layout::update(wf_path, &[(node_id.to_owned(), Some(position))].into())?;
+            Ok(Output::new(
+                json!({"node": node_id, "position": position}),
+                format!("节点 {node_id} 已移到 {}, {}", position[0], position[1]),
             ))
         }
         Some("detach-role") => {
@@ -1244,6 +1339,8 @@ fn run_node(args: &[OsString], project: &Path) -> Result<Output> {
                 },
             ))
         }
-        _ => bail!("未知 node 子命令，支持 add、remove、detach-role、connect、disconnect、on-fail"),
+        _ => bail!(
+            "未知 node 子命令，支持 add、remove、rename、copy、move、detach-role、connect、disconnect、on-fail"
+        ),
     }
 }

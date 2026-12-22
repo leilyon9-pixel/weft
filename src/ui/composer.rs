@@ -31,8 +31,15 @@ impl Composer {
     }
 
     /// Floats at the bottom center of the canvas, above the graph layer.
-    pub(super) fn show(&mut self, ctx: &egui::Context, canvas: Rect, busy: bool) -> bool {
-        self.busy = busy;
+    /// `blocked` says why a run cannot start now, if it cannot.
+    pub(super) fn show(
+        &mut self,
+        ctx: &egui::Context,
+        canvas: Rect,
+        busy: bool,
+        blocked: Option<&str>,
+    ) -> bool {
+        self.busy = busy || blocked.is_some();
         let mut send = false;
         let width = DOCK_WIDTH.min(canvas.width() - 32.).max(180.);
         let response = egui::Area::new(egui::Id::new("composer"))
@@ -46,6 +53,9 @@ impl Composer {
                 egui::ScrollArea::vertical()
                     .max_height(canvas.height() * 0.60)
                     .show(ui, |ui| {
+                        if let Some(reason) = blocked {
+                            ui.colored_label(theme(ui.ctx()).run, reason);
+                        }
                         send = self.composer_body(ui, None, None);
                     });
             });

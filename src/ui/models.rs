@@ -631,4 +631,117 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_form_saves_a_picked_model_and_effort_and_takes_them_back() -> Result<()> {
+        use super::super::canvas::tests::{at, window};
+        use egui::{Key, Modifiers};
+
+        let (_repo, dir, _ctx, mut app, mut ui) = window()?;
+        let ids = ["claude-opus-5-5", "claude-sonnet-5-5"].map(String::from);
+        let loaded = List::Loaded(Ok(ids.to_vec()));
+        app.model_lists.0.insert(Provider::Claude, loaded);
+        let card = at(&app, "plan");
+        ui.click(&mut app, card);
+        app.layout.max = true;
+        ui.size = vec2(1180., 2400.);
+        ui.settle(&mut app);
+        let agent = || {
+            let w = weft::flow::Workflow::load(&dir).unwrap();
+            let node = w.node("plan").unwrap();
+            let agent = w.agent(node).unwrap();
+            (agent.model.clone(), agent.effort.clone())
+        };
+        let before = agent();
+        // The form is to the right of the canvas; the chat box has its own.
+        let pick = |ui: &mut super::super::probe::Probe, app: &mut App, shown: &str| {
+            let right = app.canvas.viewport().right();
+            let spot = ui.find(|text, at| text == shown && at.x > right);
+            ui.click(app, spot);
+        };
+        pick(&mut ui, &mut app, "claude-opus-5-5");
+        pick(&mut ui, &mut app, "claude-sonnet-5-5");
+        assert_eq!(agent().0, "anthropic/claude-sonnet-5-5", "{}", app.status);
+        pick(&mut ui, &mut app, "推理强度 · 中（medium）");
+        pick(&mut ui, &mut app, "高（high）");
+        assert_eq!(agent().1, "high", "{}", app.status);
+        for _ in 0..2 {
+            ui.key(&mut app, Key::Z, Modifiers::COMMAND);
+        }
+        assert_eq!(agent(), before, "{}", app.status);
+        Ok(())
+    }
+
+    #[test]
+    fn a_service_tier_survives_the_form_copying_and_undo() -> Result<()> {
+        use super::super::canvas::tests::{at, window};
+        use super::super::edit::tests::menu;
+        use anyhow::Context as _;
+        use egui::{Key, Modifiers};
+
+        let (_repo, dir, _ctx, mut app, mut ui) = window()?;
+        let disk = || weft::flow::Workflow::load(&dir).unwrap();
+        let agent = |id: &str| {
+            let w = disk();
+            let agent = w.agent(w.node(id).unwrap()).unwrap();
+            (agent.model.clone(), agent.service_tier.clone())
+        };
+        let sol = ("openai-codex/gpt-6.2-sol".to_owned(), "fast".to_owned());
+        let mut set = disk();
+        set.edit_node("plan", None, Some(&sol.0), None)?;
+        set.set_service_tier("plan", "fast")?;
+        set.save(&dir)?;
+        app.rescan()?;
+        ui.settle(&mut app);
+        for (provider, ids) in [
+            (Provider::Gpt, ["gpt-6.2-sol", "gpt-6.3-astra"]),
+            (Provider::Claude, ["claude-opus-5-5", "claude-sonnet-5-5"]),
+        ] {
+            let loaded = List::Loaded(Ok(ids.map(String::from).to_vec()));
+            app.model_lists.0.insert(provider, loaded);
+        }
+
+        let card = at(&app, "plan");
+        menu(&mut ui, &mut app, card, "复制");
+        let copy = disk()
+            .nodes
+            .iter()
+            .map(|n| n.id.clone())
+            .find(|id| id.starts_with("plan") && id != "plan");
+        assert_eq!(agent(&copy.context("副本")?), sol, "{}", app.status);
+        ui.key(&mut app, Key::Z, Modifiers::COMMAND);
+
+        app.canvas.fit();
+        ui.settle(&mut app);
+        let card = at(&app, "plan");
+        ui.click(&mut app, card);
+        app.layout.max = true;
+        ui.size = vec2(1180., 2400.);
+        ui.settle(&mut app);
+        let pick = |ui: &mut super::super::probe::Probe, app: &mut App, shown: &str| {
+            let right = app.canvas.viewport().right();
+            let spot = ui.find(|text, at| text == shown && at.x > right);
+            ui.click(app, spot);
+        };
+        pick(&mut ui, &mut app, "gpt-6.2-sol");
+        pick(&mut ui, &mut app, "gpt-6.3-astra");
+        let astra = ("openai-codex/gpt-6.3-astra".to_owned(), "fast".to_owned());
+        assert_eq!(agent("plan"), astra, "{}", app.status);
+
+        // A model Codex does not run goes back to following.
+        pick(&mut ui, &mut app, "GPT");
+        pick(&mut ui, &mut app, "Claude");
+        pick(&mut ui, &mut app, "选择模型");
+        pick(&mut ui, &mut app, "claude-opus-5-5");
+        let (model, tier) = agent("plan");
+        assert!(model.starts_with("anthropic/"), "{model} {:?}", ui.labels());
+        assert_eq!(tier, "follow");
+        assert!(!std::fs::read_to_string(dir.join("workflow.json"))?.contains("service_tier"));
+
+        ui.key(&mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(agent("plan"), astra, "{}", app.status);
+        ui.key(&mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(agent("plan"), sol, "{}", app.status);
+        Ok(())
+    }
 }

@@ -634,44 +634,6 @@ pub(super) fn tag(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
     response
 }
 
-/// A soft S curve between two ports. Control points extend along `horizontal`
-/// (or vertical) axis by half the distance between the ends.
-pub(super) fn wire(
-    p: &Painter,
-    from: Pos2,
-    to: Pos2,
-    horizontal: bool,
-    color: Color32,
-    zoom: f32,
-    dashed: bool,
-) {
-    let reach = if horizontal {
-        vec2((to.x - from.x) / 2., 0.)
-    } else {
-        vec2(0., (to.y - from.y) / 2.)
-    };
-    let stroke = Stroke::new((1.5 * zoom).max(1.), color);
-    let curve = egui::epaint::CubicBezierShape::from_points_stroke(
-        [from, from + reach, to - reach, to],
-        false,
-        Color32::TRANSPARENT,
-        stroke,
-    );
-    if dashed {
-        // egui 0.31 derives the default tolerance from the horizontal span.
-        // A vertical dependency would get zero and subdivide without bound.
-        let dash = (3. * zoom).max(from.distance(to) / 2048.);
-        p.extend(egui::Shape::dashed_line(
-            &curve.flatten(Some(0.35)),
-            stroke,
-            dash,
-            4. * zoom,
-        ));
-    } else {
-        p.add(curve);
-    }
-}
-
 /// A 7 px port dot filled with the canvas color.
 pub(super) fn port(p: &Painter, center: Pos2, t: &Theme, color: Color32, zoom: f32) {
     p.circle(
@@ -686,8 +648,8 @@ pub(super) fn kind_name(kind: weft::flow::Kind) -> &'static str {
     use weft::flow::Kind;
     match kind {
         Kind::Agent => "Agent",
-        Kind::Command => "Command",
-        Kind::Human => "Human",
+        Kind::Command => "命令",
+        Kind::Human => "人工确认",
     }
 }
 

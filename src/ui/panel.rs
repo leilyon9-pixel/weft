@@ -187,17 +187,18 @@ impl App {
                     .frame(groove)
                     .show_inside(ui, |ui| self.detail_area(ui));
             } else {
-                // A run needs more room for what the node did and asks.
-                let (id, share) = if self.work.run_id.is_some() {
-                    ("run_detail", 0.58)
+                // A run keeps its own height: it needs room for what the node
+                // did and asks, the definition for its form.
+                let id = if self.work.run_id.is_some() {
+                    "run_detail"
                 } else {
-                    ("node_detail", 0.46)
+                    "node_detail"
                 };
                 // The new-run box floats over the graph, which needs room too.
                 let canvas = if composer { 340. } else { 150. };
                 egui::TopBottomPanel::bottom(id)
                     .resizable(true)
-                    .default_height(area.y * share)
+                    .default_height(area.y * 0.58)
                     .height_range(120.0..=(area.y - canvas).max(120.))
                     .frame(groove.fill(t.shell))
                     .show_inside(ui, |ui| self.detail_area(ui));

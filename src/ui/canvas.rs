@@ -1,16 +1,31 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Vec2, pos2};
-use weft::flow::Kind;
+use weft::flow::{Kind, Part};
+use weft::flow::layout::{self, Layout};
 use weft::view_control::ViewState;
 use std::collections::HashSet;
 
 const MIN_ZOOM: f32 = 0.16;
 const READABLE_ZOOM: f32 = 0.60;
+/// Below this zoom cards offer no port to draw a line from.
+const PORT_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 1.90;
 
 use weft::flow::{self, Step, WorkflowView};
 use std::collections::HashMap;
 const ROW: f32 = 86.;
+/// Between the columns of the automatic arrangement.
+const COLUMN: f32 = CARD.x + 52.;
+/// Kept right of the graph for what a return edge says.
+const RETURN_LABEL: f32 = 70.;
+
+struct Drag {
+    id: String,
+    /// From the card's origin to where it was picked up, on the canvas.
+    grab: Vec2,
+    start: Pos2,
+}
+
 struct Link {
     from: usize,
     to: usize,
@@ -48,6 +63,26 @@ pub(super) struct SelectedEdge {
     pub back: bool,
 }
 
+/// What can be done with what the canvas shows.
+#[derive(Default, Clone)]
+pub(super) struct Offers {
+    /// The definition can be changed.
+    pub edit: bool,
+    /// Cards can be arranged, and nodes talked about.
+    pub workflow: bool,
+    /// The nodes of the run on show that can be run again.
+    pub rerun: HashSet<String>,
+    /// Shared roles as `<id>@<version>` and title.
+    pub roles: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+enum MenuTarget {
+    /// A point of the canvas with nothing on it.
+    Blank(Pos2),
+    Edge(SelectedEdge),
+}
+
 pub(super) struct Canvas {
     cards: Vec<Card>,
     links: Vec<Link>,
@@ -56,11 +91,27 @@ pub(super) struct Canvas {
     clicked: bool,
     pub(super) selected: Option<usize>,
     pub(super) selected_edge: Option<SelectedEdge>,
-    pub(super) connect_from: Option<usize>,
-    pub(super) pending_connect: Option<(String, String)>,
+    /// The node "连线到" draws a line from, until a target is clicked.
+    pub(super) connect_from: Option<String>,
+    /// The node whose lower port a line is being dragged from.
+    wiring: Option<String>,
+    /// Why the line being drawn may not go to these nodes.
+    pub(super) refusals: HashMap<String, String>,
+    /// What the menus offer, set by the window.
+    pub(super) offers: Offers,
+    /// The nodes that keep the definition from being saved.
+    pub(super) unfinished: HashSet<String>,
+    /// What a menu or a drag has just asked for, for the window to do.
+    pub(super) command: Option<edit::Command>,
+    /// What the context menu of the background is about.
+    menu: Option<MenuTarget>,
     viewport: Option<Rect>,
     /// The node the conversation on show is about.
     pub(super) talking: Option<String>,
+    drag: Option<Drag>,
+    /// The node a drag has just set down and where it came from, for the window
+    /// to remember.
+    pub(super) dropped: Option<(String, [i32; 2])>,
     pan: Vec2,
     zoom: f32,
     target: Option<usize>,
@@ -81,9 +132,16 @@ impl Default for Canvas {
             selected: None,
             selected_edge: None,
             connect_from: None,
-            pending_connect: None,
+            wiring: None,
+            refusals: HashMap::new(),
+            offers: Offers::default(),
+            unfinished: HashSet::new(),
+            command: None,
+            menu: None,
             viewport: None,
             talking: None,
+            drag: None,
+            dropped: None,
             pan: Vec2::ZERO,
             zoom: 1.,
             target: None,
@@ -127,7 +185,7 @@ impl Canvas {
                     })
                     .unwrap_or_default(),
                 Kind::Command => node.run.join(" · "),
-                Kind::Human => "人工审批".into(),
+                Kind::Human => kind_name(node.kind).into(),
             };
             canvas.cards.push(Card {
                 id: node.id.clone(),
@@ -139,10 +197,27 @@ impl Canvas {
                 origin: Pos2::ZERO,
             });
         }
+        // Cards with a recorded position first, so that the others, arranged
+        // by layer, can keep out of their way.
+        let mut taken = Vec::new();
+        for card in &mut canvas.cards {
+            if let Some(&[x, y]) = view.layout.get(&card.id) {
+                card.origin = pos2(x as f32, y as f32);
+                taken.push(card.rect());
+            }
+        }
         for (row, layer) in layers.iter().enumerate() {
             for (column, &index) in layer.iter().enumerate() {
-                let x = (column as f32 - (layer.len() - 1) as f32 / 2.) * (CARD.x + 52.);
-                canvas.cards[index].origin = pos2(x, row as f32 * ROW);
+                let card = &mut canvas.cards[index];
+                if view.layout.contains_key(&card.id) {
+                    continue;
+                }
+                let x = (column as f32 - (layer.len() - 1) as f32 / 2.) * COLUMN;
+                card.origin = pos2(x, row as f32 * ROW);
+                while taken.iter().any(|r| r.intersects(card.rect().expand(8.))) {
+                    card.origin.x += COLUMN;
+                }
+                taken.push(card.rect());
             }
         }
         for edge in &view.edges {
@@ -193,6 +268,20 @@ impl Canvas {
         }
     }
 
+    /// Keeps the selection on a node whose ID changes.
+    pub(super) fn rename_node(&mut self, old: &str, new: &str) {
+        for card in self.cards.iter_mut().filter(|c| c.id == old) {
+            card.id = new.into();
+        }
+        if let Some(edge) = &mut self.selected_edge {
+            for end in [&mut edge.from, &mut edge.to] {
+                if end == old {
+                    *end = new.into();
+                }
+            }
+        }
+    }
+
     pub(super) fn selected_id(&self) -> Option<&str> {
         self.selected
             .and_then(|i| self.cards.get(i))
@@ -214,29 +303,39 @@ impl Canvas {
         if let Some(id) = old.selected_id() {
             let _ = self.select_id(id);
         }
+        // A rebuild does not interrupt a drag.
+        if let Some(drag) = &old.drag
+            && let Some(dragged) = old.cards.iter().find(|c| c.id == drag.id)
+            && let Some(card) = self.cards.iter_mut().find(|c| c.id == drag.id)
+        {
+            card.origin = dragged.origin;
+            self.drag = Some(Drag {
+                id: drag.id.clone(),
+                grab: drag.grab,
+                start: drag.start,
+            });
+        }
+        self.wiring = old.wiring.clone();
+        self.menu = old.menu.clone();
+        self.offers = old.offers.clone();
         self.pan = old.pan;
         self.zoom = old.zoom;
         self.fit = false;
         self.initial_view = false;
     }
 
+    /// Everything an overview has to show: the cards, the lines and the room
+    /// for the labels of return edges.
     fn bounds(&self) -> Rect {
         let mut r = self
             .cards
             .iter()
             .fold(Rect::NOTHING, |r, c| r.union(c.rect()));
-        let skips = self
-            .links
-            .iter()
-            .filter(|link| self.cards[link.to].origin.y - self.cards[link.from].origin.y > ROW)
-            .count();
-        if skips > 0 {
-            r.min.x -= 22. + skips as f32 * 13.;
+        for point in self.routes().iter().flat_map(|route| &route.points) {
+            r.extend_with(*point);
         }
         if !self.returns.is_empty() {
-            r.max.x += 100. + self.returns.len() as f32 * 14.;
-            r.min.y -= 22.;
-            r.max.y += 22.;
+            r.max.x += RETURN_LABEL;
         }
         r
     }
@@ -293,10 +392,217 @@ impl Canvas {
         self.pan = point - (point - self.pan) * (self.zoom / old);
     }
 
+    /// Card indices in the order they are painted and claim the pointer: the
+    /// selected one above the rest, the one being dragged above all.
+    fn stacking(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.cards.len()).collect();
+        let dragged = self.drag.as_ref().map(|d| d.id.as_str());
+        order.sort_by_key(|&i| {
+            (
+                dragged == Some(self.cards[i].id.as_str()),
+                self.selected == Some(i),
+            )
+        });
+        order
+    }
+
+    /// The lines to draw: every dependency, then every return edge.
+    fn wires(&self) -> Vec<route::Wire> {
+        let links = self.links.iter().map(|l| route::Wire {
+            from: l.from,
+            to: l.to,
+            back: false,
+        });
+        let returns = self.returns.iter().map(|r| route::Wire {
+            from: r.from,
+            to: r.to,
+            back: true,
+        });
+        links.chain(returns).collect()
+    }
+
+    fn routes(&self) -> Vec<route::Route> {
+        let cards: Vec<_> = self.cards.iter().map(Card::rect).collect();
+        route::routes(&cards, &self.wires())
+    }
+
+    /// Moves the dragged card with the pointer, and ends the drag once the
+    /// button is up.
+    fn drag_cards(&mut self, ui: &egui::Ui, viewport: Rect) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        let Some(card) = self.cards.iter_mut().find(|c| c.id == drag.id) else {
+            self.drag = None;
+            return;
+        };
+        let (pointer, down) =
+            ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+        if let Some(pointer) = pointer {
+            let world = (pointer - viewport.min - self.pan) / self.zoom;
+            let (at, limit) = (world - drag.grab, layout::LIMIT as f32);
+            card.origin = pos2(at.x.clamp(-limit, limit), at.y.clamp(-limit, limit));
+        }
+        if down {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else {
+            card.origin = card.origin.round();
+            if card.origin != drag.start {
+                let start = [drag.start.x as i32, drag.start.y as i32];
+                self.dropped = Some((drag.id.clone(), start));
+            }
+            self.drag = None;
+        }
+    }
+
+    /// Puts a card being dragged back where it was, or gives up a line being
+    /// drawn from a port.
+    pub(super) fn cancel_drag(&mut self) -> bool {
+        if self.wiring.take().is_some() {
+            return true;
+        }
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        if let Some(card) = self.cards.iter_mut().find(|c| c.id == drag.id) {
+            card.origin = drag.start;
+        }
+        true
+    }
+
+    /// The node a line is being drawn from, by either means.
+    pub(super) fn drawing_from(&self) -> Option<&str> {
+        self.wiring.as_deref().or(self.connect_from.as_deref())
+    }
+
+    /// Where a new node goes: where asked for, else clear of the others near
+    /// the middle of the view.
+    pub(super) fn room_for(&self, at: Option<Pos2>) -> [i32; 2] {
+        let at = at.unwrap_or_else(|| {
+            let middle = self.viewport.map_or(Vec2::ZERO, |v| v.size() * 0.5);
+            let mut card = Rect::from_min_size(
+                ((middle - self.pan) / self.zoom - CARD * 0.5).to_pos2(),
+                CARD,
+            );
+            while self.cards.iter().any(|c| c.rect().intersects(card.expand(8.))) {
+                card = card.translate(vec2(COLUMN, 0.));
+            }
+            card.min
+        });
+        let limit = layout::LIMIT as f32;
+        [at.x, at.y].map(|c| c.round().clamp(-limit, limit) as i32)
+    }
+
+    /// The entries of the menu for empty canvas, which the toolbar shows too.
+    pub(super) fn add_menu(&mut self, ui: &mut egui::Ui, at: Option<Pos2>) {
+        let mut pick = None;
+        if self.offers.edit {
+            for (label, kind) in [
+                ("新建 Agent", Kind::Agent),
+                ("新建人工确认", Kind::Human),
+                ("新建命令", Kind::Command),
+            ] {
+                if ui.button(label).clicked() {
+                    pick = Some(edit::NewNode::Kind(kind));
+                }
+            }
+            ui.menu_button("新建共享节点", |ui| {
+                for (spec, title) in &self.offers.roles {
+                    if ui.button(format!("{title} · {spec}")).clicked() {
+                        pick = Some(edit::NewNode::Shared(spec.clone()));
+                        ui.close_menu();
+                    }
+                }
+                if self.offers.roles.is_empty() {
+                    ui.weak("工程的 roles 目录里还没有共享节点");
+                }
+            });
+            ui.separator();
+        }
+        if let Some(new) = pick {
+            self.command = Some(edit::Command::Add(new, at));
+            ui.close_menu();
+        }
+        if self.offers.workflow && ui.button("自动排列").clicked() {
+            self.command = Some(edit::Command::Arrange);
+            ui.close_menu();
+        }
+        if ui.button("总览").clicked() {
+            self.fit();
+            ui.close_menu();
+        }
+    }
+
+    fn node_menu(&mut self, ui: &mut egui::Ui, id: &str) {
+        use edit::Command;
+        let mut pick = None;
+        let mut entry = |ui: &mut egui::Ui, label: &str, command: Command| {
+            if ui.button(label).clicked() {
+                pick = Some(command);
+            }
+        };
+        if self.offers.workflow {
+            entry(ui, "就此节点对话", Command::Talk(id.into()));
+        }
+        if self.offers.edit {
+            entry(ui, "连线到", Command::ConnectFrom(id.into()));
+            entry(ui, "复制", Command::Copy(id.into()));
+            entry(ui, "删除", Command::Delete(id.into()));
+        }
+        if self.offers.rerun.contains(id) {
+            entry(ui, "从此节点重跑", Command::Rerun(id.into()));
+        }
+        if pick.is_some() {
+            self.command = pick;
+            ui.close_menu();
+        }
+    }
+
+    fn background_menu(&mut self, ui: &mut egui::Ui) {
+        match self.menu.clone() {
+            Some(MenuTarget::Blank(at)) => self.add_menu(ui, Some(at)),
+            Some(MenuTarget::Edge(edge)) if self.offers.edit => {
+                let retype = if edge.back {
+                    "改类型：改为数据线"
+                } else {
+                    "改类型：改为失败回边"
+                };
+                if ui.button("删除连线").clicked() {
+                    self.command = Some(edit::Command::DeleteEdge(edge.clone()));
+                    ui.close_menu();
+                }
+                if ui.button(retype).clicked() {
+                    self.command = Some(edit::Command::Retype(edge));
+                    ui.close_menu();
+                }
+            }
+            _ => {
+                ui.close_menu();
+            }
+        }
+    }
+
+    /// Where every card stands, in the form layout.json keeps.
+    pub(super) fn positions(&self) -> Layout {
+        self.cards
+            .iter()
+            .map(|c| {
+                let at = c.origin.round();
+                (c.id.clone(), [at.x as i32, at.y as i32])
+            })
+            .collect()
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         self.clicked = false;
         let selected = self.selected;
-        let (viewport, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (viewport, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        // A fixed ID: its menu stays open while the panel around it changes.
+        let bg = ui.interact(
+            viewport,
+            egui::Id::new("graph_background"),
+            Sense::click_and_drag(),
+        );
         if let Some(previous) = self.viewport
             && previous != viewport
         {
@@ -309,6 +615,12 @@ impl Canvas {
         self.viewport = Some(viewport);
         let paint = ui.painter_at(viewport);
         let t = theme(ui.ctx());
+        // The view holds still under a card being dragged.
+        if self.drag.is_some() {
+            self.target = None;
+            self.focus_target = None;
+            self.glide = None;
+        }
 
         let available = viewport.shrink(20.);
         let bounds = self.bounds();
@@ -394,6 +706,110 @@ impl Canvas {
             );
             return;
         }
+
+        // Cards take the pointer before anything is painted, so that this
+        // frame shows where a dragged one now is.
+        let mut focus = None;
+        let mut cards = Vec::new();
+        for i in self.stacking() {
+            let id = self.cards[i].id.clone();
+            let dragged = self.drag.as_ref().is_some_and(|d| d.id == id);
+            let r = self.screen_rect(viewport.min, self.cards[i].rect());
+            if !dragged && !viewport.intersects(r) {
+                continue;
+            }
+            let card = ui.interact(
+                r.intersect(viewport),
+                ui.id().with(("graph_node", &id)),
+                Sense::click_and_drag(),
+            );
+            if card.drag_started_by(egui::PointerButton::Primary)
+                && let Some(press) = ui.input(|i| i.pointer.press_origin())
+            {
+                let origin = self.cards[i].origin;
+                let world = (press - viewport.min - self.pan) / self.zoom;
+                self.glide = None;
+                self.drag = Some(Drag {
+                    id: id.clone(),
+                    grab: world - origin.to_vec2(),
+                    start: origin,
+                });
+            } else if card.dragged()
+                && !card.dragged_by(egui::PointerButton::Primary)
+            {
+                self.glide = None;
+                self.pan += ui.input(|i| i.pointer.delta());
+            }
+            if card.clicked() {
+                if let Some(from) = self.connect_from.take() {
+                    self.command = Some(edit::Command::Link(from, id.clone()));
+                } else {
+                    self.choose(i);
+                }
+            }
+            if card.secondary_clicked() {
+                self.choose(i);
+            }
+            if self.offers.workflow {
+                card.context_menu(|ui| self.node_menu(ui, &id));
+            }
+            if card.double_clicked()
+                || (card.has_focus()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)))
+            {
+                focus = Some(i);
+                ui.ctx().request_repaint();
+            }
+            cards.push((i, card));
+        }
+        self.drag_cards(ui, viewport);
+
+        // The lower port takes the pointer over its card.
+        let mut open_ports = Vec::new();
+        if self.offers.edit && self.zoom >= PORT_ZOOM {
+            let reach = (6. * self.zoom).max(8.);
+            for (i, card) in &cards {
+                let id = self.cards[*i].id.clone();
+                let at = self
+                    .screen_rect(viewport.min, self.cards[*i].rect())
+                    .center_bottom();
+                let port = ui.interact(
+                    Rect::from_center_size(at, Vec2::splat(reach * 2.)).intersect(viewport),
+                    ui.id().with(("graph_port", &id)),
+                    Sense::click_and_drag(),
+                );
+                if port.drag_started_by(egui::PointerButton::Primary) {
+                    self.glide = None;
+                    self.connect_from = None;
+                    self.wiring = Some(id);
+                } else if port.clicked() {
+                    self.choose(*i);
+                }
+                if port.hovered() || card.hovered() || self.selected == Some(*i) {
+                    open_ports.push(*i);
+                }
+            }
+        }
+        // The card a line being drawn is over.
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let from = self
+            .drawing_from()
+            .and_then(|id| self.cards.iter().position(|c| c.id == id));
+        let over = from.and_then(|_| {
+            let pointer = pointer.filter(|p| viewport.contains(*p))?;
+            self.stacking().into_iter().rev().find(|&i| {
+                self.screen_rect(viewport.min, self.cards[i].rect())
+                    .contains(pointer)
+            })
+        });
+        if self.wiring.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+            if let (Some(from), Some(to)) = (self.wiring.take(), over) {
+                let to = self.cards[to].id.clone();
+                self.command = Some(edit::Command::Link(from, to));
+            }
+        }
+
+        let z = self.zoom;
         let screen: Vec<_> = self
             .cards
             .iter()
@@ -410,168 +826,138 @@ impl Canvas {
         };
 
         let mut ports = Vec::new();
-        let mut hit_edges: Vec<(SelectedEdge, Vec<Pos2>)> = Vec::new();
-        let mut lane = 0;
-        let z = self.zoom;
-        let world = screen.iter().fold(Rect::NOTHING, |r, c| r.union(*c));
-        for link in &self.links {
-            let (src, dst) = (link.from, link.to);
-            let from = screen[src].center_bottom();
-            let to = screen[dst].center_top();
-            let edge_key = SelectedEdge {
-                from: self.cards[src].id.clone(),
-                to: self.cards[dst].id.clone(),
-                back: false,
+        let mut lines = Vec::new();
+        let mut labels = Vec::new();
+        for (index, (wire, route)) in self.wires().into_iter().zip(self.routes()).enumerate() {
+            let edge = SelectedEdge {
+                from: self.cards[wire.from].id.clone(),
+                to: self.cards[wire.to].id.clone(),
+                back: wire.back,
             };
-            let is_selected_edge = self.selected_edge.as_ref() == Some(&edge_key);
-            let dimmed = !is_selected_edge && (dim(src) || dim(dst));
-            let direct = is_selected_edge || selected.is_some_and(|i| i == src || i == dst);
-            let color = if is_selected_edge || (selected.is_some() && !dimmed) {
+            let picked = self.selected_edge.as_ref() == Some(&edge);
+            let dimmed = !picked && (dim(wire.from) || dim(wire.to));
+            let touched = selected.is_some_and(|i| i == wire.from || i == wire.to);
+            // A chosen line stands alone; a chosen node, with the lines on it.
+            let lit = picked || (self.selected_edge.is_none() && touched);
+            let color = if lit {
                 t.accent
+            } else if wire.back {
+                t.wire
             } else {
                 t.branch
             };
-            let p = faded(dimmed);
-            let width_scale = if is_selected_edge { z * 1.7 } else { z };
-            let (label_at, pts) = if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
-                let x = world.left() - (22. + 13. * lane as f32) * z;
-                let pad = (10. + (lane % 4) as f32 * 4.) * z;
-                lane += 1;
-                let pts = routed_points(from, to, x, pad);
-                routed(&p, from, to, x, pad, color, width_scale, false);
-                (pos2(x - 4. * z, (from.y + to.y) * 0.5), pts)
-            } else {
-                wire(&p, from, to, false, color, width_scale, false);
-                (
-                    pos2((from.x + to.x) * 0.5 + 6. * z, (from.y + to.y) * 0.5),
-                    vec![from, to],
-                )
-            };
-            hit_edges.push((edge_key, pts));
-            if direct && z >= 0.65 && !link.items.is_empty() {
-                let align = if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
-                    Align2::RIGHT_CENTER
-                } else {
-                    Align2::LEFT_CENTER
-                };
-                p.text(
-                    label_at,
-                    align,
-                    link.items.join(" · "),
-                    FontId::proportional((10.5 * z).clamp(9.5, 13.)),
-                    if is_selected_edge { t.accent } else { t.fg2 },
-                );
-            }
-            ports.push((from, to, dimmed, color));
-        }
-        for (i, edge) in self.returns.iter().enumerate() {
-            let a = screen[edge.from];
-            let b = screen[edge.to];
-            let edge_key = SelectedEdge {
-                from: self.cards[edge.from].id.clone(),
-                to: self.cards[edge.to].id.clone(),
-                back: true,
-            };
-            let is_selected_edge = self.selected_edge.as_ref() == Some(&edge_key);
-            let dimmed = !is_selected_edge && (dim(edge.from) || dim(edge.to));
-            let p = faded(dimmed);
-            let color = if is_selected_edge || (selected.is_some() && !dimmed) {
-                t.accent
-            } else {
-                t.wire
-            };
-            let x = world.right() + (22. + 14. * i as f32) * z;
-            let offset = vec2(CARD.x * 0.27 * z, 0.);
-            let from = a.center_bottom() + offset;
-            let to = b.center_top() + offset;
-            let pad = (12. + 4. * (i % 3) as f32) * z;
-            hit_edges.push((edge_key, routed_points(from, to, x, pad)));
-            routed(
-                &p,
-                from,
-                to,
-                x,
-                pad,
-                color,
-                if is_selected_edge { z * 1.7 } else { z },
-                true,
-            );
-            let base = to - vec2(0., 8.) * z;
-            let wing = vec2(4., 0.) * z;
-            p.add(egui::Shape::convex_polygon(
-                vec![to, base + wing, base - wing],
-                color,
-                Stroke::NONE,
-            ));
-            if z >= 0.47 {
-                let at = pos2(
-                    world.right() + (22. + 14. * self.returns.len() as f32) * z,
-                    a.center().y,
-                );
-                let detail = if (is_selected_edge
-                    || selected.is_some_and(|s| s == edge.from || s == edge.to))
-                    && !edge.items.is_empty()
-                {
-                    format!("已用 {}/{} · {}", edge.used, edge.max, edge.items.join("、"))
-                } else {
-                    format!("已用 {}/{}", edge.used, edge.max)
-                };
-                p.text(
-                    at,
-                    Align2::LEFT_CENTER,
-                    detail,
-                    FontId::proportional((11. * z).clamp(10., 14.)),
-                    if is_selected_edge {
+            let points: Vec<_> = route
+                .points
+                .iter()
+                .map(|p| viewport.min + self.pan + p.to_vec2() * z)
+                .collect();
+            let text = if wire.back {
+                let back = &self.returns[index - self.links.len()];
+                (z >= 0.47).then(|| {
+                    let mut detail = format!("已用 {}/{}", back.used, back.max);
+                    if (picked || touched) && !back.items.is_empty() {
+                        detail = format!("{detail} · {}", back.items.join("、"));
+                    }
+                    let tint = if picked {
                         t.accent
-                    } else if edge.used > 0 {
+                    } else if back.used > 0 {
                         t.run
                     } else {
                         t.fg2
-                    },
-                );
+                    };
+                    (detail, (11. * z).clamp(10., 14.), tint)
+                })
+            } else {
+                let items = &self.links[index].items;
+                ((picked || touched) && z >= 0.65 && !items.is_empty()).then(|| {
+                    let tint = if picked { t.accent } else { t.fg2 };
+                    (items.join(" · "), (10.5 * z).clamp(9.5, 13.), tint)
+                })
+            };
+            if let Some((detail, size, tint)) = text {
+                // Data beside a channel on the left of its cards reads outward.
+                let leftward = !wire.back
+                    && route
+                        .channel
+                        .is_some_and(|x| x < self.cards[wire.from].origin.x);
+                let galley = paint.layout_no_wrap(detail, FontId::proportional(size), tint);
+                labels.push((galley, points.clone(), leftward, dimmed, tint));
+            }
+            if !wire.back {
+                ports.push((wire.from, points[0], dimmed, color, lit));
+                ports.push((wire.to, points[points.len() - 1], dimmed, color, lit));
+            }
+            lines.push((lit, picked, edge, points, color, dimmed, wire.back));
+        }
+
+        // Lines go under the cards, the highlighted ones over the others.
+        lines.sort_by_key(|line| line.0);
+        ports.sort_by_key(|port| port.4);
+        for (_, picked, _, points, color, dimmed, back) in &lines {
+            let p = faded(*dimmed);
+            let width = if *picked { z * 1.7 } else { z };
+            let base = if *back { 1.35 } else { 1.5 };
+            let stroke = Stroke::new((base * width).max(1.), *color);
+            if *back {
+                p.extend(egui::Shape::dashed_line(points, stroke, 4. * z, 4. * z));
+                let tip = points[points.len() - 1];
+                let foot = tip - vec2(0., 8.) * z;
+                let wing = vec2(4., 0.) * z;
+                p.add(egui::Shape::convex_polygon(
+                    vec![tip, foot + wing, foot - wing],
+                    *color,
+                    Stroke::NONE,
+                ));
+            } else {
+                p.add(egui::Shape::line(points.clone(), stroke));
             }
         }
-        if let Some(src_idx) = self.connect_from
-            && let Some(src_rect) = screen.get(src_idx)
-            && let Some(cursor) = ui.input(|i| i.pointer.hover_pos())
-        {
-            let start = src_rect.center_bottom();
-            paint.extend(egui::Shape::dashed_line(
-                &[start, cursor],
-                Stroke::new((1.8 * z).max(1.5), t.accent),
-                5. * z,
-                4. * z,
-            ));
-        }
-        if bg.clicked() {
-            self.connect_from = None;
-            let mut picked_edge = None;
-            if let Some(pos) = bg.interact_pointer_pos() {
-                let mut best = 10.0_f32;
-                for (edge, pts) in &hit_edges {
-                    let d = dist_to_polyline(pos, pts);
-                    if d < best {
-                        best = d;
-                        picked_edge = Some(edge.clone());
-                    }
+        // A label takes the first spot along its line clear of cards, other
+        // labels and, if it can, other lines. With none, it goes under the cards.
+        let mut placed: Vec<Rect> = Vec::new();
+        let mut above = Vec::new();
+        for (galley, points, leftward, dimmed, tint) in labels {
+            let size = galley.size();
+            let sides = if leftward { [-1., 1.] } else { [1., -1.] };
+            let spots: Vec<Rect> = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8]
+                .into_iter()
+                .flat_map(|fraction| {
+                    let at = route::along(&points, fraction);
+                    sides.map(|side: f32| {
+                        let x = if side > 0. { at.x + 6. } else { at.x - 6. - size.x };
+                        Rect::from_min_size(pos2(x, at.y - size.y * 0.5), size)
+                    })
+                })
+                .collect();
+            let apart = |spot: &Rect| {
+                !screen.iter().any(|card| card.expand(1.).intersects(*spot))
+                    && !placed.iter().any(|other| other.intersects(*spot))
+            };
+            let uncrossed = |spot: &Rect| {
+                !lines.iter().any(|line| {
+                    line.3
+                        .windows(2)
+                        .any(|s| spot.intersects(Rect::from_two_pos(s[0], s[1])))
+                })
+            };
+            let spot = spots
+                .iter()
+                .find(|s| apart(s) && uncrossed(s))
+                .or_else(|| spots.iter().find(|s| apart(s)));
+            match spot {
+                Some(&spot) => {
+                    placed.push(spot);
+                    above.push((spot, galley, dimmed, tint));
                 }
+                None => faded(dimmed).galley(spots[0].min, galley, tint),
             }
-            self.selected = None;
-            self.selected_edge = picked_edge;
         }
-        let mut focus = None;
-        for (i, node) in self.cards.iter().enumerate() {
-            let r = screen[i];
-            if !viewport.intersects(r) {
-                continue;
-            }
-            let card = ui.interact(
-                r.intersect(viewport),
-                ui.id().with(("graph_node", &node.id)),
-                Sense::click(),
-            );
+
+        for (i, response) in &cards {
+            let (i, r) = (*i, screen[*i]);
+            let node = &self.cards[i];
             let talking = self.talking.as_deref() == Some(node.id.as_str());
-            card.widget_info(|| {
+            response.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::SelectableLabel,
                     true,
@@ -590,47 +976,104 @@ impl Canvas {
                 r,
                 node,
                 t,
-                self.zoom,
-                selected == Some(i) || self.connect_from == Some(i),
-                card.hovered(),
+                z,
+                selected == Some(i) || from == Some(i),
+                response.hovered(),
                 talking,
+                self.unfinished.contains(&node.id),
             );
-            focus_ring(ui, &card);
-            if card.clicked() {
-                if let Some(src_idx) = self.connect_from.take() {
-                    if src_idx != i {
-                        self.pending_connect =
-                            Some((self.cards[src_idx].id.clone(), node.id.clone()));
-                    }
-                } else {
-                    self.clicked = true;
-                    self.selected = Some(i);
-                    self.selected_edge = None;
+            focus_ring(ui, response);
+            // Painted with their card, so a card above covers them too.
+            for &(_, at, dimmed, color, _) in ports.iter().filter(|p| p.0 == i) {
+                port(&faded(dimmed), at, t, color, z);
+            }
+            if open_ports.contains(&i) {
+                port(&paint, r.center_bottom(), t, t.accent, z);
+            }
+        }
+        for (spot, galley, dimmed, tint) in above {
+            let p = faded(dimmed);
+            p.rect_filled(spot.expand2(vec2(2., 0.)), 2, t.well);
+            p.galley(spot.min, galley, tint);
+        }
+
+        // The line being drawn, over everything, with why it cannot end here.
+        if let (Some(from), Some(cursor)) = (from, pointer) {
+            let target = over.filter(|&i| i != from);
+            let refusal = over.and_then(|i| self.refusals.get(&self.cards[i].id));
+            let color = if refusal.is_some() { t.fail } else { t.accent };
+            paint.extend(egui::Shape::dashed_line(
+                &[screen[from].center_bottom(), cursor],
+                Stroke::new((1.8 * z).max(1.5), color),
+                5. * z,
+                4. * z,
+            ));
+            if let Some(i) = target {
+                paint.rect_stroke(
+                    screen[i].expand(2.),
+                    (5. * z).round() as u8,
+                    Stroke::new(2.0_f32, color),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if let Some(reason) = refusal {
+                let width = (viewport.width() - 24.).min(320.);
+                let galley = paint.layout(reason.clone(), FontId::proportional(12.), color, width);
+                let size = galley.size();
+                let at = pos2(
+                    (cursor.x + 12.).min(viewport.right() - size.x - 8.),
+                    (cursor.y + 14.).min(viewport.bottom() - size.y - 8.),
+                );
+                paint.rect_filled(Rect::from_min_size(at, size).expand(4.), 3, t.popup);
+                paint.galley(at, galley, color);
+            }
+        }
+
+        let hit = |pos: Pos2| {
+            lines
+                .iter()
+                .map(|line| (route::distance(pos, &line.3), &line.2))
+                .filter(|(distance, _)| *distance < 8.)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, edge)| edge.clone())
+        };
+        if bg.clicked() {
+            self.connect_from = None;
+            self.selected_edge = bg.interact_pointer_pos().and_then(hit);
+            self.selected = None;
+        }
+        if bg.secondary_clicked()
+            && let Some(pos) = bg.interact_pointer_pos()
+        {
+            self.menu = Some(match hit(pos) {
+                Some(edge) => {
+                    self.selected = None;
+                    self.selected_edge = Some(edge.clone());
+                    MenuTarget::Edge(edge)
                 }
-            }
-            if card.double_clicked()
-                || (card.has_focus()
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)))
-            {
-                focus = Some(i);
-                ui.ctx().request_repaint();
-            }
-            card.on_hover_text(format!(
-                "{} · {}\n{}\n{}\n双击聚焦 · F 回到可读大小",
+                None => MenuTarget::Blank(((pos - viewport.min - self.pan) / z).to_pos2()),
+            });
+        }
+        bg.context_menu(|ui| self.background_menu(ui));
+        if let Some(i) = focus {
+            self.smooth_focus(i);
+        }
+        for (i, response) in cards {
+            let node = &self.cards[i];
+            response.on_hover_text(format!(
+                "{} · {}\n{}\n{}\n拖动摆放 · 双击聚焦 · F 回到可读大小",
                 kind_name(node.kind),
                 node.id,
                 node.title,
                 format!("{} · {} {}", node.status, node.caption, node.activity)
             ));
         }
-        if let Some(i) = focus {
-            self.smooth_focus(i);
-        }
-        for (from, to, dimmed, color) in ports {
-            let painter = faded(dimmed);
-            port(&painter, from, t, color, self.zoom);
-            port(&painter, to, t, color, self.zoom);
-        }
+    }
+
+    fn choose(&mut self, i: usize) {
+        self.clicked = true;
+        self.selected = Some(i);
+        self.selected_edge = None;
     }
 
     fn focus_path(&self, selected: usize) -> HashSet<usize> {
@@ -670,64 +1113,6 @@ impl Canvas {
     }
 }
 
-fn routed_points(from: Pos2, to: Pos2, x: f32, pad: f32) -> Vec<Pos2> {
-    let y1 = from.y + pad;
-    let y2 = to.y - pad;
-    vec![
-        from,
-        pos2(from.x, y1),
-        pos2(x, y1),
-        pos2(x, y2),
-        pos2(to.x, y2),
-        to,
-    ]
-}
-
-fn dist_to_polyline(p: Pos2, pts: &[Pos2]) -> f32 {
-    pts.windows(2)
-        .map(|seg| dist_to_segment(p, seg[0], seg[1]))
-        .fold(f32::INFINITY, f32::min)
-}
-
-fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
-    let ab = b - a;
-    let len_sq = ab.length_sq();
-    if len_sq <= 1e-6 {
-        return p.distance(a);
-    }
-    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
-    p.distance(a + ab * t)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn routed(
-    p: &egui::Painter,
-    from: Pos2,
-    to: Pos2,
-    x: f32,
-    pad: f32,
-    color: egui::Color32,
-    z: f32,
-    dashed: bool,
-) {
-    let y1 = from.y + pad;
-    let y2 = to.y - pad;
-    let path = [
-        from,
-        pos2(from.x, y1),
-        pos2(x, y1),
-        pos2(x, y2),
-        pos2(to.x, y2),
-        to,
-    ];
-    let stroke = Stroke::new((1.35 * z).max(1.), color);
-    if dashed {
-        p.extend(egui::Shape::dashed_line(&path, stroke, 4. * z, 4. * z));
-    } else {
-        p.add(egui::Shape::line(path.to_vec(), stroke));
-    }
-}
-
 fn draw_card(
     paint: &egui::Painter,
     r: Rect,
@@ -737,6 +1122,7 @@ fn draw_card(
     selected: bool,
     hovered: bool,
     talking: bool,
+    unfinished: bool,
 ) {
     let fill = if selected {
         t.sel
@@ -749,7 +1135,11 @@ fn draw_card(
         r,
         (5. * zoom).round() as u8,
         fill,
-        Stroke::new(1.0_f32, if selected { t.accent } else { t.groove }),
+        if unfinished {
+            Stroke::new(1.5_f32, t.run)
+        } else {
+            Stroke::new(1.0_f32, if selected { t.accent } else { t.groove })
+        },
         egui::StrokeKind::Inside,
     );
     let clipped = paint.with_clip_rect(paint.clip_rect().intersect(r.shrink(1.)));
@@ -850,7 +1240,7 @@ impl App {
                         12.,
                     ))
                     .on_hover_ui(|ui| {
-                        ui.label("双击节点聚焦 · 拖动空白平移 · 滚轮缩放");
+                        ui.label("拖动节点摆放 · 双击聚焦 · 拖动空白平移 · 滚轮缩放");
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.canvas_tools(ui);
@@ -863,7 +1253,8 @@ impl App {
             header.bottom(),
             Stroke::new(1.0_f32, t.groove),
         );
-        let content = Rect::from_min_max(pos2(well.left(), header.bottom() + 1.), well.max);
+        let mut content = Rect::from_min_max(pos2(well.left(), header.bottom() + 1.), well.max);
+        let blocked = self.unsaved_notice(ui, &mut content);
         let dock = self
             .composer
             .as_ref()
@@ -879,26 +1270,16 @@ impl App {
         let previous = self.canvas.selected;
         let prev_edge = self.canvas.selected_edge.clone();
         self.canvas.talking = self.talking_node();
+        self.offer();
         ui.scope_builder(egui::UiBuilder::new().max_rect(graph), |ui| {
             self.canvas.draw(ui);
         });
-        if let Some((from, to)) = self.canvas.pending_connect.take() {
-            let default_out = self
-                .work
-                .view
-                .as_ref()
-                .and_then(|v| v.workflow.node_outputs(&from).ok())
-                .and_then(|outs| outs.into_iter().next())
-                .unwrap_or_default();
-            self.editors.connect = Some(roles::ConnectDialog {
-                from,
-                to,
-                mode: roles::ConnectMode::Data,
-                output: default_out,
-                slot: String::new(),
-                max: 2,
-                send: Vec::new(),
-            });
+        if let Some((id, start)) = self.canvas.dropped.take() {
+            self.keep_position(&id, start);
+        }
+        // From a menu here or in the toolbar, or a line just drawn.
+        if let Some(command) = self.canvas.command.take() {
+            self.perform(command);
             ui.ctx().request_repaint();
         }
         if self.canvas.selected_edge != prev_edge && self.canvas.selected_edge.is_some() {
@@ -916,13 +1297,89 @@ impl App {
         let busy = self.job.is_some() || self.work.busy();
         let requirement = self.composer.as_mut().filter(|_| composer);
         if let Some(composer) = requirement
-            && composer.show(ui.ctx(), content, busy)
+            && composer.show(ui.ctx(), content, busy, blocked)
             && let Some(dir) = self.work.dir.clone()
         {
             let action = background::Action::Start(dir, composer.text());
             let result = self.launch(action);
             self.report(result);
         }
+    }
+
+    /// Lists what keeps the definition from being saved, above the canvas,
+    /// whose room it takes. Returns why a run cannot start meanwhile.
+    fn unsaved_notice(&mut self, ui: &mut egui::Ui, content: &mut Rect) -> Option<&'static str> {
+        let session = self.session().filter(|s| s.pending())?;
+        if self.work.run_id.is_some() {
+            return Some("工作流有未保存的改动，回到定义视图补齐或放弃后才能运行");
+        }
+        let t = theme(ui.ctx());
+        let conflict = session.conflict;
+        let issues: Vec<_> = session
+            .issues
+            .iter()
+            .map(|i| {
+                // A command belongs to no node: go to one that uses it.
+                let node = i.node.clone().or_else(|| match &i.part {
+                    Part::Command(name) => session
+                        .doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.run.contains(name) || n.commands.contains(name))
+                        .map(|n| n.id.clone()),
+                    _ => None,
+                });
+                (node, i.part.clone(), i.message.clone())
+            })
+            .collect();
+        let mut pick = None;
+        let mut discard = false;
+        let rows = issues.len() + usize::from(conflict);
+        let height = (36. + 20. * rows as f32).min(content.height() * 0.35);
+        let area = Rect::from_min_size(content.min, vec2(content.width(), height));
+        content.min.y = area.bottom();
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(area.shrink2(vec2(10., 3.))),
+            |ui| {
+                ui.set_clip_rect(area);
+                ui.spacing_mut().item_spacing.y = 2.;
+                ui.horizontal(|ui| {
+                    ui.colored_label(t.run, format!("未保存 · {} 项待完成", issues.len()));
+                    discard = button(ui, "放弃", ButtonKind::Secondary).clicked();
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("unsaved")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if conflict {
+                            ui.colored_label(t.fail, "文件已在别处修改，这些改动只能放弃");
+                        }
+                        for (node, part, message) in &issues {
+                            let link = egui::Label::new(RichText::new(message).size(12.))
+                                .truncate()
+                                .sense(egui::Sense::click());
+                            if ui.add(link).on_hover_text(message).clicked() {
+                                pick = node.clone().map(|node| (node, part.clone()));
+                            }
+                        }
+                    });
+            },
+        );
+        ui.painter().hline(
+            area.x_range(),
+            area.bottom(),
+            Stroke::new(1.0_f32, t.groove),
+        );
+        if let Some((id, part)) = pick {
+            self.work.reveal = Some(part);
+            let result = self.choose_node(&id, true);
+            self.page = panel::Detail::Definition;
+            self.report(result);
+        }
+        if discard {
+            self.discard_changes();
+        }
+        Some("工作流有未保存的改动，补齐或放弃后才能运行")
     }
 
     fn canvas_tools(&mut self, ui: &mut egui::Ui) {
@@ -969,6 +1426,14 @@ impl App {
             self.canvas.focus_selected();
         }
         ui.menu_button(RichText::new(icon::DOTS_THREE).size(16.), |ui| {
+            if ui
+                .add_enabled(self.work.view.is_some(), egui::Button::new("自动排列"))
+                .on_hover_text("清除手动摆放的位置")
+                .clicked()
+            {
+                self.arrange();
+                ui.close_menu();
+            }
             ui.label(
                 RichText::new("双击节点聚焦 · Esc 取消选择")
                     .size(12.)
@@ -977,74 +1442,61 @@ impl App {
         });
     }
 
-    /// Connecting and adding nodes, for a definition that can be edited.
-    /// Laid out from the right.
+    /// What the menus may offer for what is on show.
+    fn offer(&mut self) {
+        let editable = self.editable();
+        let offers = &mut self.canvas.offers;
+        offers.edit = editable;
+        offers.workflow = self.work.dir.is_some();
+        offers.roles = self
+            .work
+            .roles
+            .iter()
+            .map(|r| (format!("{}@{}", r.id, r.version), r.title.clone()))
+            .collect();
+        let idle = self.job.is_none()
+            && self.work.run_id.is_some()
+            && !self.work.busy();
+        offers.rerun = self
+            .work
+            .steps
+            .iter()
+            .filter(|s| idle && !s.superseded && s.status != flow::StepStatus::Waiting)
+            .map(|s| s.node.clone())
+            .collect();
+        // What a line being drawn would be refused for, by where it ends.
+        self.canvas.refusals.clear();
+        let (Some(from), Some(dir), Some(session)) =
+            (self.canvas.drawing_from(), &self.work.dir, self.session())
+        else {
+            return;
+        };
+        let refusals = session
+            .doc
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let refusal = session.doc.clone().link(dir, from, &node.id).err()?;
+                Some((node.id.clone(), format!("{refusal:#}")))
+            })
+            .collect();
+        self.canvas.refusals = refusals;
+    }
+
+    /// The menu for adding nodes, for a definition that can be edited.
     pub(super) fn edit_tools(&mut self, ui: &mut egui::Ui) {
-        if self.work.dir.is_none() || self.work.run_id.is_some() {
+        if !self.editable() {
             return;
         }
-        if button(ui, "+ 节点", ButtonKind::Ghost)
-            .on_hover_text("自由新建节点或从共享节点库组合加入当前工作流")
-            .clicked()
-        {
-            let default_read = self
-                .canvas
-                .selected_id()
-                .and_then(|id| {
-                    self.work
-                        .view
-                        .as_ref()?
-                        .workflow
-                        .node_outputs(id)
-                        .ok()?
-                        .into_iter()
-                        .next()
-                        .map(|out| format!("{id}.{out}"))
-                })
-                .or_else(|| Some("run.requirement".into()));
-            self.editors.new_node = Some(roles::NewNodeDialog::inline(default_read));
-        }
-        let connecting = self.canvas.connect_from.is_some();
-        if ui
-            .add_enabled_ui(self.canvas.selected.is_some() || connecting, |ui| {
-                button(
-                    ui,
-                    if connecting { "取消连线" } else { "连线" },
-                    if connecting {
-                        ButtonKind::Primary
-                    } else {
-                        ButtonKind::Ghost
-                    },
-                )
-            })
-            .inner
-            .on_hover_text("从当前选中节点发起连线，点击目标节点选择传递产出或失败回边")
-            .clicked()
-        {
-            if connecting {
-                self.canvas.connect_from = None;
-            } else {
-                self.canvas.connect_from = self.canvas.selected;
-                self.status = "连线模式：点击画布中的目标节点建立连线，按 Esc 取消".into();
-            }
-        }
+        ui.menu_button("+ 节点", |ui| self.canvas.add_menu(ui, None));
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::super::probe::Probe;
     use super::*;
-
-    #[test]
-    fn vertical_wire_renders_with_bounded_geometry() {
-        let ctx = egui::Context::default();
-        let frame = ctx.run(egui::RawInput::default(), |ctx| {
-            let from = pos2(140., 120.);
-            let to = pos2(140., 228.);
-            wire(&ctx.debug_painter(), from, to, false, theme(ctx).branch, 1., true);
-        });
-        assert!((2..32).contains(&frame.shapes.len()));
-    }
+    use anyhow::Context as _;
 
     #[test]
     fn zoom_keeps_pointer_anchor_and_limits() {
@@ -1161,6 +1613,11 @@ mod tests {
         Ok(())
     }
 
+    /// What the run recorded as its definition.
+    fn home_snapshot(engine: &flow::Flow) -> Result<String> {
+        Ok(serde_json::to_string(&engine.workflow(1)?.view())?)
+    }
+
     #[test]
     fn app_follows_live_run_to_the_human_form_and_preserves_manual_selection() -> Result<()> {
         use std::fs;
@@ -1216,7 +1673,42 @@ mod tests {
         assert!(labels.iter().any(|s| s == "从此节点重跑"));
         assert_eq!(app.work.inspect.count, 4);
         app.work.poll_at = None;
+        // A card held while the run moves on stays with the pointer, and its
+        // place goes to the source workflow alone.
+        render_app(&mut app, &ctx, vec2(1180., 760.));
+        let snapshot = home_snapshot(&engine)?;
+        let mut ui = Probe::new(&ctx);
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        // A card's menu leads to the same confirmation as the button.
+        let card = at(&app, "check");
+        ui.right_click(&mut app, card);
+        assert!(!ui.labels().contains(&"删除"));
+        let entry = ui.find(|text, at| text == "从此节点重跑" && at.distance(card) < 160.);
+        ui.click(&mut app, entry);
+        assert!(app.work.inspect.confirm_rerun, "{}", app.status);
+        assert_eq!(app.canvas.selected_id(), Some("check"));
+        assert!(ui.shows("确认重跑"), "{:?}", ui.labels());
+        app.choose_node("check", false)?;
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        let from = at(&app, "approve");
+        ui.drag(&mut app, from, from + vec2(40., 30.));
+        let held = app.canvas.positions()["approve"];
+        app.work.poll_at = None;
         engine.rerun(1, "check", &|_| {})?;
+        ui.settle(&mut app);
+        assert_eq!(app.work.latest().unwrap().attempt, 2);
+        assert_eq!(app.canvas.positions()["approve"], held);
+        ui.hover(&mut app, from + vec2(70., 50.));
+        ui.release(&mut app, from + vec2(70., 50.));
+        let placed = app.canvas.positions()["approve"];
+        assert_ne!(placed, held);
+        assert_eq!(flow::layout::load(&path)?["approve"], placed);
+        assert_eq!(home_snapshot(&engine)?, snapshot);
+        assert!(!engine.product(1).with_file_name("workflow").join("layout.json").exists());
         render_app(&mut app, &ctx, vec2(1180., 760.));
         assert_eq!(app.canvas.selected_id(), Some("check"));
         assert_eq!(app.work.inspect.count, 4);
@@ -1304,8 +1796,359 @@ mod tests {
         Ok(())
     }
 
+    impl Canvas {
+        pub(in crate::ui) fn viewport(&self) -> Rect {
+            self.viewport.unwrap()
+        }
+
+        pub(in crate::ui) fn zoom(&self) -> f32 {
+            self.zoom
+        }
+
+        /// A point of the line from one node to another, clear of the cards.
+        pub(in crate::ui) fn point_on(&self, from: &str, to: &str) -> Pos2 {
+            let wires = self.wires().into_iter().zip(self.routes());
+            let cards: Vec<_> = self.cards.iter().map(|c| c.rect().expand(10.)).collect();
+            let (_, route) = wires
+                .into_iter()
+                .find(|(w, _)| self.cards[w.from].id == from && self.cards[w.to].id == to)
+                .unwrap();
+            let point = [0.5, 0.4, 0.6, 0.3, 0.7]
+                .map(|f| route::along(&route.points, f))
+                .into_iter()
+                .find(|p| !cards.iter().any(|c| c.contains(*p)))
+                .unwrap();
+            self.viewport().min + self.pan + point.to_vec2() * self.zoom
+        }
+    }
+
+    /// A window on a project holding the development workflow, fully in view.
+    pub(in crate::ui) fn window() -> Result<(tempfile::TempDir, PathBuf, egui::Context, App, Probe)> {
+        let repo = tempfile::tempdir()?;
+        sys::git(repo.path(), &["init"])?;
+        let dir = repo.path().join("workflows/weft-dev");
+        flow::Workflow::load(Path::new("workflows/weft-dev"))?.save(&dir)?;
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some(repo.path().into()));
+        let mut ui = Probe::new(&ctx);
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        // The application resolves the project, so take its spelling.
+        let dir = app.work.dir.clone().unwrap_or(dir);
+        Ok((repo, dir, ctx, app, ui))
+    }
+
+    pub(in crate::ui) fn at(app: &App, id: &str) -> Pos2 {
+        let canvas = &app.canvas;
+        let card = canvas.cards.iter().find(|c| c.id == id).unwrap();
+        canvas
+            .screen_rect(canvas.viewport.unwrap().min, card.rect())
+            .center()
+    }
+
+    pub(in crate::ui) fn move_node(app: &mut App, ui: &mut Probe, id: &str, by: Vec2) {
+        let from = at(app, id);
+        ui.drag(app, from, from + by);
+        ui.release(app, from + by);
+    }
+
     #[test]
-    fn shared_role_library_edge_editor_and_new_node_modal_render_in_both_themes() -> Result<()> {
+    fn dragging_places_a_node_and_the_place_is_kept() -> Result<()> {
+        let (repo, dir, ctx, mut app, mut ui) = window()?;
+        let manifest = std::fs::read(dir.join("workflow.json"))?;
+        let before = app.canvas.positions();
+
+        // A click chooses, a drag on empty space pans: neither writes.
+        let card = at(&app, "plan");
+        ui.click(&mut app, card);
+        assert_eq!(app.canvas.selected_id(), Some("plan"));
+        let pan = app.canvas.pan;
+        let empty = app.canvas.viewport.unwrap().left_bottom() + vec2(12., -12.);
+        ui.drag(&mut app, empty, empty + vec2(20., -10.));
+        ui.release(&mut app, empty + vec2(20., -10.));
+        assert_eq!(app.canvas.pan, pan + vec2(20., -10.));
+        assert!(!dir.join("layout.json").exists());
+
+        // Esc puts a dragged card back and keeps the selection.
+        let from = at(&app, "implement");
+        ui.drag(&mut app, from, from + vec2(60., 30.));
+        assert_ne!(app.canvas.positions()["implement"], before["implement"]);
+        ui.key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        ui.release(&mut app, from + vec2(60., 30.));
+        assert_eq!(app.canvas.positions(), before);
+        assert_eq!(app.canvas.selected_id(), Some("plan"));
+        assert!(!dir.join("layout.json").exists());
+
+        let zoom = app.canvas.zoom;
+        move_node(&mut app, &mut ui, "implement", vec2(90., 40.));
+        let moved = app.canvas.positions();
+        let [x, y] = before["implement"];
+        let expected = vec2(x as f32, y as f32) + vec2(90., 40.) / zoom;
+        let found = vec2(moved["implement"][0] as f32, moved["implement"][1] as f32);
+        assert!((found - expected).length() <= 1.5, "{found:?} {expected:?}");
+        // The first move writes everything down, so nothing else shifts.
+        assert_eq!(flow::layout::load(&dir)?, moved);
+        for (id, position) in &before {
+            assert_eq!(&moved[id] == position, id != "implement", "{id}");
+        }
+        assert_eq!(app.canvas.selected_id(), Some("plan"));
+        assert_eq!(std::fs::read(dir.join("workflow.json"))?, manifest);
+
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let again = App::new(&cc, Some(repo.path().into()));
+        assert_eq!(again.canvas.positions(), moved);
+
+        // The overview still holds everything after a card is taken far away.
+        move_node(&mut app, &mut ui, "review", vec2(-150., 110.));
+        for _ in 0..3 {
+            move_node(&mut app, &mut ui, "review", vec2(-30., 60.));
+            app.canvas.fit();
+            ui.settle(&mut app);
+        }
+        let area = app.canvas.viewport.unwrap();
+        let bounds = app.canvas.screen_rect(area.min, app.canvas.bounds());
+        assert!(area.expand(1.).contains_rect(bounds), "{area:?} {bounds:?}");
+
+        // Double click still brings a card to reading size.
+        let card = at(&app, "plan");
+        ui.click(&mut app, card);
+        ui.click(&mut app, card);
+        for _ in 0..20 {
+            ui.settle(&mut app);
+        }
+        assert_eq!(app.canvas.zoom, 1.);
+
+        // The menu puts everything back.
+        let header = ui.find(|text, _| text == "工作流画布").y;
+        let menu = ui.find(|text, at| text == icon::DOTS_THREE && (at.y - header).abs() < 6.);
+        ui.click(&mut app, menu);
+        let arrange = ui.find(|text, _| text == "自动排列");
+        ui.click(&mut app, arrange);
+        assert_eq!(app.canvas.positions(), before);
+        assert!(!dir.join("layout.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_node_without_a_position_keeps_clear_of_the_placed_ones() -> Result<()> {
+        let mut view = flow::Workflow::load(Path::new("workflows/weft-dev"))?.view();
+        let automatic = Canvas::from_view(&view).positions();
+        // One card moved onto where another would go.
+        let ids: Vec<_> = automatic.keys().cloned().collect();
+        view.layout = [(ids[0].clone(), automatic[&ids[1]])].into();
+        let canvas = Canvas::from_view(&view);
+        for (i, a) in canvas.cards.iter().enumerate() {
+            for b in &canvas.cards[i + 1..] {
+                assert!(!a.rect().intersects(b.rect()), "{} {}", a.id, b.id);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_or_unwritable_layout_is_reported_and_left_alone() -> Result<()> {
+        let (repo, dir, ctx, mut app, mut ui) = window()?;
+        let automatic = app.canvas.positions();
+        std::fs::write(dir.join("layout.json"), "{")?;
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        app = App::new(&cc, Some(repo.path().into()));
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        assert_eq!(app.canvas.positions(), automatic);
+        assert!(app.status.starts_with("节点位置没有读到"), "{}", app.status);
+        move_node(&mut app, &mut ui, "plan", vec2(80., 0.));
+        assert!(app.status.starts_with("节点位置没有保存"), "{}", app.status);
+        assert_ne!(app.canvas.positions()["plan"], automatic["plan"]);
+        assert_eq!(std::fs::read_to_string(dir.join("layout.json"))?, "{");
+        app.arrange();
+        assert!(app.work.layout_error.is_none());
+        assert!(!dir.join("layout.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_position_that_cannot_be_written_holds_for_now_and_is_reported() -> Result<()> {
+        let (_repo, dir, _ctx, mut app, mut ui) = window()?;
+        let file = dir.join("layout.json");
+        let before = app.canvas.positions();
+        // Something else in the way of the file.
+        std::fs::create_dir(&file)?;
+        move_node(&mut app, &mut ui, "plan", vec2(70., 10.));
+        assert!(app.status.starts_with("节点位置没有保存"), "{}", app.status);
+        assert_ne!(app.canvas.positions()["plan"], before["plan"]);
+        std::fs::remove_dir(&file)?;
+
+        // Readable but not replaceable, which only Windows refuses.
+        #[cfg(windows)]
+        {
+            move_node(&mut app, &mut ui, "plan", vec2(-20., 0.));
+            assert!(app.work.layout_error.is_none());
+            let saved = std::fs::read(&file)?;
+            let mut permissions = std::fs::metadata(&file)?.permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&file, permissions.clone())?;
+            let held = app.canvas.positions()["check"];
+            move_node(&mut app, &mut ui, "check", vec2(60., 0.));
+            assert!(app.status.starts_with("节点位置没有保存"), "{}", app.status);
+            assert_ne!(app.canvas.positions()["check"], held);
+            assert_eq!(std::fs::read(&file)?, saved);
+            assert_eq!(std::fs::read_dir(&dir)?.count(), 3, "不留临时文件");
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&file, permissions)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn far_off_positions_are_ignored_and_the_farthest_allowed_still_route() -> Result<()> {
+        let (repo, dir, ctx, app, mut ui) = window()?;
+        let automatic = app.canvas.positions();
+        let far = flow::layout::LIMIT;
+        std::fs::write(
+            dir.join("layout.json"),
+            format!(
+                r#"{{"version":1,"nodes":{{"plan":{{"x":2000000000,"y":-2000000000}},
+                "approve":{{"x":{far},"y":{far}}},"review":{{"x":-{far},"y":-{far}}}}}}}"#
+            ),
+        )?;
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some(repo.path().into()));
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        let found = app.canvas.positions();
+        assert_eq!(found["plan"], automatic["plan"]);
+        assert_eq!(found["approve"], [far, far]);
+        assert_eq!(found["review"], [-far, -far]);
+        assert!(app.work.layout_error.is_none());
+        assert!(flow::layout::update(&dir, &[("plan".into(), Some([far + 1, 0]))].into()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_preview_moves_only_on_screen() -> Result<()> {
+        let (_repo, dir, _ctx, mut app, mut ui) = window()?;
+        let view = flow::Workflow::load(&dir)?.view();
+        app.clear_canvas();
+        app.canvas = Canvas::from_view(&view);
+        app.work.view = Some(view);
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        let before = app.canvas.positions();
+        move_node(&mut app, &mut ui, "plan", vec2(80., 20.));
+        assert_ne!(app.canvas.positions()["plan"], before["plan"]);
+        assert!(!dir.join("layout.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn lines_are_painted_under_the_cards_and_can_be_picked() -> Result<()> {
+        let mut view = flow::Workflow::load(Path::new("workflows/weft-dev"))?.view();
+        // Targets beside, above and on top of their sources.
+        let places = [[0, 0], [300, 0], [300, -150], [320, -130], [0, 200], [600, 80]];
+        view.layout = view
+            .workflow
+            .nodes
+            .iter()
+            .zip(places)
+            .map(|(node, at)| (node.id.clone(), at))
+            .collect();
+        let mut canvas = Canvas::from_view(&view);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, CODE_FONTS[0]);
+        let render = |canvas: &mut Canvas, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 700.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| canvas.draw(ui));
+            })
+        };
+        render(&mut canvas, Vec::new());
+        let shapes = render(&mut canvas, Vec::new()).shapes;
+        let size = CARD * canvas.zoom;
+        let first_card = shapes
+            .iter()
+            .position(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r) if (r.rect.size() - size).length() < 2.)
+            })
+            .context("没有画卡片")?;
+        let lines: Vec<_> = shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                matches!(s.shape, egui::Shape::Path(_) | egui::Shape::LineSegment { .. })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|&i| i < first_card), "{lines:?} {first_card}");
+
+        // A click on a stretch of line clear of every card picks it.
+        let origin = canvas.viewport.unwrap().min;
+        let (wire, point) = canvas
+            .wires()
+            .into_iter()
+            .zip(canvas.routes())
+            .find_map(|(wire, route)| {
+                let x = route.channel?;
+                let middle = (route.points[2].y + route.points[3].y) * 0.5;
+                Some((wire, pos2(x, middle)))
+            })
+            .context("没有走通道的线")?;
+        let pos = origin + canvas.pan + point.to_vec2() * canvas.zoom;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(&mut canvas, vec![egui::Event::PointerMoved(pos)]);
+        render(&mut canvas, vec![button(true)]);
+        render(&mut canvas, vec![button(false)]);
+        let picked = canvas.selected_edge.clone().context("没有点中连线")?;
+        assert_eq!(picked.from, canvas.cards[wire.from].id);
+        assert_eq!(picked.to, canvas.cards[wire.to].id);
+
+        // Choosing a node lights the lines on it and no others, on top; a
+        // chosen line is lit alone.
+        let accent = theme(&ctx).accent;
+        let lit = |canvas: &mut Canvas| -> Vec<bool> {
+            render(canvas, Vec::new())
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(p) if !p.closed => Some(
+                        matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c == accent),
+                    ),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(lit(&mut canvas).iter().filter(|&&on| on).count(), 1);
+        canvas.selected_edge = None;
+        canvas.select_id("check")?;
+        let found = lit(&mut canvas);
+        let check = canvas.selected.context("没有选中")?;
+        let on_it = canvas
+            .links
+            .iter()
+            .filter(|l| l.from == check || l.to == check)
+            .count();
+        assert!(on_it > 0 && on_it < canvas.links.len());
+        assert_eq!(found.iter().filter(|&&on| on).count(), on_it, "{found:?}");
+        assert!(found.iter().rev().take(on_it).all(|&on| on), "{found:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn shared_role_library_and_edge_editor_render_in_both_themes() -> Result<()> {
         use eframe::App as _;
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -1350,12 +2193,7 @@ mod tests {
             run_frame(&mut app, palette);
             app.canvas.selected_edge = None;
 
-            // 3. New node modal (inline + shared role composition)
-            app.editors.new_node = Some(roles::NewNodeDialog::inline(Some("plan.plan".into())));
-            run_frame(&mut app, palette);
-            app.editors.new_node = None;
-
-            // 4. Single-node trial comparison workbench window
+            // 3. Single-node trial comparison workbench window
             app.trial.open = true;
             app.trial.report = Some(serde_json::json!({
                 "baseline": {"passed": false, "outputs": {"verdict": "fail", "report": "旧版漏检"}},

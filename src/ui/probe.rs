@@ -23,15 +23,21 @@ impl Probe {
         }
     }
 
+    fn input(&self, events: Vec<Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
+            ..Default::default()
+        }
+    }
+
     fn run(&mut self, app: &mut App, events: Vec<Event>) {
-        let out = self.ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
-                events,
-                ..Default::default()
-            },
-            |ctx| app.update(ctx, &mut self.frame),
-        );
+        let input = self.input(events);
+        self.frame(app, input);
+    }
+
+    fn frame(&mut self, app: &mut App, input: egui::RawInput) {
+        let out = self.ctx.run(input, |ctx| app.update(ctx, &mut self.frame));
         self.texts = out
             .shapes
             .into_iter()
@@ -43,6 +49,18 @@ impl Probe {
                 _ => None,
             })
             .collect();
+    }
+
+    /// Asks the window to close.
+    pub(super) fn close(&mut self, app: &mut App) {
+        let mut input = self.input(Vec::new());
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        self.frame(app, input);
     }
 
     /// Frames enough for a change to reach the screen.
@@ -85,17 +103,32 @@ impl Probe {
 
     fn press(&mut self, app: &mut App, pos: Pos2, button: PointerButton) {
         self.hover(app, pos);
-        for pressed in [true, false] {
-            self.run(
-                app,
-                vec![Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }],
-            );
-        }
+        self.button(app, pos, button, true);
+        self.button(app, pos, button, false);
+        self.settle(app);
+    }
+
+    fn button(&mut self, app: &mut App, pos: Pos2, button: PointerButton, pressed: bool) {
+        self.run(
+            app,
+            vec![Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+
+    /// Takes hold at `from` and, still holding, moves to `to`.
+    pub(super) fn drag(&mut self, app: &mut App, from: Pos2, to: Pos2) {
+        self.hover(app, from);
+        self.button(app, from, PointerButton::Primary, true);
+        self.hover(app, to);
+    }
+
+    pub(super) fn release(&mut self, app: &mut App, at: Pos2) {
+        self.button(app, at, PointerButton::Primary, false);
         self.settle(app);
     }
 

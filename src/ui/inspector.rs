@@ -5,50 +5,8 @@ use super::background::Action;
 use super::panel::Detail;
 use anyhow::Context;
 use weft::{
-    effort,
-    flow::{Kind, NodeEdit, OnFail, RunStatus, StepStatus, Wait, Workflow},
+    flow::{OnFail, RunStatus, StepStatus, Wait},
 };
-
-/// Unsaved edits stay with the source node while browsing other nodes or runs.
-pub(super) struct Draft {
-    original_title: String,
-    original_body: String,
-    original_model: String,
-    original_effort: String,
-    original_writes: bool,
-    title: String,
-    body: String,
-    model: String,
-    effort: String,
-    writes: bool,
-}
-
-impl Draft {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_trial(
-        title: String,
-        original_body: String,
-        body: String,
-        original_model: String,
-        model: String,
-        original_effort: String,
-        effort: String,
-        writes: bool,
-    ) -> Self {
-        Self {
-            original_title: title.clone(),
-            original_body,
-            original_model,
-            original_effort,
-            original_writes: writes,
-            title,
-            body,
-            model,
-            effort,
-            writes,
-        }
-    }
-}
 
 impl App {
     /// The chosen node's process and definition, or the run's progress.
@@ -57,7 +15,7 @@ impl App {
         if chosen {
             self.detail_tabs(ui);
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(9, 5))
+                .inner_margin(egui::Margin::symmetric(9, 0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.controls(ui);
@@ -77,7 +35,8 @@ impl App {
                 self.page,
                 self.work.run_id,
                 self.work.inspect.step,
-                self.canvas.selected_id(),
+                &self.work.dir,
+                self.canvas.selected,
             ))
             .stick_to_bottom(live)
             .auto_shrink([false, false])
@@ -160,11 +119,30 @@ impl App {
             return;
         };
         let mut chat = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(title(theme(ui.ctx()), &node.title, 14.));
-            ui.weak(format!("{} · {}", kind_name(node.kind), node.id));
-            let caption = format!("{}  就此节点对话", icon::CHAT_CIRCLE);
-            chat = button(ui, &caption, ButtonKind::Secondary).clicked();
+        let saved = self.work.run_id.is_some()
+            || self
+                .work
+                .dir
+                .as_ref()
+                .and_then(|dir| self.work.sessions.get(dir))
+                .is_none_or(|s| s.on_disk(&node.id));
+        // One row, to leave the height below: the button keeps its width and
+        // the names take what is left.
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let caption = format!("{}  就此节点对话", icon::CHAT_CIRCLE);
+                chat = ui
+                    .add_enabled_ui(saved, |ui| button(ui, &caption, ButtonKind::Secondary))
+                    .inner
+                    .on_disabled_hover_text("保存后可用")
+                    .clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let name = title(theme(ui.ctx()), &node.title, 14.);
+                    ui.add(egui::Label::new(name).truncate());
+                    let kind = format!("{} · {}", kind_name(node.kind), node.id);
+                    ui.add(egui::Label::new(egui::RichText::new(kind).weak()).truncate());
+                });
+            });
         });
         if chat {
             let id = node.id.clone();
@@ -434,494 +412,6 @@ impl App {
         info.render(ui, &mut self.detail);
     }
 
-    fn definition(&mut self, ui: &mut Ui) {
-        let Some(view) = &self.work.view else { return };
-        let info = &mut self.work.inspect;
-        let Ok(node) = view.workflow.node(&info.node) else {
-            return;
-        };
-        let id = node.id.clone();
-        let t = theme(ui.ctx());
-        let frozen = self.work.run_id.is_some();
-        let mut edit = false;
-        let path = self.work.dir.clone().unwrap();
-        let key = (path.clone(), id.clone());
-        let agent = (node.kind == Kind::Agent).then(|| view.workflow.agent(node).unwrap());
-        let model = agent.map_or("", |a| a.model.as_str());
-        let level = agent.map_or("", |a| a.effort.as_str());
-        let body = &view.bodies[&id];
-        let node_title = node.title.clone();
-        let node_writes = node.writes;
-        let node_kind = node.kind;
-        let node_role = node.role.clone();
-        let node_reads = node.reads.clone();
-        let node_on_fail = node.on_fail.clone();
-        let can_delete = !frozen && view.workflow.nodes.len() > 1;
-        let available_inputs: Vec<String> = view
-            .workflow
-            .available_outputs(Some(&id))
-            .into_iter()
-            .filter(|src| !node_reads.iter().any(|r| r == src))
-            .collect();
-        let other_nodes: Vec<String> = view
-            .workflow
-            .nodes
-            .iter()
-            .filter(|n| n.id != id)
-            .map(|n| n.id.clone())
-            .collect();
-        let mut save = false;
-        let mut discard = false;
-        let mut preview = false;
-        let mut export_local_trial: Option<(i64, i64)> = None;
-        let mut export_repo_trial: Option<(i64, i64)> = None;
-        let mut open_trial = false;
-        let mut open_shared_role: Option<String> = None;
-        let mut detach_shared = false;
-        let mut start_extract = false;
-        let mut add_input_ref: Option<String> = None;
-        let mut remove_input_ref: Option<String> = None;
-        let mut start_connect = false;
-        let mut clear_on_fail = false;
-        let mut edit_on_fail_edge = false;
-        let mut add_on_fail_target: Option<String> = None;
-        let mut delete_node = false;
-        if frozen {
-            ui.weak("运行快照 · 只读");
-            edit = button(ui, "编辑源工作流", ButtonKind::Secondary).clicked();
-            if agent.is_some() {
-                ui.label(model);
-            }
-        }
-        if let Some(agent) = agent {
-            ui.weak(format!("推理强度 · {}", effort::label(&agent.effort)));
-            if !effort::levels(&agent.executor, &agent.model).contains(&agent.effort.as_str()) {
-                ui.colored_label(t.fail, "此模型不支持该强度，运行前需改选");
-            }
-            ui.horizontal_wrapped(|ui| {
-                if button(ui, "预览发送上下文", ButtonKind::Ghost).clicked() {
-                    preview = true;
-                }
-                if let Some(run_id) = self.work.run_id
-                    && let Some(step) = self
-                        .work
-                        .steps
-                        .iter()
-                        .find(|s| Some(s.id) == info.step && !s.before.is_empty())
-                {
-                    if button(ui, "导出样例并试跑", ButtonKind::Secondary).clicked() {
-                        export_local_trial = Some((run_id, step.attempt));
-                    }
-                    if button(ui, "导出到工程 cases/", ButtonKind::Ghost)
-                        .on_hover_text("将本步骤固定快照导出至 <工程>/cases/ 便于团队共享复验")
-                        .clicked()
-                    {
-                        export_repo_trial = Some((run_id, step.attempt));
-                    }
-                } else if button(ui, "试跑对比台", ButtonKind::Ghost).clicked() {
-                    open_trial = true;
-                }
-            });
-        }
-        if let Some(role) = &node_role {
-            ui.label(title(t, format!("共享角色 · {role}"), 12.));
-            if !node.bind.is_empty() {
-                let pairs: Vec<_> = node
-                    .bind
-                    .iter()
-                    .map(|(slot, src)| format!("{slot} ← {src}"))
-                    .collect();
-                ui.weak(format!("输入绑定：{}", pairs.join(" · ")));
-            }
-            if !node.knowledge.is_empty() {
-                let pairs: Vec<_> = node
-                    .knowledge
-                    .iter()
-                    .map(|(slot, file)| format!("{slot} ← {file}"))
-                    .collect();
-                ui.weak(format!("知识来源：{}", pairs.join(" · ")));
-            }
-            if !frozen {
-                ui.horizontal_wrapped(|ui| {
-                    if let Some((role_id, _)) = role.split_once('@')
-                        && button(ui, "打开共享节点编辑", ButtonKind::Secondary).clicked()
-                    {
-                        open_shared_role = Some(role_id.to_owned());
-                    }
-                    if button(ui, "转为本地副本自由编辑", ButtonKind::Ghost).clicked() {
-                        detach_shared = true;
-                    }
-                });
-            }
-        } else if !frozen && node_kind == Kind::Agent {
-            if button(ui, "提取为共享节点", ButtonKind::Ghost).clicked() {
-                start_extract = true;
-            }
-        }
-        if frozen {
-            let heading = match &node_role {
-                Some(role) => format!("角色正文（{role}）"),
-                None => format!("nodes/{id}.md"),
-            };
-            ui.label(title(t, heading, 12.));
-            prose_block(ui, &id, body);
-        } else {
-            let draft = self.work.edits.entry(key.clone()).or_insert_with(|| Draft {
-                original_title: node_title.clone(),
-                title: node_title.clone(),
-                original_body: body.clone(),
-                body: body.clone(),
-                original_model: model.into(),
-                model: model.into(),
-                original_effort: level.into(),
-                effort: level.into(),
-                original_writes: node_writes,
-                writes: node_writes,
-            });
-            ui.label(title(t, "节点标题", 12.));
-            ui.text_edit_singleline(&mut draft.title);
-            if let Some(agent) = agent {
-                ui.label(title(t, "订阅模型", 12.));
-                // The client the draft would be saved with.
-                let executor = agent.executor_for(&draft.model).to_owned();
-                self.model_lists
-                    .editor(ui, &executor, &mut draft.model, &mut draft.effort);
-                if node_role.is_none() {
-                    ui.checkbox(&mut draft.writes, "交付代码改动（writes）");
-                }
-            }
-            if let Some(role) = &node_role {
-                ui.label(title(t, format!("共享角色正文 · {role}（只读）"), 12.));
-                prose_block(ui, &id, body);
-                ui.weak("点上方「打开共享节点编辑」改公共版本，或「转为本地副本自由编辑」仅改本流程。");
-            } else {
-                ui.label(title(t, format!("提示词正文 · nodes/{id}.md"), 12.));
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.body)
-                        .id_salt(("body", &key))
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(7),
-                );
-            }
-            let conflict = draft.original_title != node_title
-                || draft.original_body != *body
-                || draft.original_model != model
-                || draft.original_effort != level
-                || draft.original_writes != node_writes;
-            let changed = draft.title != node_title
-                || draft.body != *body
-                || draft.model != model
-                || draft.effort != level
-                || draft.writes != node_writes;
-            ui.horizontal_wrapped(|ui| {
-                save = ui
-                    .add_enabled_ui(changed && !conflict && !draft.model.ends_with('/'), |ui| {
-                        button(ui, "保存到工作流", ButtonKind::Primary)
-                    })
-                    .inner
-                    .clicked();
-                if changed || conflict {
-                    discard = button(ui, "放弃草稿", ButtonKind::Ghost).clicked();
-                }
-            });
-            if conflict {
-                ui.colored_label(
-                    t.fail,
-                    "源文件已更新。请保留需要的草稿内容，再放弃草稿并重新编辑。",
-                );
-            } else if changed {
-                ui.weak("草稿未保存 · 保存后对新运行生效");
-            } else {
-                discard = true;
-            }
-        }
-        if discard {
-            self.work.edits.remove(&key);
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(title(t, "输入与连线", 12.));
-            if !frozen && button(ui, "画布连线", ButtonKind::Ghost).clicked() {
-                start_connect = true;
-            }
-        });
-        if info.inputs.is_empty() {
-            for name in &node_reads {
-                ui.horizontal(|ui| {
-                    ui.label(name);
-                    if !frozen
-                        && icon_button(ui, icon::X, "断开此输入连线").clicked()
-                    {
-                        remove_input_ref = Some(name.clone());
-                    }
-                });
-            }
-        }
-        for input in &info.inputs {
-            let from = weft::flow::source_label(input, &self.work.steps);
-            let fp = weft::flow::short_fingerprint(&input.fingerprint);
-            let suffix = if input.feedback { " · 打回" } else { "" };
-            let label = format!("{} ← {from}{suffix}", input.name);
-            let hover = format!(
-                "来源：{from}{suffix}\n指纹：{}\n路径：{}",
-                input.fingerprint,
-                input.path.display()
-            );
-            file_button(ui, &label, &input.path, &hover, &mut self.detail);
-            ui.weak(format!("  {fp}"));
-        }
-        if !frozen && !available_inputs.is_empty() {
-            egui::ComboBox::from_id_salt(("add_input", &id))
-                .selected_text("+ 添加上游输入连线")
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for src in &available_inputs {
-                        if ui.selectable_label(false, src).clicked() {
-                            add_input_ref = Some(src.clone());
-                        }
-                    }
-                });
-        }
-        ui.label(title(t, "产出", 12.));
-        for output in &info.outputs {
-            let fp = weft::flow::short_fingerprint(&output.fingerprint);
-            let label = format!("{} · {fp}", output.name);
-            let hover = format!(
-                "指纹：{}\n路径：{}",
-                output.fingerprint,
-                output.path.display()
-            );
-            file_button(ui, &label, &output.path, &hover, &mut self.detail);
-        }
-        if info.outputs.is_empty() {
-            for name in node.gives.keys() {
-                ui.label(name);
-            }
-            if node_writes {
-                ui.weak("changes · 代码 diff");
-            }
-            if node_kind == Kind::Command {
-                ui.weak("log · 命令日志");
-            }
-            if node_kind == Kind::Human {
-                ui.weak("constraints · 生效约束");
-                ui.weak("comment · 备注 / 打回意见");
-            }
-        }
-        if let Some(back) = &node_on_fail {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(format!("不通过 → {} · 最多 {} 次", back.goto, back.max));
-                if !frozen {
-                    if button(ui, "编辑回边", ButtonKind::Ghost).clicked() {
-                        edit_on_fail_edge = true;
-                    }
-                    if button(ui, "清除", ButtonKind::Ghost).clicked() {
-                        clear_on_fail = true;
-                    }
-                }
-            });
-        } else if !frozen && !other_nodes.is_empty() {
-            egui::ComboBox::from_id_salt(("add_back", &id))
-                .selected_text("+ 添加失败回边（on_fail）")
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for target in &other_nodes {
-                        if ui.selectable_label(false, format!("打回至 → {target}")).clicked() {
-                            add_on_fail_target = Some(target.clone());
-                        }
-                    }
-                });
-        }
-        if can_delete {
-            ui.add_space(10.);
-            ui.separator();
-            if button(ui, "删除此节点", ButtonKind::Ghost).clicked() {
-                delete_node = true;
-            }
-        }
-        if let Some(role_id) = open_shared_role {
-            let result = self.open_role_editor(&role_id);
-            self.report(result);
-            return;
-        }
-        if start_extract {
-            self.editors.extract_role = Some(roles::ExtractRoleDialog {
-                node_id: id.clone(),
-                role_id: id.replace('_', "-"),
-                version: "1.0.0".into(),
-            });
-            return;
-        }
-        if start_connect {
-            self.canvas.connect_from = self.canvas.selected;
-            self.status = "连线模式：点击画布中的目标节点建立连线，按 Esc 取消".into();
-            return;
-        }
-        if edit_on_fail_edge
-            && let Some(back) = &node_on_fail
-        {
-            self.canvas.selected = None;
-            self.canvas.selected_edge = Some(canvas::SelectedEdge {
-                from: id.clone(),
-                to: back.goto.clone(),
-                back: true,
-            });
-            return;
-        }
-        if let Some(target) = add_on_fail_target {
-            let default_out = self
-                .work
-                .view
-                .as_ref()
-                .and_then(|v| v.workflow.node_outputs(&id).ok())
-                .and_then(|outs| outs.into_iter().next())
-                .unwrap_or_default();
-            self.editors.connect = Some(roles::ConnectDialog {
-                from: id.clone(),
-                to: target,
-                mode: roles::ConnectMode::Return,
-                output: default_out,
-                slot: String::new(),
-                max: 2,
-                send: Vec::new(),
-            });
-            return;
-        }
-        if detach_shared || clear_on_fail || delete_node || add_input_ref.is_some() || remove_input_ref.is_some() {
-            let result = (|| -> Result<Option<String>> {
-                let original = Workflow::load(&path)?;
-                let mut updated = original.clone();
-                if detach_shared {
-                    updated.detach_role(&id)?;
-                    updated.save_checked(&path, Some(&original))?;
-                    return Ok(Some(id.clone()));
-                }
-                if clear_on_fail {
-                    updated.set_on_fail(&id, None)?;
-                    updated.save_checked(&path, Some(&original))?;
-                    return Ok(Some(id.clone()));
-                }
-                if let Some(src) = add_input_ref {
-                    updated.connect(&src, &id, None)?;
-                    updated.save_checked(&path, Some(&original))?;
-                    return Ok(Some(id.clone()));
-                }
-                if let Some(src) = remove_input_ref {
-                    if let Some((from_n, item)) = src.split_once('.')
-                        && from_n != "run"
-                    {
-                        updated.disconnect(from_n, &id, Some(item))?;
-                    } else {
-                        let node_mut = updated.nodes.iter_mut().find(|n| n.id == id).unwrap();
-                        node_mut.reads.retain(|r| r != &src);
-                        node_mut.bind.retain(|_, v| v != &src);
-                    }
-                    updated.save_checked(&path, Some(&original))?;
-                    return Ok(Some(id.clone()));
-                }
-                if delete_node {
-                    updated.remove_node(&id)?;
-                    updated.save_checked(&path, Some(&original))?;
-                    return Ok(None);
-                }
-                Ok(Some(id.clone()))
-            })();
-            match result {
-                Ok(keep) => {
-                    self.work.edits.remove(&key);
-                    let r = self.rescan().and_then(|_| self.load_workflow(path.clone(), None));
-                    let r = match (r, keep) {
-                        (Ok(()), Some(keep_id)) => {
-                            let res = self.choose_node(&keep_id, false);
-                            self.page = Detail::Definition;
-                            res
-                        }
-                        (other, _) => other,
-                    };
-                    if r.is_ok() {
-                        self.status = "工作流已更新".into();
-                    }
-                    self.report(r);
-                }
-                Err(e) => self.report(Err(e)),
-            }
-            return;
-        }
-        if edit || save {
-            let result = (|| -> Result<()> {
-                if save {
-                    let original = Workflow::load(&path)?;
-                    let mut updated = original.clone();
-                    let draft = &self.work.edits[&key];
-                    let body_update =
-                        (node_role.is_none() && draft.body != *body).then(|| draft.body.clone());
-                    let model_update = (draft.model != model).then(|| draft.model.clone());
-                    let effort_update = agent
-                        .filter(|a| draft.effort != a.effort)
-                        .map(|_| draft.effort.clone());
-                    let title_update = (draft.title != node_title).then(|| draft.title.clone());
-                    let writes_update =
-                        (node_role.is_none() && draft.writes != node_writes).then_some(draft.writes);
-                    updated.edit_node_full(
-                        &id,
-                        NodeEdit {
-                            title: title_update,
-                            body: body_update,
-                            model: model_update,
-                            effort: effort_update,
-                            writes: writes_update,
-                            ..Default::default()
-                        },
-                    )?;
-                    updated.save_checked(&path, Some(&original))?;
-                    self.work.edits.remove(&key);
-                }
-                Ok(())
-            })();
-            let result = result
-                .and_then(|_| self.load_workflow(path.clone(), None))
-                .and_then(|_| self.choose_node(&id, false));
-            if result.is_ok() && save {
-                self.page = Detail::Definition;
-                self.status = "工作流已保存 · 新运行生效".into();
-            }
-            self.report(result);
-        }
-        if let Some((run_id, attempt)) = export_local_trial {
-            let result = self.export_and_open_trial(run_id, &id, attempt, false);
-            self.report(result);
-            return;
-        }
-        if let Some((run_id, attempt)) = export_repo_trial {
-            let result = self.export_and_open_trial(run_id, &id, attempt, true);
-            self.report(result);
-            return;
-        }
-        if open_trial {
-            self.open_trial_panel(None);
-            return;
-        }
-        if preview {
-            let result = self
-                .db
-                .as_ref()
-                .context("运行库不可用")
-                .and_then(|db| db.preview(&path, &id, self.work.run_id, self.project.as_deref()));
-            match result {
-                Ok(layers) => {
-                    let text = format!(
-                        "=== 引擎限制（system）===\n{}\n\n=== 角色正文 ===\n{}\n\n=== 本次绑定与材料 ===\n{}",
-                        layers.system.trim_end(),
-                        layers.role.trim_end(),
-                        layers.bindings.trim_start()
-                    );
-                    self.detail = Some((format!("发送上下文预览 · {id}"), text));
-                }
-                Err(err) => self.report(Err(err)),
-            }
-        }
-    }
-
     pub(super) fn edge_editor(&mut self, ui: &mut Ui, edge: canvas::SelectedEdge) {
         let t = theme(ui.ctx());
         let Some(view) = &self.work.view else {
@@ -1005,34 +495,11 @@ impl App {
                                 delete_edge = true;
                             }
                         } else if let Some(mut back) = current_back.clone() {
-                            ui.label(title(t, "最多打回次数", 12.));
-                            let mut changed = false;
-                            ui.horizontal(|ui| {
-                                if ui.button("−").clicked() && back.max > 1 {
-                                    back.max -= 1;
-                                    changed = true;
-                                }
-                                ui.label(format!("{} 次", back.max));
-                                if ui.button("+").clicked() && back.max < 20 {
-                                    back.max += 1;
-                                    changed = true;
-                                }
-                            });
-                            ui.add_space(6.);
-                            ui.label(title(t, "打回时带回的产出材料", 12.));
-                            for out in &from_outputs {
-                                let full = format!("{}.{out}", edge.from);
-                                let mut checked = back.send.iter().any(|s| s == &full);
-                                if ui.checkbox(&mut checked, &full).changed() {
-                                    if checked {
-                                        back.send.push(full);
-                                    } else {
-                                        back.send.retain(|s| s != &full);
-                                    }
-                                    changed = true;
-                                }
-                            }
-                            if changed {
+                            let outputs: Vec<String> = from_outputs
+                                .iter()
+                                .map(|out| format!("{}.{out}", edge.from))
+                                .collect();
+                            if form::return_fields(ui, &outputs, &mut back) {
                                 update_return = Some(back);
                             }
                             ui.add_space(10.);
@@ -1052,51 +519,21 @@ impl App {
             self.report(r);
             return;
         }
-        if delete_edge || toggle_item.is_some() || update_return.is_some() {
-            let keep_edge = !delete_edge;
-            let res = (|| -> Result<bool> {
-                let original = Workflow::load(&path)?;
-                let mut updated = original.clone();
-                if delete_edge {
-                    if edge.back {
-                        updated.set_on_fail(&edge.from, None)?;
-                    } else {
-                        updated.disconnect(&edge.from, &edge.to, None)?;
-                    }
-                    updated.save_checked(&path, Some(&original))?;
-                    return Ok(false);
+        if delete_edge {
+            self.delete_edge(&edge);
+        } else if let Some((out, add)) = toggle_item {
+            let name = format!("{}.{out}", edge.from);
+            self.change(&format!("已改 {} → {} 的传递内容", edge.from, edge.to), |w| {
+                if add {
+                    w.connect(&name, &edge.to, None)
+                } else {
+                    w.disconnect(&edge.from, &edge.to, Some(&out))
                 }
-                if let Some((out, add)) = toggle_item {
-                    if add {
-                        updated.connect(&format!("{}.{out}", edge.from), &edge.to, None)?;
-                    } else {
-                        updated.disconnect(&edge.from, &edge.to, Some(&out))?;
-                    }
-                    updated.save_checked(&path, Some(&original))?;
-                    let still_exists = updated
-                        .view()
-                        .edges
-                        .iter()
-                        .any(|e| e.from == edge.from && e.to == edge.to && !e.back);
-                    return Ok(still_exists);
-                }
-                if let Some(back) = update_return {
-                    updated.set_on_fail(&edge.from, Some(back))?;
-                    updated.save_checked(&path, Some(&original))?;
-                }
-                Ok(keep_edge)
-            })();
-            match res {
-                Ok(still_selected) => {
-                    let r = self.load_workflow(path, None);
-                    if r.is_ok() {
-                        self.canvas.selected_edge = still_selected.then_some(edge);
-                        self.status = "连线已更新".into();
-                    }
-                    self.report(r);
-                }
-                Err(e) => self.report(Err(e)),
-            }
+            });
+        } else if let Some(back) = update_return {
+            self.change(&format!("已改 {} 的失败回边", edge.from), |w| {
+                w.set_on_fail(&edge.from, Some(back))
+            });
         }
     }
 }
@@ -1118,7 +555,7 @@ pub(super) fn entry(ui: &mut Ui, t: &Theme, body: impl FnOnce(&mut Ui)) -> Pos2 
     .inner
 }
 
-fn file_button(
+pub(super) fn file_button(
     ui: &mut Ui,
     label: &str,
     path: &Path,

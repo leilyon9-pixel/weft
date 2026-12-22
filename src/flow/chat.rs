@@ -413,6 +413,13 @@ impl Flow {
         })
     }
 
+    /// Carries what is kept by node ID beside a saved source definition over
+    /// to the node's new name: its conversations and its place on the canvas.
+    pub fn finish_rename(&self, workflow: &Path, old: &str, new: &str) -> Result<()> {
+        self.store.rename_node_conversations(workflow, old, new)?;
+        layout::rename(workflow, old, new)
+    }
+
     pub fn latest_conversation(&self, scope: &Scope) -> Result<Option<i64>> {
         self.store.latest_conversation(scope)
     }

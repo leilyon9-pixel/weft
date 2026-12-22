@@ -18,7 +18,17 @@ pub(super) struct Workspace {
     pub inspect: timeline::Inspection,
     pub notes: std::collections::HashMap<i64, String>,
     pub constraints: std::collections::HashMap<i64, String>,
-    pub edits: std::collections::HashMap<(PathBuf, String), inspector::Draft>,
+    /// The editing of each definition opened, by directory.
+    pub sessions: std::collections::HashMap<PathBuf, edit::Session>,
+    pub typing: Option<form::Typing>,
+    /// The text last refused: its node, box and why.
+    pub rejected: Option<(String, form::Field, String)>,
+    /// The setting the form is to scroll to.
+    pub reveal: Option<weft::flow::Part>,
+    /// A model half chosen: the node and its provider, waiting for the model.
+    pub picking: Option<(String, String)>,
+    /// The title field takes the keyboard when next drawn.
+    pub focus_title: bool,
     pub todo_collapsed: bool,
     /// The message whose proposed workflow is on the canvas, unsaved.
     pub preview: Option<i64>,
@@ -27,6 +37,8 @@ pub(super) struct Workspace {
     last_tick: Option<Instant>,
     pub starting: Option<i64>,
     pub follow: bool,
+    /// Why the node positions on show are not the ones on disk.
+    pub layout_error: Option<String>,
 }
 
 impl Workspace {
@@ -78,6 +90,7 @@ impl App {
     }
 
     pub(super) fn load_workflow(&mut self, dir: PathBuf, run: Option<i64>) -> Result<()> {
+        self.settle_typing();
         let workflow = match run {
             Some(id) => self.db.as_ref().context("运行库不可用")?.workflow(id)?,
             None => Workflow::load(&dir)?,
@@ -87,7 +100,26 @@ impl App {
             None => Vec::new(),
         };
         let same = self.work.dir.as_ref() == Some(&dir);
-        let view = workflow.view();
+        // A run shares the positions, and their history, with the workflow it
+        // came from, which may be gone.
+        let source = match run {
+            Some(_) => Workflow::load(&dir).ok(),
+            None => Some(workflow.clone()),
+        };
+        if let Some(source) = source {
+            self.work
+                .sessions
+                .entry(dir.clone())
+                .or_insert_with(|| edit::Session::new(dir.clone(), source.clone()))
+                .sync(source);
+        }
+        let session = self.work.sessions.get(&dir);
+        let mut view = match (run, session) {
+            (None, Some(session)) => session.doc.view(),
+            _ => workflow.view(),
+        };
+        let (positions, layout_error) = session.map_or_else(Default::default, |s| s.positions());
+        view.layout = positions;
         let mut canvas = Canvas::from_view(&view);
         canvas.update_steps(&view, &steps);
         if same && run == self.work.run_id {
@@ -97,6 +129,10 @@ impl App {
             self.composer = Some(composer::Composer::new(&workflow.name));
         }
         self.canvas = canvas;
+        self.canvas.unfinished = match session.filter(|_| run.is_none()) {
+            Some(session) => session.issues.iter().filter_map(|i| i.node.clone()).collect(),
+            None => Default::default(),
+        };
         self.work.dir = Some(dir);
         self.work.preview = None;
         self.work.view = Some(view);
@@ -105,6 +141,7 @@ impl App {
         self.work.inspect = Default::default();
         self.work.starting = None;
         self.work.follow = false;
+        self.work.layout_error = layout_error;
         self.last_error = None;
         self.page = if run.is_some() {
             panel::Detail::Process
@@ -142,6 +179,45 @@ impl App {
         self.sync_inspector()
     }
 
+    /// Redraws the canvas from the session of the definition on show.
+    pub(super) fn show_session(&mut self) -> Result<()> {
+        let Some(dir) = self.work.dir.clone() else {
+            return Ok(());
+        };
+        let Some(session) = self.work.sessions.get(&dir) else {
+            return Ok(());
+        };
+        let (positions, layout_error) = session.positions();
+        let definition = self.work.run_id.is_none();
+        // A run goes on showing its snapshot: only positions are read again.
+        let mut view = match self.work.view.take() {
+            Some(shown) if !definition => shown,
+            _ => session.doc.view(),
+        };
+        view.layout = positions;
+        let mut canvas = Canvas::from_view(&view);
+        canvas.update_steps(&view, &self.work.steps);
+        canvas.keep_view(&self.canvas);
+        canvas.selected_edge = self.canvas.selected_edge.clone().filter(|edge| {
+            view.edges
+                .iter()
+                .any(|e| e.from == edge.from && e.to == edge.to && e.back == edge.back)
+        });
+        if definition {
+            canvas.unfinished = session
+                .issues
+                .iter()
+                .filter_map(|i| i.node.clone())
+                .collect();
+        }
+        if layout_error.is_some() {
+            self.work.layout_error = layout_error;
+        }
+        self.canvas = canvas;
+        self.work.view = Some(view);
+        self.sync_inspector()
+    }
+
     /// Leaves the canvas with no workflow on it.
     pub(super) fn clear_canvas(&mut self) {
         self.work.run_id = None;
@@ -152,6 +228,7 @@ impl App {
         self.work.inspect = Default::default();
         self.work.starting = None;
         self.work.follow = false;
+        self.work.layout_error = None;
         self.canvas = Canvas::default();
         self.composer = None;
         self.update_status();
@@ -204,6 +281,10 @@ impl App {
         } else {
             "对话建图 · 确认后保存到工程".into()
         };
+        // In front, where a narrow window does not cut it off.
+        if let Some(error) = &self.work.layout_error {
+            self.status = format!("{error}  ·  {}", self.status);
+        }
     }
 
     pub(super) fn launch(&mut self, action: Action) -> Result<()> {
@@ -216,6 +297,13 @@ impl App {
         }
         ensure!(self.job.is_none(), "已有后台任务正在执行");
         let start = matches!(action, Action::Start(..));
+        // A run reads the definition from disk, typed text included.
+        self.settle_typing();
+        ensure!(
+            !start || self.session().is_none_or(|s| !s.pending()),
+            "工作流有未保存的改动，补齐或放弃后才能运行"
+        );
+        let project = self.project.as_deref().context("请先打开工程")?;
         self.job = Some(Job::launch(project, action)?);
         if start {
             self.work.starting = Some(self.work.runs.first().map_or(0, |r| r.id));
@@ -289,7 +377,11 @@ impl App {
         } else if let Some(id) = self.work.run_id {
             let steps = db.steps(id)?;
             if steps.len() != self.work.steps.len() {
-                let view = db.workflow(id)?.view();
+                let mut view = db.workflow(id)?.view();
+                // Positions on screen stay, saved or not.
+                if let Some(old) = &self.work.view {
+                    view.layout = old.layout.clone();
+                }
                 let mut canvas = Canvas::from_view(&view);
                 canvas.keep_view(&self.canvas);
                 self.work.view = Some(view);
@@ -308,6 +400,10 @@ impl App {
     }
 
     pub(super) fn sync_inspector(&mut self) -> Result<()> {
+        // A definition has no run to show: a newly chosen node opens on it.
+        if self.work.run_id.is_none() && self.canvas.selected_id() != Some(&self.work.inspect.node) {
+            self.page = panel::Detail::Definition;
+        }
         self.work.inspect.sync(
             self.db.as_ref(),
             self.canvas.selected_id(),

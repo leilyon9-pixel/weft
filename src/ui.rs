@@ -5,12 +5,15 @@ mod chat;
 mod chrome;
 mod composer;
 mod design;
+mod edit;
+mod form;
 mod inspector;
 mod models;
 mod panel;
 #[cfg(test)]
 mod probe;
 mod roles;
+mod route;
 mod sidebar;
 mod timeline;
 mod title_bar;
@@ -175,6 +178,7 @@ impl App {
             self.view_control = None;
             self.view_control = Server::start(&root).ok();
         }
+        self.settle_typing();
         self.canvas = Canvas::default();
         self.composer = None;
         self.editors = Default::default();
@@ -309,7 +313,9 @@ impl eframe::App for App {
         }
 
         if !ctx.wants_keyboard_input() {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                && !self.canvas.cancel_drag()
+            {
                 self.canvas.selected = None;
                 self.canvas.selected_edge = None;
                 self.canvas.connect_from = None;
@@ -318,6 +324,16 @@ impl eframe::App for App {
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
                 self.canvas.focus_selected();
+            }
+            // Only with the canvas in front: nothing is changed out of sight.
+            if self.layout.open
+                && self.layout.tab == panel::PanelTab::Workflow
+                && self.editors.role_draft.is_none()
+                && self.editors.new_workflow.is_none()
+                && self.editors.extract_role.is_none()
+                && !self.trial.open
+            {
+                self.editing_keys(ctx);
             }
         }
         self.status_bar(ctx);
@@ -350,6 +366,13 @@ impl eframe::App for App {
                 .and_then(|dir| self.layout.save(&dir));
             self.saved_layout = self.layout.clone();
             self.report(saved);
+        }
+        // After everything that could have taken the keyboard from a field.
+        let left = self.work.typing.as_ref().is_some_and(|t| {
+            !ctx.memory(|m| m.has_focus(t.widget)) || ctx.input(|i| i.viewport().close_requested())
+        });
+        if left {
+            self.settle_typing();
         }
         self.complete_view_command(view_command);
         self.editor_modals(ctx);

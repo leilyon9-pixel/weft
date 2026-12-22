@@ -12,11 +12,17 @@ Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标
 - [CLI 入口](../src/bin/weft-cli.rs) 处理全局选项、版本、认证和窗口命令。[flow 子命令](../src/bin/weft-cli/flow.rs) 调用同一套业务方法并输出文本或 JSON。运行结束时用退出码 3 表示等待，具体原因见 `flow todo`。
 - [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\Weft\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。`view` 返回面板状态 `panel`（closed / docked / max）、页签 `tab` 和当前对话号 `conversation`；`focus` 和 `fit` 会先打开面板的工作流页签。
 
+## 画布编辑
+
+定义视图里的每项改动都经过[编辑会话](../src/ui/edit.rs)：每个工作流目录一个，改动通过全部检查就立即保存；只是没填完的留在会话里，磁盘保持上一个完整版本；结构性错误直接拒绝。`Workflow::issues` 是保存和界面共用的检查，每项注明节点和设置。撤销记录改动前后的定义、节点位置和 ID 改名，撤销前核对磁盘仍是会话所知的版本。改名落盘后，`finish_rename`（CLI 与桌面共用）让节点位置和节点对话跟随。[详情区表单](../src/ui/form.rs)负责节点的全部设置，[走线](../src/ui/route.rs)为绘制和命中算同一组点。
+
+节点位置存工作流目录的 `layout.json`（[布局模块](../src/flow/layout.rs)），持定义锁按条目合并写入；它不属于定义，不参与指纹、提案校验和运行快照。没有记录的节点按分层算法排列。
+
 ## 定义与调度
 
 [定义层](../src/flow/definition.rs) 发现 `<repo>/workflows/*/workflow.json`，也可以加载外部目录。[角色模块](../src/flow/role.rs) 发现 `<repo>/roles/<id>/`（含 `role.json`、`role.md` 及归档 `versions/<ver>/`）。节点可通过 `role: "<id>@<ver>"` 引用共享角色，并用 `bind` 映射抽象输入槽位、用 `knowledge` 映射本项目规范文档（未设置 `role` 的旧格式内嵌节点保持完全兼容）。运行开始时将角色引用解析并冻结为当次有效快照，沿用同一套调度器。`WorkflowView` 暴露定义、正文和推导边（每条 `Edge` 携带 `items` 标明实际交接的具名材料）。保存先完整校验，在同一父目录暂存，持锁发布。编辑器检验旧版本以避免覆盖并发修改，并禁止从单条工作流直接覆盖公共角色正文。
 
-[调度器](../src/flow.rs) 从 `reads` 推导拓扑顺序。`run.requirement` 是本次需求，`节点ID.产出名` 是上游材料。Agent 用 `deliver` 提交 `gives`，有写权限时另产出代码差异；Command 执行指定参数列表并记录日志；Human 节点分离产出 `constraints`（通过时生效的补充约束，写入并传给下游实现与验收）和 `comment`（普通备注或打回意见，打回时带回上游，不参与验收判定）。输入装配（[prompt.rs](../src/flow/prompt.rs)）和 `flow show` 均保留来源尝试（如 `approve#1`、`implement#2`）与 40 位内容指纹。失败时 `on_fail` 指定回到哪个节点、允许次数和要带回的材料。
+[调度器](../src/flow.rs) 从 `reads` 推导拓扑顺序。`run.requirement` 是本次需求，`节点ID.产出名` 是上游材料。Agent 用 `deliver` 提交 `gives`，声明了 `writes` 时另产出代码差异；Command 执行指定参数列表并记录日志；Human 节点分离产出 `constraints`（通过时生效的补充约束，写入并传给下游实现与验收）和 `comment`（普通备注或打回意见，打回时带回上游，不参与验收判定）。输入装配（[prompt.rs](../src/flow/prompt.rs)）和 `flow show` 均保留来源尝试（如 `approve#1`、`implement#2`）与 40 位内容指纹。失败时 `on_fail` 指定回到哪个节点、允许次数和要带回的材料。
 
 [自举流程](../workflows/weft-dev/workflow.json) 的主路径如下。
 

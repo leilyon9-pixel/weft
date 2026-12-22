@@ -3235,6 +3235,126 @@ fn role_library_crud_free_node_creation_and_free_edge_editing() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn node_positions_live_beside_the_definition_and_follow_the_node() -> Result<()> {
+    let human = |id: &str| json!({"id":id,"title":"确认","kind":"human"});
+    let mut nodes = vec![
+        human("plan"),
+        json!({"id":"check","title":"检查","kind":"command","run":["version"],"reads":["plan.comment"],"on_fail":{"goto":"plan","max":1}}),
+    ];
+    let others: Vec<_> = (0..8).map(|i| format!("extra{i}")).collect();
+    nodes.extend(others.iter().map(|id| human(id)));
+    let lab = Lab::new(json!(nodes))?;
+    write(
+        &lab.path("agy.mjs"),
+        r#"
+        const args=process.argv.slice(2);
+        if(args[0]==="--version") console.log("1.5.32");
+        else if(args[0]==="login") console.log("Signed in as fake (Google OAuth).");
+        else {
+            const proposal=JSON.stringify({summary:"改正文",body:"新的说明"});
+            const reply={action:"propose_node",text:"",proposal_json:proposal};
+            console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:reply}}));
+        }
+    "#,
+    )?;
+    let proposal = lab.project_flow(
+        &[
+            "chat",
+            "workflow",
+            "plan",
+            "--model",
+            "google/gemini-offline",
+            "--message",
+            "改一下说明",
+        ],
+        0,
+    )?;
+    let manifest = lab.path("workflow/workflow.json");
+    let before = fs::read(&manifest)?;
+    let plain = lab.invoke(&["view", "workflow"], 0)?;
+    assert!(plain.get("layout").is_none());
+
+    // Separate processes moving different nodes at once lose nothing.
+    let movers: Vec<_> = others
+        .iter()
+        .map(|id| {
+            lab.command(&["node", "move", "workflow", id, "7", "-9"])
+                .stdout(Stdio::null())
+                .spawn()
+        })
+        .collect::<std::io::Result<_>>()?;
+    for mut mover in movers {
+        assert!(mover.wait()?.success());
+    }
+    lab.invoke(&["node", "move", "workflow", "plan", "10", "-20"], 0)?;
+    lab.invoke(&["node", "move", "workflow", "missing", "1", "1"], 1)?;
+    lab.invoke(&["node", "move", "workflow", "plan", "1.5", "1"], 1)?;
+    let far = lab.invoke(&["node", "move", "workflow", "plan", "2000000000", "1"], 1)?;
+    assert!(far["error"].as_str().unwrap().contains("以内"));
+    assert_eq!(fs::read(&manifest)?, before);
+    let view = lab.invoke(&["view", "workflow"], 0)?;
+    assert_eq!(view["layout"].as_object().unwrap().len(), 9);
+    assert_eq!(view["layout"]["plan"], json!([10, -20]));
+    assert_eq!(view["layout"]["extra7"], json!([7, -9]));
+    write(&lab.path("view.json"), &view.to_string())?;
+    lab.invoke(&["save", "view.json", "--dir", "workflow"], 0)?;
+    assert_eq!(lab.invoke(&["view", "workflow"], 0)?, view);
+
+    // The proposal made before the moves is still current.
+    lab.project_flow(&["apply", &proposal["id"].to_string(), "workflow"], 0)?;
+
+    lab.start(3)?;
+    assert!(lab.path("home/runs/1/workflow/workflow.json").is_file());
+    assert!(!lab.path("home/runs/1/workflow/layout.json").exists());
+
+    let talk = |extra: &[&str]| {
+        let mut args = vec!["conversation", "new", "workflow", "plan"];
+        args.extend(extra);
+        lab.project_flow(&args, 0)
+    };
+    let in_run = talk(&["--run", "1"])?;
+    // Spelled differently from the folder the rename names.
+    let renamed = lab.invoke(&["node", "rename", "./workflow/", "plan", "design"], 0)?;
+    assert_eq!(renamed["workflow"]["nodes"][0]["id"], "design");
+    assert_eq!(renamed["workflow"]["nodes"][1]["reads"], json!(["design.comment"]));
+    assert_eq!(renamed["workflow"]["nodes"][1]["on_fail"]["goto"], "design");
+    assert!(!lab.path("workflow/nodes/plan.md").exists());
+    assert_eq!(
+        fs::read_to_string(lab.path("workflow/nodes/design.md"))?,
+        "新的说明"
+    );
+    let conversations = lab.project_flow(&["conversations"], 0)?;
+    for c in conversations["conversations"].as_array().context("对话")? {
+        let expected = if c["id"] == in_run["id"] { "plan" } else { "design" };
+        assert_eq!(c["node_id"], expected, "{c}");
+    }
+
+    lab.invoke(&["node", "copy", "workflow", "design", "second"], 0)?;
+    lab.invoke(&["node", "rename", "workflow", "design", "second"], 1)?;
+    let layout = lab.invoke(&["view", "workflow"], 0)?["layout"].clone();
+    assert!(layout.get("plan").is_none());
+    assert_eq!(layout["design"], json!([10, -20]));
+    assert_eq!(layout["second"], json!([34, 4]));
+    let removed = lab.invoke(&["node", "remove", "workflow", "second"], 0)?;
+    assert_eq!(removed["cleared_back_edges"], json!([]));
+    // A body file the user put there is not taken over.
+    write(&lab.path("workflow/nodes/mine.md"), "别动")?;
+    let taken = lab.invoke(&["node", "copy", "workflow", "design", "mine"], 1)?;
+    assert!(taken["error"].as_str().unwrap().contains("mine.md"));
+    lab.invoke(&["node", "rename", "workflow", "design", "mine"], 1)?;
+    lab.invoke(&["node", "add", "workflow", "mine", "--kind", "human"], 1)?;
+    assert_eq!(fs::read_to_string(lab.path("workflow/nodes/mine.md"))?, "别动");
+    assert!(!lab.path("workflow/nodes/second.md").exists());
+    let layout = lab.invoke(&["view", "workflow"], 0)?["layout"].clone();
+    assert!(layout.get("second").is_none());
+
+    lab.invoke(&["layout", "clear", "workflow"], 0)?;
+    assert!(!lab.path("workflow/layout.json").exists());
+    assert!(lab.invoke(&["view", "workflow"], 0)?.get("layout").is_none());
+    Ok(())
+}
+
 /// Every variable that must never reach an official CLI or a workflow command.
 const REROUTING: &str = "
     CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_MANTLE

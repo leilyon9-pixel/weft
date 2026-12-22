@@ -49,11 +49,16 @@ const HELP: &str = "Weft 命令行
                                  查看、自由新建、编辑保存或发布共享节点新版本
   flow node add|remove|detach-role|connect|disconnect|on-fail ...
                                  在工作流中自由增删节点、拆为本地副本与自由编辑连线
+  flow node rename|copy WORKFLOW ID NEW_ID
+                                 改节点 ID（引用、位置和节点对话跟随）或复制节点
+  flow node move WORKFLOW ID X Y
+                                 设置节点在画布上的位置，存 layout.json，不改定义
+  flow layout clear WORKFLOW       清除节点位置，恢复自动排列
   flow extract-role WORKFLOW NODE --as ROLE_ID [--version VER]
                                  从已有节点提取共享角色定义到 roles/<ROLE_ID>/
   flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER]
                                  修改节点正文、订阅模型、推理强度或服务档
-  flow view WORKFLOW               导出定义、正文与推导边
+  flow view WORKFLOW               导出定义、正文与推导边；移动过的节点带位置 layout
   flow preview WORKFLOW NODE [--run RUN] [--product PATH]
                                  预览实际送入模型的三层上下文（不调用模型）
   flow export-case RUN NODE [--attempt N] --out DIR

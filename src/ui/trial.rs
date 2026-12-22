@@ -478,35 +478,30 @@ impl App {
             && let Some(dir) = self.work.dir.clone()
         {
             let r = self
-                .load_workflow(dir.clone(), None)
+                .load_workflow(dir, None)
                 .and_then(|_| self.choose_node(&node_id, false));
             if r.is_ok() {
                 self.layout.show(panel::PanelTab::Workflow);
                 self.page = panel::Detail::Definition;
                 self.trial.open = false;
-                if let Some(view) = &self.work.view
-                    && let Ok(node) = view.workflow.node(&node_id)
-                {
-                    let orig_body = view.bodies.get(&node_id).cloned().unwrap_or_default();
-                    let (orig_model, orig_effort) = view
-                        .workflow
-                        .agent(node)
-                        .map(|a| (a.model.clone(), a.effort.clone()))
-                        .unwrap_or_default();
-                    self.work.edits.insert(
-                        (dir, node_id.clone()),
-                        inspector::Draft::from_trial(
-                            node.title.clone(),
-                            orig_body,
-                            new_body,
-                            orig_model,
-                            new_model,
-                            orig_effort,
-                            new_effort,
-                            node.writes,
-                        ),
-                    );
-                    self.status = format!("已将试跑改动带入节点 {node_id} 草稿，请核对后保存");
+                let current = self.work.view.as_ref().and_then(|view| {
+                    let node = view.workflow.node(&node_id).ok()?;
+                    let agent = view.workflow.agent(node).ok()?;
+                    Some((
+                        view.bodies.get(&node_id)?.clone(),
+                        agent.model.clone(),
+                        agent.effort.clone(),
+                    ))
+                });
+                if let Some((body, model, effort)) = current {
+                    let edit = weft::flow::NodeEdit {
+                        body: (new_body != body).then_some(new_body),
+                        model: (new_model != model).then_some(new_model),
+                        effort: (new_effort != effort).then_some(new_effort),
+                        ..Default::default()
+                    };
+                    let label = format!("已将试跑改动带入节点 {node_id}");
+                    self.change(&label, |w| w.edit_node_full(&node_id, edit));
                 }
             } else {
                 self.report(r);
