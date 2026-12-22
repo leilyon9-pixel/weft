@@ -359,40 +359,6 @@ pub(super) fn code_block(ui: &mut Ui, id: impl std::hash::Hash, text: &str) {
     }
 }
 
-/// Readable prose with an expandable preview, keeping logs in code_block.
-pub(super) fn prose_block(ui: &mut Ui, id: impl std::hash::Hash, text: &str) {
-    let lines: Vec<_> = text.trim_end().lines().collect();
-    let long = lines.len() > 10 || text.chars().count() > 700;
-    let id = ui.id().with(("prose", id));
-    let expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let shown = if long && !expanded {
-        lines
-            .iter()
-            .take(10)
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n")
-            .chars()
-            .take(700)
-            .collect::<String>()
-            + "…"
-    } else {
-        text.trim_end().to_owned()
-    };
-    ui.add(egui::Label::new(shown).wrap().selectable(true));
-    if long
-        && ui
-            .link(if expanded {
-                "收起内容"
-            } else {
-                "展开完整内容"
-            })
-            .clicked()
-    {
-        ui.data_mut(|d| d.insert_temp(id, !expanded));
-    }
-}
-
 /// The first line of `text`, cut to `max` characters with an ellipsis.
 pub(super) fn short(text: &str, max: usize) -> String {
     let first = first_line(text);

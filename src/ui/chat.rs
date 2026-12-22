@@ -1,16 +1,27 @@
 use super::*;
 use anyhow::{Context, ensure};
 use background::{Action, Job};
+use composer::Ask;
 use egui::Ui;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use weft::{
     effort,
-    flow::{self, Agent, Apply, Conversation, NodeSubject, SavedMessage, Scope, Speaker},
+    flow::{self, Activity, Agent, Apply, Conversation, NodeSubject, SavedMessage, Scope, Speaker},
 };
 
 /// What a conversation without a title is called.
 const UNNAMED: &str = "新对话";
+
+struct Pending {
+    job: Job,
+    /// What was asked, to put back if the reply fails.
+    text: String,
+    /// What to call the conversation until it has a title.
+    name: String,
+    /// The user asked for it to stop.
+    stopping: bool,
+}
 
 /// The conversation on show.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,9 +60,8 @@ pub(super) struct Panel {
     effort: String,
     /// The model and level as this conversation opened, before any pick.
     shown: (String, String),
-    /// Replies being written, by conversation: the job, what was asked and
-    /// what to call the conversation if it fails.
-    pending: HashMap<i64, (Job, String, String)>,
+    /// Replies being written here, by conversation.
+    pending: HashMap<i64, Pending>,
     /// The proposal for a new workflow last brought up on the canvas.
     offered: Option<i64>,
     /// A stored conversation has just been switched to and not yet read, so
@@ -63,22 +73,28 @@ pub(super) struct Panel {
 }
 
 impl Panel {
-    pub fn poll(&mut self, ctx: &egui::Context) -> Result<()> {
+    pub fn poll(&mut self, ctx: &egui::Context, db: Option<&flow::Flow>) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
         ctx.request_repaint_after(weft::view_control::POLL_INTERVAL);
+        // Asked again until the process writing has taken the conversation.
+        for (&id, _) in self.pending.iter().filter(|(_, p)| p.stopping) {
+            if let Some(db) = db {
+                db.request_stop(id)?;
+            }
+        }
         let done: Vec<_> = self
             .pending
             .iter_mut()
-            .filter_map(|(&id, (job, _, _))| match job.finished() {
+            .filter_map(|(&id, Pending { job, .. })| match job.finished() {
                 Ok(false) => None,
                 result => Some((id, result)),
             })
             .collect();
         let mut failed = Ok(());
         for (id, result) in done {
-            let Some((_, text, name)) = self.pending.remove(&id) else {
+            let Some(Pending { text, name, .. }) = self.pending.remove(&id) else {
                 continue;
             };
             self.version = None;
@@ -101,7 +117,7 @@ impl Panel {
     /// What a stored conversation is called.
     pub(super) fn name_of(&self, id: i64, title: &str) -> String {
         match (title, self.pending.get(&id)) {
-            ("", Some((_, _, name))) => name.clone(),
+            ("", Some(pending)) => pending.name.clone(),
             ("", None) => UNNAMED.into(),
             _ => title.into(),
         }
@@ -539,7 +555,7 @@ impl App {
             Current::Draft(_) => None,
         };
         let mut action = None;
-        let mut send = false;
+        let mut ask = None;
         let (mut locate, mut leave) = (false, false);
         let can_replay = self.work.run_id.is_some() && self.job.is_none() && !self.work.busy();
         let previewing = self.work.preview;
@@ -568,10 +584,19 @@ impl App {
                     if self.chat.messages.is_empty() {
                         ui.weak(hint);
                     }
-                    for m in &self.chat.messages {
+                    for (i, m) in self.chat.messages.iter().enumerate() {
                         ui.add_space(10.);
                         match m.message.role {
-                            Speaker::User => user_block(ui, ("message", m.id), &m.message.content),
+                            Speaker::User => {
+                                user_block(ui, &m.message.content);
+                                let next = self.chat.messages.get(i + 1);
+                                turn(
+                                    ui,
+                                    m,
+                                    next.is_some_and(|n| n.message.role == Speaker::Assistant),
+                                    next.is_none() && !idle,
+                                );
+                            }
                             Speaker::Assistant => {
                                 prose_block(ui, ("message", m.id), &m.message.content)
                             }
@@ -595,13 +620,13 @@ impl App {
                     }
                     // What was asked here shows until the reply's process has
                     // stored it.
-                    if let Some((_, text, _)) = saved.and_then(|id| self.chat.pending.get(&id))
+                    if let Some(Pending { text, .. }) = saved.and_then(|id| self.chat.pending.get(&id))
                         && !self.chat.messages.last().is_some_and(|m| {
                             m.message.role == Speaker::User && m.message.content == *text
                         })
                     {
                         ui.add_space(10.);
-                        user_block(ui, "pending", text);
+                        user_block(ui, text);
                     }
                     if !idle {
                         ui.horizontal(|ui| {
@@ -620,7 +645,7 @@ impl App {
                 if let Some(about) = about {
                     (locate, leave) = subject_marker(ui, about);
                 }
-                send = editor.chat(ui, !idle, about, &mut |ui| {
+                ask = editor.chat(ui, !idle, about, &mut |ui| {
                     lists.inline_editor(ui, "auto", model, level);
                     !model.ends_with('/') && effort::levels("auto", model).contains(&level.as_str())
                 });
@@ -637,9 +662,12 @@ impl App {
         } else if leave {
             let result = self.leave_node_chat();
             self.report(result);
-        } else if send {
+        } else if ask == Some(Ask::Send) {
             let message = editor.text();
             let result = self.send_chat(scope, message);
+            self.report(result);
+        } else if ask == Some(Ask::Stop) {
+            let result = self.stop_reply();
             self.report(result);
         } else if let Some(action) = action {
             let result = match action {
@@ -688,12 +716,60 @@ impl App {
             Some(subject) => subject.title.clone(),
             None => short(first_line(&text), 20),
         };
-        self.chat.pending.insert(id, (job, text, name));
+        self.chat.pending.insert(
+            id,
+            Pending {
+                job,
+                text,
+                name,
+                stopping: false,
+            },
+        );
         if let Some(composer) = &mut self.chat.composer {
             composer.clear();
         }
         self.last_error = None;
         Ok(())
+    }
+
+    /// Stops the reply being written in the conversation on show.
+    fn stop_reply(&mut self) -> Result<()> {
+        let Some(Current::Saved(id)) = self.chat.current else {
+            return Ok(());
+        };
+        if let Some(pending) = self.chat.pending.get_mut(&id) {
+            pending.stopping = true;
+        }
+        self.db.as_ref().context("运行库不可用")?.request_stop(id)?;
+        Ok(())
+    }
+
+    /// Esc stops the reply too, unless something else is using the keyboard.
+    pub(super) fn stop_on_escape(&mut self, ctx: &egui::Context) {
+        let Some(Current::Saved(id)) = self.chat.current else {
+            return;
+        };
+        let editor = self.chat.composer.as_ref();
+        let elsewhere = ctx.wants_keyboard_input() && !editor.is_some_and(|c| c.typing(ctx));
+        let covered = self.detail.is_some()
+            || self.chat.renaming.is_some()
+            || self.chat.deleting.is_some()
+            || self.editors.role_draft.is_some()
+            || self.editors.new_workflow.is_some()
+            || self.editors.extract_role.is_some()
+            || self.trial.open
+            || ctx.memory(|m| m.any_popup_open());
+        if !self.chat.replying(id)
+            || editor.is_some_and(composer::Composer::composing)
+            || elsewhere
+            || covered
+            || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            || self.canvas.cancel_drag()
+        {
+            return;
+        }
+        let result = self.stop_reply();
+        self.report(result);
     }
 
     fn handle_proposal(&mut self, id: i64, mode: Apply) -> Result<()> {
@@ -761,16 +837,79 @@ fn subject_marker(ui: &mut Ui, title: &str) -> (bool, bool) {
     .inner
 }
 
-/// What the user said, set off from the replies.
-fn user_block(ui: &mut Ui, id: impl std::hash::Hash, text: &str) {
+/// What the user said, set off from the replies and shown as typed.
+fn user_block(ui: &mut Ui, text: &str) {
     egui::Frame::new()
         .fill(theme(ui.ctx()).chip)
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            prose_block(ui, id, text);
+            ui.add(egui::Label::new(text.trim_end()).wrap().selectable(true));
         });
+}
+
+/// What the model did about a question. It is listed while the reply is being
+/// written and if none came; once one has, it folds into a line.
+fn turn(ui: &mut Ui, asked: &SavedMessage, replied: bool, running: bool) {
+    let t = theme(ui.ctx());
+    let id = egui::Id::new(("turn", asked.id));
+    let mut listed = !replied;
+    if replied && !asked.process.is_empty() {
+        ui.add_space(6.);
+        listed = fold(ui, id, &flow::summary(&asked.process), t.fg2);
+    }
+    if listed {
+        for (i, activity) in asked.process.iter().enumerate() {
+            ui.add_space(4.);
+            match activity {
+                Activity::Note { text } => prose_block(ui, (asked.id, i), text),
+                Activity::Tool {
+                    label,
+                    detail,
+                    failed,
+                } => {
+                    let color = if *failed { t.fail } else { t.fg2 };
+                    if fold(ui, id.with(i), label, color) && !detail.is_empty() {
+                        code_block(ui, (asked.id, i), detail);
+                    }
+                }
+            }
+        }
+    }
+    if asked.stopped {
+        ui.add_space(4.);
+        ui.label(RichText::new("已停止").size(12.).color(t.fg3));
+    } else if !replied && !running {
+        ui.add_space(4.);
+        ui.label(RichText::new("没有收到回复").size(12.).color(t.fg3));
+    }
+}
+
+/// A line that opens and closes what is under it. Returns whether it is open.
+fn fold(ui: &mut Ui, id: egui::Id, text: &str, color: egui::Color32) -> bool {
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let caret = if open {
+        icon::CARET_DOWN
+    } else {
+        icon::CARET_RIGHT
+    };
+    let line = RichText::new(format!("{caret}  {text}"))
+        .size(12.)
+        .color(color);
+    let label = egui::Label::new(line)
+        .truncate()
+        .selectable(false)
+        .sense(egui::Sense::click());
+    if ui
+        .add(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    open
 }
 
 enum Choice {
@@ -1048,6 +1187,78 @@ mod tests {
         assert_eq!(app.chat.current, before);
         assert!(!ui.shows("正在讨论节点"));
         assert_eq!(app.canvas.talking, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_turn_folds_once_replied_and_a_running_one_is_stopped_by_button_or_esc() -> Result<()> {
+        use super::super::probe::Probe;
+        use fs2::FileExt;
+        let root = tempfile::tempdir()?;
+        sys::git(root.path(), &["init"])?;
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Some(root.path().into()),
+        );
+        let home = app._isolated.path().to_owned();
+        let scope = Scope::Architect {
+            project: app.project.clone().unwrap(),
+        };
+        let db = app.db.as_ref().unwrap();
+        let id = db.latest_or_create(&scope)?;
+        let say = |role, content: &str| {
+            db.append_message(
+                id,
+                &flow::Message {
+                    role,
+                    content: content.into(),
+                    proposal_json: None,
+                },
+            )
+        };
+        let events = rusqlite::Connection::open(home.join("flow.sqlite"))?;
+        let did = |message: i64, label: &str| {
+            events.execute(
+                "INSERT INTO turn_events(message,kind,payload) VALUES(?,'tool',?)",
+                rusqlite::params![
+                    message,
+                    json!({"id":label,"label":label,"detail":format!("{label} 的细节")}).to_string()
+                ],
+            )
+        };
+        let asked = say(Speaker::User, "第一个问题")?;
+        did(asked, "读取 甲.rs")?;
+        let reply: String = (1..=30).map(|i| format!("第 {i} 行\n\n")).collect();
+        say(Speaker::Assistant, &reply)?;
+        let asked = say(Speaker::User, "第二个问题")?;
+        did(asked, "运行 cargo test")?;
+        // Held as the process writing the reply holds it.
+        std::fs::create_dir_all(home.join("chats"))?;
+        let lock = std::fs::File::create(home.join("chats").join(format!("{id}.lock")))?;
+        lock.lock_exclusive()?;
+        app.open_chat(Current::Saved(id))?;
+        let mut ui = Probe::new(&ctx);
+        ui.size = vec2(1180., 2400.);
+        ui.settle(&mut app);
+        for part in ["用了 1 次工具", "第 30 行", "运行 cargo test", "正在回复", "停止"] {
+            assert!(ui.shows(part), "缺少 {part} {:?}", ui.labels());
+        }
+        assert!(!ui.shows("读取 甲.rs") && !ui.shows("展开"), "{:?}", ui.labels());
+
+        let at = ui.find(|text, _| text.contains("用了 1 次工具"));
+        ui.click(&mut app, at);
+        let at = ui.find(|text, _| text.contains("读取 甲.rs"));
+        ui.click(&mut app, at);
+        assert!(ui.shows("读取 甲.rs 的细节"), "{:?}", ui.labels());
+
+        let asked_to_stop = home.join("chats").join(format!("{id}.stop"));
+        let at = ui.find(|text, _| text.ends_with("停止"));
+        ui.click(&mut app, at);
+        assert!(asked_to_stop.exists());
+        std::fs::remove_file(&asked_to_stop)?;
+        ui.key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(asked_to_stop.exists());
         Ok(())
     }
 }

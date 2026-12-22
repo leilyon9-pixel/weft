@@ -31,6 +31,8 @@ mod conversation;
 pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
 mod definition;
 pub mod layout;
+mod process;
+pub use process::{Activity, summary};
 mod prompt;
 mod role;
 mod store;

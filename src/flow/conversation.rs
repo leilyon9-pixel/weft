@@ -4,7 +4,10 @@
 //! The schema only ever grows, so an older Weft still reads and writes the same
 //! file. What it writes has no conversation and is adopted on the next open.
 
-use super::store::{Store, acquire, decode, text_enum};
+use super::{
+    process::{self, Activity},
+    store::{Store, acquire, decode, text_enum},
+};
 use crate::view_control::lock_is_held;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
@@ -14,8 +17,14 @@ use rusqlite::{
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::Duration,
 };
 
@@ -156,6 +165,12 @@ pub struct SavedMessage {
     #[serde(flatten)]
     pub message: Message,
     pub created: String,
+    /// On what the user said: what the model did about it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub process: Vec<Activity>,
+    /// The user stopped the reply to this.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 const SCHEMA: &str = "
@@ -172,7 +187,14 @@ CREATE TABLE IF NOT EXISTS conversations(
   created TEXT NOT NULL DEFAULT (datetime('now','localtime')),
   updated TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now','localtime')),
   deleted TEXT);
+CREATE TABLE IF NOT EXISTS turn_events(
+  id INTEGER PRIMARY KEY, message INTEGER NOT NULL REFERENCES messages(id),
+  kind TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS turn_event_message ON turn_events(message,id);
 ";
+
+/// The event of a turn that the user stopped.
+pub(super) const STOPPED: &str = "stopped";
 
 /// Matches the five scope columns, bound in the order of `Key::params`.
 const SAME_SCOPE: &str =
@@ -466,7 +488,41 @@ impl Store {
         let path = self.turn_lock(id);
         fs::create_dir_all(path.parent().context("无对话锁目录")?)?;
         // Someone listing conversations holds it for a moment.
-        acquire(&path, Duration::from_millis(500), "这个对话正在回复")
+        let lock = acquire(&path, Duration::from_millis(500), "这个对话正在回复")?;
+        // A request left from an earlier reply is not one to stop this.
+        let _ = fs::remove_file(self.turn_stop(id));
+        Ok(lock)
+    }
+
+    /// Its presence asks the process writing the reply to stop.
+    fn turn_stop(&self, id: i64) -> PathBuf {
+        self.turn_lock(id).with_extension("stop")
+    }
+
+    /// Asks for the reply being written to stop, if one is.
+    pub fn request_turn_stop(&self, id: i64) -> Result<bool> {
+        let replying = lock_is_held(&self.turn_lock(id)).unwrap_or(false);
+        if replying {
+            fs::write(self.turn_stop(id), "")?;
+        }
+        Ok(replying)
+    }
+
+    /// Sets `cancel` once someone asks for the reply to stop. Ends by itself
+    /// when nothing else holds `cancel`.
+    pub fn watch_turn_stop(&self, id: i64, cancel: &Arc<AtomicBool>) {
+        let file = self.turn_stop(id);
+        let cancel = Arc::downgrade(cancel);
+        thread::spawn(move || {
+            while let Some(cancel) = cancel.upgrade() {
+                if file.exists() {
+                    cancel.store(true, Ordering::Relaxed);
+                    break;
+                }
+                drop(cancel);
+                thread::sleep(Duration::from_millis(150));
+            }
+        });
     }
 
     pub fn append_message(&self, conversation: i64, message: &Message) -> Result<i64> {
@@ -495,7 +551,22 @@ impl Store {
     }
 
     pub fn messages(&self, conversation: i64) -> Result<Vec<SavedMessage>> {
-        self.query(
+        let mut events: HashMap<i64, Vec<(String, Value)>> = HashMap::new();
+        for (message, kind, payload) in self.query(
+            "SELECT e.message, e.kind, e.payload FROM turn_events e
+             JOIN messages m ON m.id=e.message WHERE m.conversation=? ORDER BY e.id",
+            [conversation],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    decode::<Value>(r.get(2)?)?,
+                ))
+            },
+        )? {
+            events.entry(message).or_default().push((kind, payload));
+        }
+        let mut messages = self.query(
             "SELECT * FROM messages WHERE conversation=? ORDER BY id",
             [conversation],
             |r| {
@@ -510,32 +581,94 @@ impl Store {
                             .map(decode)
                             .transpose()?,
                     },
+                    process: Vec::new(),
+                    stopped: false,
                 })
             },
-        )
+        )?;
+        for i in 0..messages.len() {
+            let replied = messages
+                .get(i + 1)
+                .is_some_and(|next| next.message.role == Speaker::Assistant);
+            if let Some(events) = events.get(&messages[i].id) {
+                messages[i].stopped = events.iter().any(|(kind, _)| kind == STOPPED);
+                messages[i].process = process::activities(events, replied);
+            }
+        }
+        Ok(messages)
     }
 
-    /// Saves a question, its answer and the choice it was answered with.
+    /// Adds to what a turn did about `message`. Text that continues the last
+    /// text joins it, so a streamed sentence stays one row.
+    pub fn turn_event(&self, message: i64, kind: &str, payload: &Value) -> Result<()> {
+        if kind == "text" {
+            let joined = self.db.execute(
+                "UPDATE turn_events
+                 SET payload=json_set(payload,'$.delta',json_extract(payload,'$.delta') || ?2)
+                 WHERE id=(SELECT max(id) FROM turn_events WHERE message=?1) AND kind='text'",
+                params![message, payload["delta"].as_str().unwrap_or_default()],
+            )?;
+            if joined == 1 {
+                return Ok(());
+            }
+        }
+        self.db.execute(
+            "INSERT INTO turn_events(message,kind,payload) VALUES(?,?,?)",
+            params![message, kind, payload.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Takes back a question whose reply failed.
+    pub fn retract(&self, message: i64) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM turn_events WHERE message=?", [message])?;
+        tx.execute("DELETE FROM messages WHERE id=?", [message])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn save_choice(
+        &self,
+        conversation: i64,
+        (model, effort, service_tier): (&str, &str, &str),
+    ) -> Result<()> {
+        self.db.execute(
+            "UPDATE conversations SET model=?, effort=?, service_tier=? WHERE id=?",
+            params![model, effort, service_tier, conversation],
+        )?;
+        Ok(())
+    }
+
+    /// Marks the reply to `message` as stopped, keeping the choice it was
+    /// asked with.
+    pub fn save_stopped(
+        &self,
+        conversation: i64,
+        message: i64,
+        choice: (&str, &str, &str),
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        self.turn_event(message, STOPPED, &Value::Null)?;
+        self.save_choice(conversation, choice)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Saves the answer to the message `asked` and the choice it was answered
+    /// with.
     pub fn save_turn(
         &self,
         conversation: i64,
-        user: &str,
+        asked: i64,
         assistant: &Message,
-        previous: Option<i64>,
-        (model, effort, service_tier): (&str, &str, &str),
+        choice: (&str, &str, &str),
     ) -> Result<i64> {
-        let tx = self.db.unchecked_transaction()?;
-        self.append_message(
-            conversation,
-            &Message {
-                role: Speaker::User,
-                content: user.into(),
-                proposal_json: None,
-            },
-        )?;
+        // Immediate: it reads before it writes, while others may be writing.
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let rows = self.messages(conversation)?;
         ensure!(
-            rows.iter().rev().nth(1).map(|m| m.id) == previous,
+            rows.last().map(|m| m.id) == Some(asked),
             "会话已更新，请重新发送"
         );
         if assistant.proposal_json.is_some() {
@@ -552,10 +685,7 @@ impl Store {
         if assistant.proposal_json.is_some() {
             tx.execute("INSERT INTO chat_proposals(message) VALUES(?)", [id])?;
         }
-        tx.execute(
-            "UPDATE conversations SET model=?, effort=?, service_tier=? WHERE id=?",
-            params![model, effort, service_tier, conversation],
-        )?;
+        self.save_choice(conversation, choice)?;
         tx.commit()?;
         Ok(id)
     }
