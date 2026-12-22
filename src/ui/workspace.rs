@@ -20,7 +20,11 @@ pub(super) struct Workspace {
     pub constraints: std::collections::HashMap<i64, String>,
     /// The editing of each definition opened, by directory.
     pub sessions: std::collections::HashMap<PathBuf, edit::Session>,
-    pub typing: Option<edit::Typing>,
+    pub typing: Option<form::Typing>,
+    /// The text last refused: its node, box and why.
+    pub rejected: Option<(String, form::Field, String)>,
+    /// The setting the form is to scroll to.
+    pub reveal: Option<weft::flow::Part>,
     /// A model half chosen: the node and its provider, waiting for the model.
     pub picking: Option<(String, String)>,
     /// The title field takes the keyboard when next drawn.
@@ -86,6 +90,7 @@ impl App {
     }
 
     pub(super) fn load_workflow(&mut self, dir: PathBuf, run: Option<i64>) -> Result<()> {
+        self.settle_typing();
         let workflow = match run {
             Some(id) => self.db.as_ref().context("运行库不可用")?.workflow(id)?,
             None => Workflow::load(&dir)?,
@@ -292,6 +297,13 @@ impl App {
         }
         ensure!(self.job.is_none(), "已有后台任务正在执行");
         let start = matches!(action, Action::Start(..));
+        // A run reads the definition from disk, typed text included.
+        self.settle_typing();
+        ensure!(
+            !start || self.session().is_none_or(|s| !s.pending()),
+            "工作流有未保存的改动，补齐或放弃后才能运行"
+        );
+        let project = self.project.as_deref().context("请先打开工程")?;
         self.job = Some(Job::launch(project, action)?);
         if start {
             self.work.starting = Some(self.work.runs.first().map_or(0, |r| r.id));

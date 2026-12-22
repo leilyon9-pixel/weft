@@ -6,6 +6,7 @@ mod chrome;
 mod composer;
 mod design;
 mod edit;
+mod form;
 mod inspector;
 mod models;
 mod panel;

@@ -23,15 +23,21 @@ impl Probe {
         }
     }
 
+    fn input(&self, events: Vec<Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
+            ..Default::default()
+        }
+    }
+
     fn run(&mut self, app: &mut App, events: Vec<Event>) {
-        let out = self.ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
-                events,
-                ..Default::default()
-            },
-            |ctx| app.update(ctx, &mut self.frame),
-        );
+        let input = self.input(events);
+        self.frame(app, input);
+    }
+
+    fn frame(&mut self, app: &mut App, input: egui::RawInput) {
+        let out = self.ctx.run(input, |ctx| app.update(ctx, &mut self.frame));
         self.texts = out
             .shapes
             .into_iter()
@@ -43,6 +49,18 @@ impl Probe {
                 _ => None,
             })
             .collect();
+    }
+
+    /// Asks the window to close.
+    pub(super) fn close(&mut self, app: &mut App) {
+        let mut input = self.input(Vec::new());
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        self.frame(app, input);
     }
 
     /// Frames enough for a change to reach the screen.

@@ -43,11 +43,13 @@ use definition::{CHANGES, COMMENT, CONSTRAINTS, LOG, REQUIREMENT, fill, split_re
 use store::{Finish, NewStep, Store};
 
 pub use definition::{
-    Agent, Edge, Give, Issue, Kind, Link, Node, NodeEdit, OnFail, Removal, Workflow, WorkflowEntry,
+    Agent, Edge, Give, Issue, Kind, Link, Node, NodeEdit, OnFail, Part, Removal, Workflow, WorkflowEntry,
     WorkflowView, discover,
 };
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
-pub use role::{Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node};
+pub use role::{
+    Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node, find_roles_dir,
+};
 pub use store::{Input, Output, Run, RunStatus, Step, StepEvent, StepStatus, Trigger, Wait};
 pub use trial::{Case, TrialOptions, TrialReport, run_trial};
 

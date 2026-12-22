@@ -648,8 +648,8 @@ pub(super) fn kind_name(kind: weft::flow::Kind) -> &'static str {
     use weft::flow::Kind;
     match kind {
         Kind::Agent => "Agent",
-        Kind::Command => "Command",
-        Kind::Human => "Human",
+        Kind::Command => "命令",
+        Kind::Human => "人工确认",
     }
 }
 

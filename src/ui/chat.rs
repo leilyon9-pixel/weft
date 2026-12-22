@@ -120,6 +120,31 @@ impl Panel {
         self.pending.contains_key(&id) || self.listed.iter().any(|c| c.id == id && c.busy)
     }
 
+    /// Keeps the conversation on show on a node of `dir` whose ID changed.
+    pub(super) fn follow_rename(&mut self, dir: &Path, old: &str, new: &str) {
+        let absolute = |path: &Path| std::path::absolute(path).ok();
+        let follow = |scope: &mut Scope| {
+            if let Scope::Node {
+                workflow,
+                run_id: None,
+                node_id,
+                ..
+            } = scope
+                && node_id == old
+                && absolute(workflow) == absolute(dir)
+            {
+                *node_id = new.into();
+            }
+        };
+        let drafts = self.drafts.iter_mut().map(|(current, _)| current);
+        for current in self.current.iter_mut().chain(drafts) {
+            if let Current::Draft(scope) = current {
+                follow(scope);
+            }
+        }
+        self.scope.iter_mut().for_each(follow);
+    }
+
     fn select(&mut self, current: Current, scope: Scope, choice: (String, String)) {
         let previous = self.current.take();
         if let (Some(previous), Some(c)) = (&previous, self.composer.take())
@@ -217,6 +242,13 @@ impl App {
                 .is_some_and(|dir| absolute(dir) == absolute(workflow))
     }
 
+    /// What the canvas calls a node, which may be renamed and not yet saved.
+    fn on_canvas(&self, node_id: &str, run_id: Option<i64>) -> String {
+        self.session()
+            .filter(|_| run_id.is_none())
+            .map_or_else(|| node_id.into(), |s| s.shown_id(node_id))
+    }
+
     /// The node on the canvas that the conversation is about.
     pub(super) fn talking_node(&self) -> Option<String> {
         match &self.chat.scope {
@@ -228,7 +260,7 @@ impl App {
             }) if self.project.as_deref() == Some(project.as_path())
                 && self.shows_workflow(workflow, *run_id) =>
             {
-                Some(node_id.clone())
+                Some(self.on_canvas(node_id, *run_id))
             }
             _ => None,
         }
@@ -252,7 +284,8 @@ impl App {
                 None => self.load_workflow(workflow, None)?,
             }
         }
-        self.choose_node(&node_id, true)
+        let shown = self.on_canvas(&node_id, run_id);
+        self.choose_node(&shown, true)
     }
 
     /// Returns to the conversation a node conversation was opened from, or

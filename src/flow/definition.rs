@@ -167,6 +167,21 @@ impl Node {
         }
     }
 
+    fn ensure_free_output(&self, name: &str) -> Result<()> {
+        ensure!(valid_id(name) && name != CHANGES, "产出不能叫 {name}");
+        ensure!(
+            !self.outputs().contains(&name),
+            "节点 {} 已有产出 {name}",
+            self.id
+        );
+        Ok(())
+    }
+
+    /// Whether this node names its own model.
+    pub fn has_agent(&self) -> bool {
+        self.agent.is_some()
+    }
+
     /// Names of everything this node hands over, including built-in outputs.
     fn outputs(&self) -> Vec<&str> {
         let mut names: Vec<_> = self.gives.keys().map(String::as_str).collect();
@@ -243,12 +258,36 @@ pub enum Link {
     Return,
 }
 
+/// The setting something is wrong with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The node or workflow as a whole.
+    Node,
+    Body,
+    Model,
+    Reads,
+    Gives,
+    Pass,
+    /// The commands a node runs or may run.
+    Commands,
+    /// The definition of one command.
+    Command(String),
+    Timeout,
+    Return,
+    /// An input slot of the shared role.
+    Bind(String),
+    /// A knowledge slot of the shared role.
+    Knowledge(String),
+}
+
 /// Something that keeps a definition from being saved.
 #[derive(Clone, Debug)]
 pub struct Issue {
     /// The node it is about, if it is about one.
     pub node: Option<String>,
     pub message: String,
+    /// Which of the node's settings it is about.
+    pub part: Part,
     /// The graph itself would be broken, so an edit causing this is refused.
     /// Anything else is something not filled in yet.
     pub structural: bool,
@@ -677,6 +716,11 @@ impl Workflow {
             && serde_json::to_vec(self).ok() == serde_json::to_vec(other).ok()
     }
 
+    /// Whether nodes may leave their model to the workflow.
+    pub fn has_default_agent(&self) -> bool {
+        self.agent.is_some()
+    }
+
     /// What each node with a return edge depends on, itself included.
     fn returns_within(&self) -> BTreeMap<String, BTreeSet<String>> {
         self.nodes
@@ -821,8 +865,7 @@ impl Workflow {
         if old == new {
             return Ok(());
         }
-        ensure!(valid_id(new) && new != CHANGES, "产出不能叫 {new}");
-        ensure!(!node.outputs().contains(&new), "节点 {id} 已有产出 {new}");
+        node.ensure_free_output(new)?;
         if let Some(give) = node.gives.remove(old) {
             node.gives.insert(new.into(), give);
         }
@@ -831,6 +874,15 @@ impl Workflow {
         }
         let (from, to) = (format!("{id}.{old}"), format!("{id}.{new}"));
         self.rewrite_refs(|name| (name == from).then(|| to.clone()))?;
+        self.ensure_sound()
+    }
+
+    /// Gives a node one more text output, still to be described.
+    pub fn add_output(&mut self, id: &str, name: &str) -> Result<()> {
+        let node = self.node_mut(id)?;
+        ensure!(node.role.is_none(), "节点 {id} 的产出来自共享角色，不能增加");
+        node.ensure_free_output(name)?;
+        node.gives.insert(name.into(), Give::Text(String::new()));
         self.ensure_sound()
     }
 
@@ -1293,10 +1345,11 @@ impl Workflow {
             let Some(spec) = &node.role else {
                 continue;
             };
-            let mut report = |message: String| {
+            let mut report = |part: Part, message: String| {
                 found.push(Issue {
                     node: Some(node.id.clone()),
                     message,
+                    part,
                     structural: false,
                 });
             };
@@ -1305,13 +1358,13 @@ impl Workflow {
             }) {
                 Ok(role) => role,
                 Err(e) => {
-                    report(format!("{e:#}"));
+                    report(Part::Node, format!("{e:#}"));
                     continue;
                 }
             };
             for (slot, def) in &role.inputs {
                 if def.required && !node.bind.contains_key(slot) {
-                    report(format!(
+                    report(Part::Bind(slot.clone()), format!(
                         "节点 {} 引用角色 {spec} 缺少必填输入绑定：{slot}（{}）",
                         node.id, def.about
                     ));
@@ -1319,7 +1372,7 @@ impl Workflow {
             }
             for slot in node.bind.keys() {
                 if !role.inputs.contains_key(slot) {
-                    report(format!(
+                    report(Part::Bind(slot.clone()), format!(
                         "节点 {} 绑定了角色 {spec} 未声明的输入槽位：{slot}",
                         node.id
                     ));
@@ -1327,7 +1380,7 @@ impl Workflow {
             }
             for (slot, def) in &role.knowledge {
                 if def.required && !node.knowledge.contains_key(slot) {
-                    report(format!(
+                    report(Part::Knowledge(slot.clone()), format!(
                         "节点 {} 引用角色 {spec} 缺少必填知识绑定：{slot}（{}）",
                         node.id, def.about
                     ));
@@ -1335,7 +1388,7 @@ impl Workflow {
             }
             for slot in node.knowledge.keys() {
                 if !role.knowledge.contains_key(slot) {
-                    report(format!(
+                    report(Part::Knowledge(slot.clone()), format!(
                         "节点 {} 绑定了角色 {spec} 未声明的知识槽位：{slot}",
                         node.id
                     ));
@@ -1529,7 +1582,7 @@ impl Workflow {
     }
 
     /// The node and everything it depends on.
-    fn upstream<'a>(&'a self, node: &'a Node) -> BTreeSet<&'a str> {
+    pub fn upstream<'a>(&'a self, node: &'a Node) -> BTreeSet<&'a str> {
         let mut found = BTreeSet::from([node.id.as_str()]);
         let mut pending = vec![node];
         while let Some(next) = pending.pop() {
@@ -1579,51 +1632,54 @@ impl Workflow {
     /// The problems of the definition alone, and apart from them the dependency
     /// cycle if it has one.
     fn problems(&self) -> (Vec<Issue>, Option<Issue>) {
-        let issue = |node: Option<&Node>, structural, message| Issue {
+        let issue = |node: Option<&Node>, part, structural, message| Issue {
             node: node.map(|n| n.id.clone()),
             message,
+            part,
             structural,
         };
         let mut found = Vec::new();
         if self.format != 1 {
             let message = format!("不支持格式版本 {}", self.format);
-            found.push(issue(None, false, message));
+            found.push(issue(None, Part::Node, false, message));
         }
         if self.name.trim().is_empty() {
-            found.push(issue(None, false, "工作流名称不能为空".into()));
+            found.push(issue(None, Part::Node, false, "工作流名称不能为空".into()));
         }
         if self.nodes.is_empty() {
-            found.push(issue(None, true, "没有节点".into()));
+            found.push(issue(None, Part::Node, true, "没有节点".into()));
         }
         for (name, argv) in &self.commands {
             if argv.is_empty() {
-                found.push(issue(None, false, format!("命令 {name} 为空")));
+                found.push(issue(None, Part::Command(name.clone()), false, format!("命令 {name} 为空")));
             }
         }
         for (name, value) in &self.env {
             if placeholders(value).any(|p| p != CACHE) {
                 let message = format!("环境变量 {name} 只能引用 {{cache}}");
-                found.push(issue(None, false, message));
+                found.push(issue(None, Part::Node, false, message));
             }
         }
         for r in &self.requires {
             if r.run.is_empty() {
                 let message = format!("前置条件“{}”没有检查命令", r.name);
-                found.push(issue(None, false, message));
+                found.push(issue(None, Part::Node, false, message));
             }
         }
         let mut seen = BTreeSet::new();
         for node in &self.nodes {
             if !seen.insert(node.id.to_ascii_lowercase()) {
                 let message = format!("节点 {} 重复", node.id);
-                found.push(issue(Some(node), true, message));
+                found.push(issue(Some(node), Part::Node, true, message));
             }
             let (mut broken, mut missing) = (Vec::new(), Vec::new());
-            self.node_problems(node, |text| broken.push(text), |text| missing.push(text));
+            self.node_problems(node, |part, text| broken.push((part, text)), |part, text| {
+                missing.push((part, text))
+            });
             for (structural, texts) in [(true, broken), (false, missing)] {
-                for text in texts {
+                for (part, text) in texts {
                     let message = format!("节点 {}：{text}", node.id);
-                    found.push(issue(Some(node), structural, message));
+                    found.push(issue(Some(node), part, structural, message));
                 }
             }
         }
@@ -1636,7 +1692,7 @@ impl Workflow {
             .collect();
         let cycle = (!looped.is_empty()).then(|| {
             let message = format!("这些节点互相依赖：{}", looped.join("、"));
-            issue(None, true, message)
+            issue(None, Part::Node, true, message)
         });
         (found, cycle)
     }
@@ -1645,23 +1701,23 @@ impl Workflow {
     fn node_problems(
         &self,
         node: &Node,
-        mut broken: impl FnMut(String),
-        mut report: impl FnMut(String),
+        mut broken: impl FnMut(Part, String),
+        mut report: impl FnMut(Part, String),
     ) {
         if !valid_id(&node.id) || node.id == "run" {
-            broken("名字只能用字母、数字、- 和 _，且不能叫 run".into());
+            broken(Part::Node, "名字只能用字母、数字、- 和 _，且不能叫 run".into());
         }
         if let Err(e) = self.instructions(node) {
-            report(format!("{e:#}"));
+            report(Part::Body, format!("{e:#}"));
         }
         for name in &node.reads {
             if !self.resolves(name) {
-                report(format!("读取的 {name} 不存在"));
+                report(Part::Reads, format!("读取的 {name} 不存在"));
             }
         }
         for name in node.commands.iter().chain(&node.run) {
             let Some(argv) = self.commands.get(name) else {
-                report(format!("命令 {name} 没有定义"));
+                report(Part::Commands, format!("命令 {name} 没有定义"));
                 continue;
             };
             for used in argv.iter().flat_map(|a| placeholders(a)) {
@@ -1669,9 +1725,9 @@ impl Workflow {
                     continue;
                 }
                 if node.kind == Kind::Agent {
-                    report(format!("命令 {name} 引用了 {used}，不能授权给 agent"));
+                    report(Part::Commands, format!("命令 {name} 引用了 {used}，不能授权给 agent"));
                 } else if !node.reads.iter().any(|r| r == used) {
-                    report(format!("命令 {name} 引用了 {used}，需要写进 reads"));
+                    report(Part::Reads, format!("命令 {name} 引用了 {used}，需要写进 reads"));
                 }
             }
         }
@@ -1681,26 +1737,26 @@ impl Workflow {
                     Ok(agent) => {
                         if !crate::runtime::executor::ExecutorKind::parse_supported(&agent.executor)
                         {
-                            report(format!("不支持执行器 {}", agent.executor));
+                            report(Part::Model, format!("不支持执行器 {}", agent.executor));
                         } else if let Err(err) =
                             crate::runtime::executor::resolve(&agent.executor, &agent.model)
                         {
                             // Keep model_problems messaging consistent when provider/model syntax is malformed.
                             if agent.model.contains('/') {
-                                report(format!("{err:#}"));
+                                report(Part::Model, format!("{err:#}"));
                             }
                         }
                         for problem in model_problems(&agent.model, &agent.effort) {
-                            report(problem);
+                            report(Part::Model, problem);
                         }
                     }
-                    Err(e) => report(format!("{e:#}")),
+                    Err(e) => report(Part::Model, format!("{e:#}")),
                 }
                 if node.gives.is_empty() {
-                    report("没有写要交出什么".into());
+                    report(Part::Gives, "没有写要交出什么".into());
                 }
                 if !node.run.is_empty() {
-                    report("agent 节点用 commands 授权命令，不用 run".into());
+                    report(Part::Commands, "agent 节点用 commands 授权命令，不用 run".into());
                 }
             }
             Kind::Command | Kind::Human => {
@@ -1710,55 +1766,55 @@ impl Workflow {
                     || !node.files.is_empty()
                     || node.agent.is_some()
                 {
-                    report("gives、pass、commands、files 和 agent 只用于 agent 节点".into());
+                    report(Part::Node, "gives、pass、commands、files 和 agent 只用于 agent 节点".into());
                 }
                 if node.kind == Kind::Command && node.run.is_empty() {
-                    report("没有写要运行的命令".into());
+                    report(Part::Commands, "没有写要运行的命令".into());
                 }
                 if node.kind == Kind::Human
                     && (!node.run.is_empty() || node.writes || node.timeout_minutes.is_some())
                 {
-                    report("人工节点不能写 run、writes 和 timeout_minutes".into());
+                    report(Part::Node, "人工节点不能写 run、writes 和 timeout_minutes".into());
                 }
             }
         }
         for (name, give) in &node.gives {
             if !valid_id(name) || name == CHANGES {
-                report(format!("产出不能叫 {name}"));
+                report(Part::Gives, format!("产出不能叫 {name}"));
             }
             if matches!(give, Give::Choice { choices, .. } if choices.is_empty()) {
-                report(format!("产出 {name} 没有可选值"));
+                report(Part::Gives, format!("产出 {name} 没有可选值"));
             }
         }
         for (name, value) in &node.pass {
             match node.gives.get(name) {
-                None => report(format!("通过条件用到的 {name} 不在产出里")),
+                None => report(Part::Pass, format!("通过条件用到的 {name} 不在产出里")),
                 Some(Give::Choice { choices, .. }) if !choices.contains(value) => {
-                    report(format!("通过条件 {name} 不可能等于 {value}"));
+                    report(Part::Pass, format!("通过条件 {name} 不可能等于 {value}"));
                 }
                 Some(_) => {}
             }
         }
         if node.timeout_minutes == Some(0) {
-            report("超时至少 1 分钟".into());
+            report(Part::Timeout, "超时至少 1 分钟".into());
         }
         if let Some(back) = &node.on_fail {
             let upstream = self.upstream(node);
             if !upstream.contains(back.goto.as_str()) {
-                broken(format!(
+                broken(Part::Return, format!(
                     "不通过时只能回到它自己或上游节点，不能回到 {}",
                     back.goto
                 ));
             }
             if back.max == 0 {
-                report("回边次数至少为 1".into());
+                report(Part::Return, "回边次数至少为 1".into());
             }
             for name in &back.send {
                 let message = || format!("反馈 {name} 不是它自己或上游的产出");
                 if split_ref(name).is_some_and(|(id, _)| id != "run" && !upstream.contains(id)) {
-                    broken(message());
+                    broken(Part::Return, message());
                 } else if !self.resolves(name) {
-                    report(message());
+                    report(Part::Return, message());
                 }
             }
         }

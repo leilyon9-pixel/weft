@@ -1,6 +1,6 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Vec2, pos2};
-use weft::flow::Kind;
+use weft::flow::{Kind, Part};
 use weft::flow::layout::{self, Layout};
 use weft::view_control::ViewState;
 use std::collections::HashSet;
@@ -185,7 +185,7 @@ impl Canvas {
                     })
                     .unwrap_or_default(),
                 Kind::Command => node.run.join(" · "),
-                Kind::Human => "人工审批".into(),
+                Kind::Human => kind_name(node.kind).into(),
             };
             canvas.cards.push(Card {
                 id: node.id.clone(),
@@ -264,6 +264,20 @@ impl Canvas {
             {
                 edge.used = used;
                 edge.max = max;
+            }
+        }
+    }
+
+    /// Keeps the selection on a node whose ID changes.
+    pub(super) fn rename_node(&mut self, old: &str, new: &str) {
+        for card in self.cards.iter_mut().filter(|c| c.id == old) {
+            card.id = new.into();
+        }
+        if let Some(edge) = &mut self.selected_edge {
+            for end in [&mut edge.from, &mut edge.to] {
+                if end == old {
+                    *end = new.into();
+                }
             }
         }
     }
@@ -1304,7 +1318,19 @@ impl App {
         let issues: Vec<_> = session
             .issues
             .iter()
-            .map(|i| (i.node.clone(), i.message.clone()))
+            .map(|i| {
+                // A command belongs to no node: go to one that uses it.
+                let node = i.node.clone().or_else(|| match &i.part {
+                    Part::Command(name) => session
+                        .doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.run.contains(name) || n.commands.contains(name))
+                        .map(|n| n.id.clone()),
+                    _ => None,
+                });
+                (node, i.part.clone(), i.message.clone())
+            })
             .collect();
         let mut pick = None;
         let mut discard = false;
@@ -1328,12 +1354,12 @@ impl App {
                         if conflict {
                             ui.colored_label(t.fail, "文件已在别处修改，这些改动只能放弃");
                         }
-                        for (node, message) in &issues {
+                        for (node, part, message) in &issues {
                             let link = egui::Label::new(RichText::new(message).size(12.))
                                 .truncate()
                                 .sense(egui::Sense::click());
                             if ui.add(link).on_hover_text(message).clicked() {
-                                pick = node.clone();
+                                pick = node.clone().map(|node| (node, part.clone()));
                             }
                         }
                     });
@@ -1344,7 +1370,8 @@ impl App {
             area.bottom(),
             Stroke::new(1.0_f32, t.groove),
         );
-        if let Some(id) = pick {
+        if let Some((id, part)) = pick {
+            self.work.reveal = Some(part);
             let result = self.choose_node(&id, true);
             self.page = panel::Detail::Definition;
             self.report(result);
