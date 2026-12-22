@@ -1,5 +1,6 @@
-//! Tests against the logged-in subscriptions, ignored by default because they
-//! spend model calls. One provider at a time:
+//! Tests against the installed official CLIs, ignored by default. Except the
+//! `_simulated_` and `_not_logged_in` ones, they spend model calls of the
+//! logged-in subscriptions. One provider at a time:
 //! `cargo test --release --test flow -- --ignored real_cli::claude` (or `real_cli::codex`).
 //!
 //! An assertion that something was blocked also requires that the model tried
@@ -557,10 +558,187 @@ fn workflow(provider: Provider) -> Result<()> {
     Ok(())
 }
 
+/// Not a credential: only the fake server ever sees it.
+const FAKE_TOKEN: &str = "weft-fake-token";
+
+/// Managed policy settings override the environment, so with them the real CLI
+/// could not be kept away from the real endpoint.
+fn ensure_unmanaged() -> Result<()> {
+    let windows = ["ProgramData", "ProgramFiles"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| PathBuf::from(dir).join("ClaudeCode"));
+    let unix = ["/etc/claude-code", "/Library/Application Support/ClaudeCode"].map(PathBuf::from);
+    for dir in windows.chain(unix) {
+        ensure!(!dir.exists(), "本机有 Claude Code 托管策略 {}，拒绝做模拟", dir.display());
+    }
+    Ok(())
+}
+
+/// The real CLI pointed at a server on this machine with an empty login
+/// directory: no real credential and no real endpoint is involved, and the
+/// model request fails the way the server says. Returns why the step stopped.
+fn simulate(provider: Provider, status: &'static str, error: Value) -> Result<String> {
+    let claude = provider == Provider::Claude;
+    if claude {
+        ensure_unmanaged()?;
+    }
+    let cli = cli_path(provider)?;
+    let lab = Lab::new(json!([{
+        "id": "probe", "title": "模拟", "kind": "agent",
+        "reads": ["run.requirement"], "gives": {"report": "结果"}, "agent": agent(provider),
+    }]))?;
+    lab.script(std::iter::repeat_with(|| Reply::Status(status, error.clone())).take(20));
+    let models: Value = serde_json::from_slice(&fs::read(lab.path("profile/models.json"))?)?;
+    let server = &models["providers"]["local"]["baseUrl"];
+    let home = lab.path("login");
+    fs::create_dir_all(&home)?;
+    let wrapper = lab.path("simulate.mjs");
+    write(
+        &wrapper,
+        &format!(
+            r#"
+            import {{ spawn }} from "node:child_process";
+            const cli = {cli}, server = {server}, home = {home};
+            const args = process.argv.slice(2);
+            // Weft's own login check; the empty directory has no login to report.
+            if (args[0] === "auth") {{
+                console.log(JSON.stringify({{ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty" }}));
+                process.exit(0);
+            }}
+            if (args[0] === "login") {{
+                console.log("Logged in using ChatGPT");
+                process.exit(0);
+            }}
+            const env = Object.fromEntries(Object.entries(process.env).filter(
+                ([name]) => !/^(CLAUDE|ANTHROPIC|OPENAI|CODEX)|_PROXY$/i.test(name)));
+            // Anything meant for elsewhere lands on the server too, and is refused.
+            Object.assign(env, {{ HTTP_PROXY: server, HTTPS_PROXY: server, ALL_PROXY: server, NO_PROXY: "127.0.0.1" }});
+            if ({claude}) {{
+                Object.assign(env, {{ CLAUDE_CONFIG_DIR: home, ANTHROPIC_BASE_URL: server,
+                    ANTHROPIC_AUTH_TOKEN: {token}, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+                    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }});
+            }} else {{
+                env.CODEX_HOME = home;
+                if (args[0] === "exec") {{
+                    const fake = `{{name="fake",base_url="${{server}}/v1",wire_api="responses",`
+                        + `requires_openai_auth=false,request_max_retries=0,stream_max_retries=0}}`;
+                    args.splice(1, 0, "-c", `model_provider="fake"`, "-c", `model_providers.fake=${{fake}}`);
+                }}
+            }}
+            const script = /\.m?js$/i.test(cli);
+            const child = spawn(script ? process.execPath : cli, script ? [cli, ...args] : args,
+                {{ env, stdio: "inherit", windowsHide: true }});
+            child.on("close", (code) => {{ process.exitCode = code ?? 1; }});
+            "#,
+            cli = json!(cli),
+            home = json!(home),
+            token = json!(FAKE_TOKEN),
+        ),
+    )?;
+    let mut cmd = lab.command(&START);
+    without_cli_variables(&mut cmd);
+    let variable = if claude { "WEFT_CLAUDE" } else { "WEFT_CODEX" };
+    let out = cmd.env(variable, &wrapper).output()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let heads = lab.heads.lock().unwrap().clone();
+    let model_request = if claude { "POST /v1/messages" } else { "POST /v1/responses" };
+    println!("requests: {heads:?}");
+    ensure!(
+        heads.iter().any(|(line, _)| line.starts_with(model_request)),
+        "没试：假服务没有收到模型请求\n{text}"
+    );
+    let fake = format!("authorization: bearer {FAKE_TOKEN}");
+    for (line, credential) in &heads {
+        // A proxied or tunnelled request would name another host here.
+        let path = line.split_whitespace().nth(1).unwrap_or_default();
+        assert!(!line.starts_with("CONNECT ") && path.starts_with('/'), "试图外连：{line}");
+        let credential = credential.to_ascii_lowercase();
+        if claude && line.starts_with(model_request) {
+            assert_eq!(credential, fake, "{line}");
+        } else {
+            assert!(
+                credential.is_empty() || (claude && credential == fake),
+                "假服务收到了别的凭据：{line}"
+            );
+        }
+    }
+
+    ensure!(out.status.code() == Some(3), "{}\n{text}", out.status);
+    let step = lab.invoke(&["show", "1", "probe"], 0)?["steps"][0].clone();
+    assert_eq!(step["status"], "中断", "{step}");
+    assert_eq!(lab.invoke(&["todo"], 0)?["items"][0]["wait"], "中断");
+    let reason = step["reason"].as_str().context("reason")?.to_owned();
+    println!("reason: {reason}");
+    Ok(reason)
+}
+
+fn simulated_rate_limit(provider: Provider) -> Result<()> {
+    let kind = if provider == Provider::Claude {
+        "rate_limit_error"
+    } else {
+        "usage_limit_reached"
+    };
+    let reason = simulate(
+        provider,
+        "429 Too Many Requests",
+        json!({"type": "error", "error": {"type": kind, "message": "fake limit", "plan_type": "team"}}),
+    )?;
+    assert!(reason.contains("限流"), "{reason}");
+    Ok(())
+}
+
+fn simulated_login_expired(provider: Provider) -> Result<()> {
+    let reason = simulate(
+        provider,
+        "401 Unauthorized",
+        json!({"type": "error", "error": {"type": "authentication_error", "message": "fake expired", "code": "token_expired"}}),
+    )?;
+    assert!(
+        reason.contains("订阅登录已失效") && reason.contains("auth login"),
+        "{reason}"
+    );
+    Ok(())
+}
+
+/// An empty login directory: the real CLI reports no login and nothing starts.
+/// This is not an expired login.
+fn not_logged_in(provider: Provider) -> Result<()> {
+    let lab = Lab::new(json!([{
+        "id": "probe", "title": "未登录", "kind": "agent",
+        "reads": ["run.requirement"], "gives": {"report": "结果"}, "agent": agent(provider),
+    }]))?;
+    let home = lab.path("login");
+    fs::create_dir_all(&home)?;
+    let (variable, name) = match provider {
+        Provider::Claude => ("CLAUDE_CONFIG_DIR", "claude"),
+        _ => ("CODEX_HOME", "gpt"),
+    };
+    let run = |front: [&str; 2], args: &[&str]| {
+        let mut cmd = lab.command_with(front, args);
+        without_cli_variables(&mut cmd);
+        cmd.env(variable, &home).output()
+    };
+    let status = run(["--json", "auth"], &["status", name])?;
+    let status: Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(status["providers"][0]["status"], "not_logged_in", "{status}");
+    let started = run(["--json", "flow"], &START)?;
+    let text = [started.stdout, started.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(!started.status.success(), "{text}");
+    assert!(text.contains(&format!("auth login {name}")), "{text}");
+    Ok(())
+}
+
 macro_rules! real_tests {
     ($($name:ident => $body:ident($provider:ident);)*) => {$(
         #[test]
-        #[ignore = "uses the logged-in subscription"]
+        #[ignore = "needs the installed official CLI"]
         fn $name() -> Result<()> {
             $body(Provider::$provider)
         }
@@ -574,6 +752,12 @@ real_tests! {
     codex_limits => limits(Gpt);
     codex_read_only => read_only(Gpt);
     codex_workflow => workflow(Gpt);
+    claude_simulated_rate_limit => simulated_rate_limit(Claude);
+    claude_simulated_login_expired => simulated_login_expired(Claude);
+    claude_not_logged_in => not_logged_in(Claude);
+    codex_simulated_rate_limit => simulated_rate_limit(Gpt);
+    codex_simulated_login_expired => simulated_login_expired(Gpt);
+    codex_not_logged_in => not_logged_in(Gpt);
 }
 
 #[cfg(windows)]

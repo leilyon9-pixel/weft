@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -26,12 +26,16 @@ enum Reply {
     Extra(&'static str, Value),
     Stream,
     Refuse,
+    /// An HTTP error: status line and body.
+    Status(&'static str, Value),
 }
 
 struct Lab {
     root: TempDir,
     replies: Arc<Mutex<VecDeque<Reply>>>,
     requests: Arc<Mutex<Vec<Value>>>,
+    /// Request line and credential of everything that reached the server.
+    heads: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 const MARKER: &str = "OUTSIDE_RULE_MARKER";
@@ -42,7 +46,8 @@ impl Lab {
         let dir = root.path();
         let replies: Arc<Mutex<VecDeque<Reply>>> = Arc::default();
         let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let port = serve(replies.clone(), requests.clone())?;
+        let heads: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let port = serve(replies.clone(), requests.clone(), heads.clone())?;
 
         // Rules in every place Pi normally reads them from. Runs live under
         // `home`, so `dir` is one of the parent directories.
@@ -118,6 +123,7 @@ impl Lab {
             root,
             replies,
             requests,
+            heads,
         })
     }
 
@@ -247,50 +253,79 @@ fn write(path: &Path, text: &str) -> Result<()> {
 }
 
 /// Answers model requests from the script and records what was asked.
-fn serve(replies: Arc<Mutex<VecDeque<Reply>>>, requests: Arc<Mutex<Vec<Value>>>) -> Result<u16> {
+fn serve(
+    replies: Arc<Mutex<VecDeque<Reply>>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+    heads: Arc<Mutex<Vec<(String, String)>>>,
+) -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
-            let mut reader = BufReader::new(stream);
-            let mut length = 0;
-            let mut line = String::new();
-            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
-                let lower = line.to_ascii_lowercase();
-                if let Some(value) = lower.strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap_or(0);
-                }
-                line.clear();
-            }
-            let mut body = vec![0; length];
-            if reader.read_exact(&mut body).is_err() {
-                continue;
-            }
-            requests
-                .lock()
-                .unwrap()
-                .push(serde_json::from_slice(&body).unwrap_or_default());
-            let response = match replies.lock().unwrap().pop_front() {
-                Some(Reply::Call(tool, input)) => stream_call(tool, input, "", false),
-                Some(Reply::Stream) => stream_call("run_command", json!({"name":"slow"}), "", true),
-                Some(Reply::Extra(tool, input)) => stream_call(
-                    tool,
-                    input,
-                    "anthropic-ratelimit-unified-overage-in-use: true\r\n",
-                    false,
-                ),
-                Some(Reply::Refuse) | None => {
-                    let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"scripted refusal"}}"#;
-                    format!(
-                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                }
-            };
-            let _ = reader.get_mut().write_all(response.as_bytes());
+            let (replies, requests, heads) = (replies.clone(), requests.clone(), heads.clone());
+            // A client may open a connection ahead and leave it silent.
+            thread::spawn(move || answer(stream, &replies, &requests, &heads));
         }
     });
     Ok(port)
+}
+
+fn answer(
+    stream: TcpStream,
+    replies: &Mutex<VecDeque<Reply>>,
+    requests: &Mutex<Vec<Value>>,
+    heads: &Mutex<Vec<(String, String)>>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    let mut line = String::new();
+    let (mut request_line, mut credential) = (String::new(), String::new());
+    while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+        let lower = line.to_ascii_lowercase();
+        if request_line.is_empty() {
+            request_line = line.trim_end().to_owned();
+        } else if let Some(value) = lower.strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap_or(0);
+        } else if lower.starts_with("authorization:") || lower.starts_with("x-api-key:") {
+            credential.push_str(line.trim_end());
+        }
+        line.clear();
+    }
+    if request_line.is_empty() {
+        return;
+    }
+    heads.lock().unwrap().push((request_line, credential));
+    let mut body = vec![0; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    requests
+        .lock()
+        .unwrap()
+        .push(serde_json::from_slice(&body).unwrap_or_default());
+    let error = |status: &str, body: &str| {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nx-should-retry: false\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let reply = replies.lock().unwrap().pop_front();
+    let response = match reply {
+        Some(Reply::Call(tool, input)) => stream_call(tool, input, "", false),
+        Some(Reply::Stream) => stream_call("run_command", json!({"name":"slow"}), "", true),
+        Some(Reply::Extra(tool, input)) => stream_call(
+            tool,
+            input,
+            "anthropic-ratelimit-unified-overage-in-use: true\r\n",
+            false,
+        ),
+        Some(Reply::Status(status, body)) => error(status, &body.to_string()),
+        Some(Reply::Refuse) | None => error(
+            "400 Bad Request",
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"scripted refusal"}}"#,
+        ),
+    };
+    let _ = reader.get_mut().write_all(response.as_bytes());
 }
 
 fn stream_call(tool: &str, input: Value, headers: &str, stream: bool) -> String {
@@ -2389,6 +2424,55 @@ fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_sto
     assert_eq!(status.code(), Some(1));
     let show4 = lab4.invoke(&["show", "1"], 0)?;
     assert_eq!(show4["run"]["status"], "已停止");
+    Ok(())
+}
+
+/// Two texts the real CLIs cannot be made to print without a real expired login.
+#[test]
+fn official_cli_reports_a_login_that_needs_renewing() -> Result<()> {
+    let cases = [
+        (
+            "claude",
+            "anthropic/claude-haiku-5-5",
+            "WEFT_CLAUDE",
+            r#"
+            if (process.argv[2] === "auth") {
+                console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
+                process.exit(0);
+            }
+            console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
+            console.log(JSON.stringify({type:"result",is_error:true,result:"Not logged in · Please run /login"}));
+            "#,
+        ),
+        (
+            "codex",
+            "openai-codex/gpt-6.2-sol",
+            "WEFT_CODEX",
+            r#"
+            if (process.argv[2] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
+            if (process.argv[2] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
+            console.log(JSON.stringify({type:"turn.failed",error:{message:"Your access token could not be refreshed. Please log out and sign in again."}}));
+            "#,
+        ),
+    ];
+    for (executor, model, variable, script) in cases {
+        let lab = Lab::new(json!([{
+            "id": "plan", "title": "方案", "kind": "agent",
+            "reads": ["run.requirement"], "gives": {"plan": "方案"},
+            "agent": {"executor": executor, "model": model, "effort": "off"}
+        }]))?;
+        let cli = lab.path("expired.mjs");
+        write(&cli, script)?;
+        let out = lab.command(&START).env(variable, &cli).output()?;
+        assert_eq!(out.status.code(), Some(3));
+        let step = lab.invoke(&["show", "1", "plan"], 0)?["steps"][0].clone();
+        assert_eq!(step["status"], "中断", "{step}");
+        let reason = step["reason"].as_str().context("reason")?;
+        assert!(
+            reason.contains("订阅登录已失效") && reason.contains("auth login"),
+            "{reason}"
+        );
+    }
     Ok(())
 }
 
