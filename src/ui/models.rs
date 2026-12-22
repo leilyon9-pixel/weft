@@ -60,14 +60,45 @@ impl ModelLists {
         level: &mut String,
     ) {
         self.model_picker(ui, model);
+        if let Some(provider) = provider_of(model) {
+            ui.weak(auth::capabilities(provider).summary());
+        }
         effort_picker(ui, executor, model, level);
+    }
+
+    /// The same choices side by side, for the message box.
+    pub(super) fn inline_editor(
+        &mut self,
+        ui: &mut Ui,
+        executor: &str,
+        model: &mut String,
+        level: &mut String,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            let height = ui.spacing().interact_size.y;
+            ui.allocate_ui(vec2(250., height), |ui| {
+                ui.horizontal(|ui| self.model_picker(ui, model));
+            })
+            .response
+            .on_hover_text(
+                provider_of(model).map_or(String::new(), |p| auth::capabilities(p).summary().into()),
+            );
+            ui.allocate_ui(vec2(172., height), |ui| {
+                effort_picker(ui, executor, model, level);
+            });
+        });
     }
 
     fn model_picker(&mut self, ui: &mut Ui, model: &mut String) {
         let (prefix, _) = model.split_once('/').unwrap_or(("", ""));
         let original = Provider::from_model_prefix(prefix);
         let mut selected = original;
-        let width = ui.available_width();
+        // Side by side the provider is as narrow as its names; stacked, both fill.
+        let width = if ui.layout().is_horizontal() {
+            84.
+        } else {
+            ui.available_width()
+        };
         egui::ComboBox::from_id_salt("provider")
             .width(width)
             .icon(caret)
@@ -150,8 +181,11 @@ impl ModelLists {
         if name != current {
             *model = format!("{prefix}/{name}");
         }
-        ui.weak(auth::capabilities(provider).summary());
     }
+}
+
+fn provider_of(model: &str) -> Option<Provider> {
+    Provider::from_model_prefix(model.split_once('/')?.0)
 }
 
 /// A saved level the model does not take stays as it is until the user picks
@@ -479,11 +513,11 @@ mod tests {
         };
         for palette in THEMES {
             apply_theme(&ctx, palette);
-            app.begin_architect();
+            app.new_chat();
             render(&mut app, "中（medium）");
             app.load_workflow(workflow.clone(), None)?;
             app.choose_node("step1", false)?;
-            app.tab = Tab::Definition;
+            app.page = panel::Detail::Definition;
             render(&mut app, "高（high）");
             app.editors.new_workflow = Some(roles::NewWorkflowDialog {
                 name: String::new(),

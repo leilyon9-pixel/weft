@@ -2,66 +2,101 @@ use super::*;
 use anyhow::{Context, ensure};
 use background::{Action, Job};
 use egui::Ui;
+use std::collections::HashMap;
 use weft::{
     effort,
-    flow::{self, Apply, SavedMessage, Scope, Speaker},
+    flow::{self, Agent, Apply, SavedMessage, Scope, Speaker},
 };
+
+/// The conversation on show.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Current {
+    /// Not stored until its first message.
+    Draft(Scope),
+    Saved(i64),
+}
 
 #[derive(Default)]
 pub(super) struct Panel {
+    pub(super) current: Option<Current>,
     scope: Option<Scope>,
+    /// Empty until the conversation is stored and named.
+    pub(super) title: String,
     messages: Vec<SavedMessage>,
     version: Option<u64>,
     composer: Option<composer::Composer>,
-    drafts: Vec<(Scope, String)>,
+    drafts: Vec<(Current, String)>,
     model: String,
     effort: String,
     /// The model and level as this conversation opened, before any pick.
     shown: (String, String),
-    pending: Option<(Job, Scope, String)>,
-    preview: Option<i64>,
+    /// Replies being written, by conversation: the job, what was asked and
+    /// what to call the conversation if it fails.
+    pending: HashMap<i64, (Job, String, String)>,
+    /// The proposal for a new workflow last brought up on the canvas.
+    offered: Option<i64>,
+    /// A stored conversation has just been switched to and not yet read, so
+    /// what it holds has not just arrived.
+    opening: bool,
     confirm: Option<i64>,
+    /// Why the conversation could not be read.
+    pub(super) error: Option<String>,
 }
 
 impl Panel {
     pub fn poll(&mut self, ctx: &egui::Context) -> Result<()> {
-        if let Some((job, _, _)) = &mut self.pending {
-            ctx.request_repaint_after(weft::view_control::POLL_INTERVAL);
-            let result = job.finished();
-            if matches!(result, Ok(false)) {
-                return Ok(());
-            }
-            let (_, scope, text) = self.pending.take().unwrap();
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        ctx.request_repaint_after(weft::view_control::POLL_INTERVAL);
+        let done: Vec<_> = self
+            .pending
+            .iter_mut()
+            .filter_map(|(&id, (job, _, _))| match job.finished() {
+                Ok(false) => None,
+                result => Some((id, result)),
+            })
+            .collect();
+        let mut failed = Ok(());
+        for (id, result) in done {
+            let Some((_, text, name)) = self.pending.remove(&id) else {
+                continue;
+            };
             self.version = None;
             if let Err(err) = result {
-                if self.scope.as_ref() == Some(&scope)
+                if self.current == Some(Current::Saved(id))
                     && let Some(c) = &mut self.composer
                     && c.text().is_empty()
                 {
                     c.draft(text);
                 } else {
-                    self.drafts.push((scope, text));
+                    self.drafts.push((Current::Saved(id), text));
                 }
-                return Err(err);
+                failed = Err(err.context(format!("对话「{name}」回复失败")));
             }
         }
-        Ok(())
+        failed
     }
 
-    fn select(&mut self, scope: Scope, choice: (String, String)) {
-        if let (Some(previous), Some(c)) = (self.scope.take(), self.composer.take())
+    fn select(&mut self, current: Current, scope: Scope, choice: (String, String)) {
+        if let (Some(previous), Some(c)) = (self.current.take(), self.composer.take())
             && !c.text().is_empty()
         {
             self.drafts.push((previous, c.text()));
         }
         let mut composer = composer::Composer::new("");
-        if let Some(i) = self.drafts.iter().position(|(key, _)| key == &scope) {
+        if let Some(i) = self.drafts.iter().position(|(key, _)| key == &current) {
             composer.draft(self.drafts.remove(i).1);
         }
         self.composer = Some(composer);
+        self.opening = matches!(current, Current::Saved(_));
+        self.current = Some(current);
         self.scope = Some(scope);
+        self.title.clear();
         self.version = None;
+        self.offered = None;
         self.confirm = None;
+        self.error = None;
         self.messages.clear();
         (self.model, self.effort) = choice.clone();
         self.shown = choice;
@@ -69,239 +104,318 @@ impl Panel {
 }
 
 impl App {
-    pub(super) fn begin_architect(&mut self) {
-        self.work.run_id = None;
-        self.work.dir = None;
-        self.work.view = None;
-        self.work.steps.clear();
-        self.work.inspect = Default::default();
-        self.work.starting = None;
-        self.work.follow = false;
-        self.canvas = Canvas::default();
-        self.composer = None;
-        self.tab = Tab::Chat;
-        self.show_right = true;
-        self.chat.preview = None;
-        self.chat.version = None;
-        self.status = "对话建图 · 确认后保存到工程".into();
+    /// The agent a node conversation answers for, if its node still has one.
+    fn scope_agent(&self, scope: &Scope) -> Option<Agent> {
+        let Scope::Node {
+            workflow,
+            run_id,
+            node_id,
+            ..
+        } = scope
+        else {
+            return None;
+        };
+        let definition = match run_id {
+            Some(id) => self.db.as_ref()?.workflow(*id).ok()?,
+            None => flow::Workflow::load(workflow).ok()?,
+        };
+        let node = definition.node(node_id).ok()?;
+        if node.kind != flow::Kind::Agent {
+            return None;
+        }
+        definition.agent(node).ok().cloned()
     }
 
-    fn sync_chat(&mut self) -> Result<()> {
-        let project = self.project.clone().context("请先选择工程")?;
-        let mut agent = None;
-        let scope = if let (Some(dir), Some(id)) = (&self.work.dir, self.canvas.selected_id()) {
-            if let Some(view) = &self.work.view
-                && let Ok(node) = view.workflow.node(id)
-                && node.kind == flow::Kind::Agent
-            {
-                agent = view.workflow.agent(node).ok().cloned();
+    pub(super) fn open_chat(&mut self, current: Current) -> Result<()> {
+        let (scope, saved) = match &current {
+            Current::Draft(scope) => (scope.clone(), Default::default()),
+            Current::Saved(id) => {
+                let c = self
+                    .db
+                    .as_ref()
+                    .context("运行库不可用")?
+                    .conversation(*id)?;
+                (c.scope, (c.model, c.effort))
             }
-            Scope::Node {
-                project,
-                workflow: dir.clone(),
-                node_id: id.into(),
-                run_id: self.work.run_id,
+        };
+        let agent = self.scope_agent(&scope);
+        let choice = flow::chat_choice(agent.as_ref(), (&saved.0, &saved.1), None, None);
+        self.chat.select(current, scope, choice);
+        self.sync_chat()
+    }
+
+    /// A conversation about a new workflow, not yet stored.
+    pub(super) fn new_chat(&mut self) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let result = self.open_chat(Current::Draft(Scope::Architect { project }));
+        self.report(result);
+    }
+
+    /// Where an opened project picks up: its conversation last used.
+    pub(super) fn open_latest_chat(&mut self) {
+        let latest = self
+            .db
+            .as_ref()
+            .zip(self.project.as_deref())
+            .and_then(|(db, project)| db.conversations(Some(project)).ok())
+            .and_then(|all| all.first().map(|c| c.id));
+        match latest {
+            Some(id) => {
+                let result = self.open_chat(Current::Saved(id));
+                self.report(result);
             }
-        } else {
-            Scope::Architect { project }
+            None => self.new_chat(),
+        }
+    }
+
+    /// The conversation about the chosen node, the latest one if there are any.
+    pub(super) fn open_node_chat(&mut self, node_id: String) -> Result<()> {
+        let scope = Scope::Node {
+            project: self.project.clone().context("请先选择工程")?,
+            workflow: self.work.dir.clone().context("请先打开工作流")?,
+            run_id: self.work.run_id,
+            node_id,
         };
         let db = self.db.as_ref().context("运行库不可用")?;
-        if self.chat.scope.as_ref() != Some(&scope) {
-            let saved = db
-                .latest_conversation(&scope)?
-                .map(|id| db.conversation(id))
-                .transpose()?;
-            let saved = saved
-                .as_ref()
-                .map_or(("", ""), |c| (c.model.as_str(), c.effort.as_str()));
-            let choice = flow::chat_choice(agent.as_ref(), saved, None, None);
-            self.chat.select(scope.clone(), choice);
-        }
+        let current = match db.latest_conversation(&scope)? {
+            Some(id) => Current::Saved(id),
+            None => Current::Draft(scope),
+        };
+        self.layout.max = false;
+        self.open_chat(current)
+    }
+
+    /// Reads what is new in the current conversation.
+    pub(super) fn sync_chat(&mut self) -> Result<()> {
         let version = self.work.version.unwrap_or_default();
-        if self.chat.version != Some(version) {
-            self.chat.messages = match db.latest_conversation(&scope)? {
-                Some(id) => db.messages(id)?,
-                None => Vec::new(),
-            };
-            self.chat.version = Some(version);
+        if self.chat.version == Some(version) {
+            return Ok(());
         }
-        if self.work.dir.is_none() {
-            let pending = self.chat.messages.iter().rev().find(|m| {
-                m.message
-                    .proposal_json
-                    .as_ref()
-                    .is_some_and(|p| p["kind"] == "propose_workflow" && p["status"] == "pending")
-            });
-            let id = pending.map(|m| m.id);
-            if self.chat.preview != id || id.is_some() && self.work.view.is_none() {
-                if let Some(m) = pending {
-                    let view = flow::preview(m.message.proposal_json.as_ref().unwrap())?;
-                    self.canvas = Canvas::from_view(&view);
-                    self.status = format!(
-                        "预览 · {} · {} 个节点 · 尚未保存",
-                        view.workflow.name,
-                        view.workflow.nodes.len()
-                    );
-                    self.work.view = Some(view);
-                } else {
-                    self.work.view = None;
-                    self.canvas = Canvas::default();
-                    self.status = "对话建图 · 确认后保存到工程".into();
+        let Some(Current::Saved(id)) = self.chat.current else {
+            return Ok(());
+        };
+        let db = self.db.as_ref().context("运行库不可用")?;
+        self.chat.title = db.conversation(id)?.title;
+        self.chat.messages = db.messages(id)?;
+        self.chat.version = Some(version);
+
+        let pending = |m: &&SavedMessage| {
+            m.message
+                .proposal_json
+                .as_ref()
+                .is_some_and(|p| p["kind"] == "propose_workflow" && p["status"] == "pending")
+        };
+        // A preview goes once its proposal has been decided, here or elsewhere.
+        if let Some(shown) = self.work.preview
+            && self
+                .chat
+                .messages
+                .iter()
+                .any(|m| m.id == shown && !pending(&m))
+        {
+            self.clear_canvas();
+        }
+        let latest = self.chat.messages.iter().rev().find(pending).map(|m| m.id);
+        let opening = std::mem::take(&mut self.chat.opening);
+        if latest != self.chat.offered {
+            self.chat.offered = latest;
+            if let Some(id) = latest {
+                self.preview_proposal(id)?;
+                // Only one that has just arrived opens a closed panel.
+                if !opening {
+                    self.layout.show(panel::PanelTab::Workflow);
                 }
-                self.chat.preview = id;
             }
         }
         Ok(())
     }
 
+    /// Shows a proposed workflow on the canvas without saving it.
+    fn preview_proposal(&mut self, id: i64) -> Result<()> {
+        let proposal = self
+            .chat
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.message.proposal_json.as_ref())
+            .context("找不到这个提案")?;
+        let view = flow::preview(proposal)?;
+        self.clear_canvas();
+        self.canvas = Canvas::from_view(&view);
+        self.work.view = Some(view);
+        self.work.preview = Some(id);
+        self.update_status();
+        Ok(())
+    }
+
     pub(super) fn chat_panel(&mut self, ui: &mut Ui) {
         let t = theme(ui.ctx());
-        if let Err(e) = self.sync_chat() {
-            ui.colored_label(t.fail, format!("{e:#}"));
-            return;
+        let well = ui.max_rect();
+        ui.painter().rect(
+            well,
+            6,
+            t.well,
+            Stroke::new(1.0_f32, t.groove),
+            egui::StrokeKind::Inside,
+        );
+        if let Some(error) = &self.chat.error {
+            ui.colored_label(t.fail, error);
         }
-        let scope = self.chat.scope.clone().unwrap();
-        let architect = matches!(scope, Scope::Architect { .. });
+        let (Some(scope), Some(current)) = (self.chat.scope.clone(), self.chat.current.clone())
+        else {
+            return;
+        };
         let heading = match &scope {
             Scope::Node {
                 node_id, run_id, ..
             } => format!(
-                "{} · {}",
+                "节点对话 · {} · {}",
                 node_id,
                 run_id.map_or("工作流定义".into(), |r| format!("#{r}"))
             ),
             Scope::Architect { .. } => "对话建图".into(),
         };
-        let mut action = None;
-        let mut send = false;
-        let hint = if architect {
+        let hint = if matches!(scope, Scope::Architect { .. }) {
             "描述目标、步骤和验收条件。提案确认后才会写入 workflows 目录。"
         } else {
             "可以追问节点的输入、结果或失败原因，也可以提出说明、模型、权限和连线的修改。"
         };
+        let saved = match current {
+            Current::Saved(id) => Some(id),
+            Current::Draft(_) => None,
+        };
+        let mut action = None;
+        let mut send = false;
         let can_replay = self.work.run_id.is_some() && self.job.is_none() && !self.work.busy();
-        let previewing = self.work.dir.is_none();
-        let editor = self.chat.composer.as_mut().unwrap();
-        let scope_id = serde_json::to_string(&scope).unwrap_or_default();
-        let idle = self.chat.pending.is_none();
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(9, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(title(t, heading, 14.));
-                if previewing && let Some(id) = self.canvas.selected_id() {
-                    ui.weak(format!("预览节点 · {id}"));
-                }
-                let history = (ui.available_height() - editor.height - 8.).max(70.);
-                egui::ScrollArea::vertical()
-                    .id_salt(("chat_history", &scope_id))
-                    .max_height(history)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if self.chat.messages.is_empty() {
-                            ui.weak(hint);
-                        }
-                        for m in &self.chat.messages {
-                            ui.add_space(6.);
-                            let name = match m.message.role {
-                                Speaker::User => "你",
-                                Speaker::Assistant => "助手",
-                            };
-                            ui.label(title(t, name, 12.));
-                            prose_block(ui, ("message", m.id), &m.message.content);
-                            if let Some(p) = &m.message.proposal_json {
-                                let response = ui.push_id(m.id, |ui| {
-                                    proposal_card(
-                                        ui,
-                                        m.id,
-                                        p,
-                                        previewing,
-                                        can_replay,
-                                        idle,
-                                        &mut self.chat.confirm,
-                                    )
-                                });
-                                if response.inner.is_some() {
-                                    action = response.inner;
-                                }
+        let previewing = self.work.preview;
+        let Some(editor) = self.chat.composer.as_mut() else {
+            return;
+        };
+        let editor_id = saved.map_or("draft".into(), |id| id.to_string());
+        let idle = saved.is_none_or(|id| !self.chat.pending.contains_key(&id));
+        // A readable column in a wide window.
+        let column = (well.width() - 18.).min(DOCK_WIDTH);
+        let inner = Rect::from_center_size(well.center(), vec2(column, well.height() - 16.));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+            ui.set_width(column);
+            ui.label(title(t, heading, 14.));
+            let history = (ui.available_height() - editor.height - 8.).max(70.);
+            egui::ScrollArea::vertical()
+                .id_salt(("chat_history", &editor_id))
+                .max_height(history)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if self.chat.messages.is_empty() {
+                        ui.weak(hint);
+                    }
+                    for m in &self.chat.messages {
+                        ui.add_space(6.);
+                        let name = match m.message.role {
+                            Speaker::User => "你",
+                            Speaker::Assistant => "助手",
+                        };
+                        ui.label(title(t, name, 12.));
+                        prose_block(ui, ("message", m.id), &m.message.content);
+                        if let Some(p) = &m.message.proposal_json {
+                            let response = ui.push_id(m.id, |ui| {
+                                proposal_card(
+                                    ui,
+                                    m.id,
+                                    p,
+                                    previewing == Some(m.id),
+                                    can_replay,
+                                    idle,
+                                    &mut self.chat.confirm,
+                                )
+                            });
+                            if response.inner.is_some() {
+                                action = response.inner;
                             }
                         }
-                        if let Some((_, current, text)) = &self.chat.pending
-                            && current == &scope
-                        {
-                            ui.label(title(t, "你", 12.));
-                            prose_block(ui, "pending", text);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.weak("正在回复…");
-                            });
-                        }
-                    });
-                ui.spacing_mut().item_spacing.y = 4.;
-                let dock = ui.push_id(("chat_editor", &scope_id), |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().combo_width = ui.available_width();
-                    self.model_lists.editor(
-                        ui,
-                        "auto",
-                        &mut self.chat.model,
-                        &mut self.chat.effort,
-                    );
-                    let ready = !self.chat.model.ends_with('/')
-                        && effort::levels("auto", &self.chat.model)
-                            .contains(&self.chat.effort.as_str());
-                    egui::ScrollArea::vertical()
-                        .id_salt("chat_editor")
-                        .max_height(136.)
-                        .show(ui, |ui| {
-                            send = editor.chat(ui, !idle || !ready);
+                    }
+                    if let Some((_, text, _)) = saved.and_then(|id| self.chat.pending.get(&id)) {
+                        ui.label(title(t, "你", 12.));
+                        prose_block(ui, "pending", text);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("正在回复…");
                         });
+                    }
                 });
-                let height = dock.response.rect.height();
-                if (editor.height - height).abs() > 1. {
-                    editor.height = height;
-                    ui.ctx().request_repaint();
-                }
+            ui.spacing_mut().item_spacing.y = 4.;
+            let dock = ui.push_id(("chat_editor", &editor_id), |ui| {
+                ui.set_width(ui.available_width());
+                let model = &mut self.chat.model;
+                let level = &mut self.chat.effort;
+                let lists = &mut self.model_lists;
+                send = editor.chat(ui, !idle, &mut |ui| {
+                    lists.inline_editor(ui, "auto", model, level);
+                    !model.ends_with('/') && effort::levels("auto", model).contains(&level.as_str())
+                });
             });
+            let height = dock.response.rect.height();
+            if (editor.height - height).abs() > 1. {
+                editor.height = height;
+                ui.ctx().request_repaint();
+            }
+        });
         if send {
             let message = editor.text();
             let result = self.send_chat(scope, message);
             self.report(result);
         } else if let Some(action) = action {
-            match action {
-                Choice::Details(id, text) => self.detail = Some((format!("提案 #{id}"), text)),
-                Choice::Preview => self.begin_architect(),
-                Choice::Decide(id, mode) => {
-                    let result = self.handle_proposal(id, mode);
-                    self.report(result);
+            let result = match action {
+                Choice::Details(id, text) => {
+                    self.detail = Some((format!("提案 #{id}"), text));
+                    Ok(())
                 }
-            }
+                Choice::Preview(id) => {
+                    self.layout.show(panel::PanelTab::Workflow);
+                    self.preview_proposal(id)
+                }
+                Choice::Decide(id, mode) => self.handle_proposal(id, mode),
+            };
+            self.report(result);
         }
     }
 
     fn send_chat(&mut self, scope: Scope, text: String) -> Result<()> {
-        ensure!(self.chat.pending.is_none(), "正在回复");
-        if matches!(scope, Scope::Architect { .. }) && self.work.dir.is_some() {
-            self.begin_architect();
-        }
         let db = self.db.as_ref().context("运行库不可用")?;
-        let conversation = db.latest_or_create(&scope)?;
+        let project = self.project.as_deref().context("请先打开工程")?;
+        let id = match self.chat.current {
+            Some(Current::Saved(id)) => id,
+            _ => {
+                let id = db.create_conversation(&scope, "", None, None)?.id;
+                self.chat.current = Some(Current::Saved(id));
+                id
+            }
+        };
+        ensure!(!self.chat.pending.contains_key(&id), "正在回复");
         // Untouched selectors stay unsaved, so the conversation keeps
         // following its node.
         let picked = self.chat.shown.0 != self.chat.model || self.chat.shown.1 != self.chat.effort;
         let job = Job::launch(
-            self.project.as_deref().context("请先打开工程")?,
+            project,
             Action::Chat {
-                conversation,
+                conversation: id,
                 model: picked.then(|| self.chat.model.clone()),
                 effort: picked.then(|| self.chat.effort.clone()),
                 text: text.clone(),
             },
         )?;
-        self.chat.pending = Some((job, scope, text));
-        self.chat.composer.as_mut().unwrap().clear();
+        let name = if self.chat.title.is_empty() {
+            short(first_line(&text), 20)
+        } else {
+            self.chat.title.clone()
+        };
+        self.chat.pending.insert(id, (job, text, name));
+        if let Some(composer) = &mut self.chat.composer {
+            composer.clear();
+        }
         self.last_error = None;
         Ok(())
     }
@@ -331,9 +445,10 @@ impl App {
                 .find(|d| d.path.canonicalize().ok() == path.canonicalize().ok())
                 .map_or(path, |w| w.path.clone());
             self.load_workflow(path, None)?;
+            self.layout.show(panel::PanelTab::Workflow);
             if let Some(id) = node {
                 self.choose_node(&id, false)?;
-                self.tab = Tab::Definition;
+                self.page = panel::Detail::Definition;
             }
             self.status = "工作流已保存 · 可从画布底部发起新运行".into();
         }
@@ -342,7 +457,7 @@ impl App {
 }
 
 enum Choice {
-    Preview,
+    Preview(i64),
     Details(i64, String),
     Decide(i64, Apply),
 }
@@ -410,7 +525,7 @@ fn proposal_card(
     if architect && !previewing {
         return button(ui, "在画布中预览", ButtonKind::Secondary)
             .clicked()
-            .then_some(Choice::Preview);
+            .then_some(Choice::Preview(id));
     }
     ui.add_enabled_ui(idle, |ui| {
         let caption = if architect {
@@ -454,7 +569,7 @@ mod tests {
     use eframe::App as _;
     use serde_json::json;
     #[test]
-    fn architect_previews_without_writing_and_node_click_opens_chat() -> Result<()> {
+    fn architect_previews_without_writing_and_node_click_keeps_the_chat() -> Result<()> {
         let root = tempfile::tempdir()?;
         sys::git(root.path(), &["init"])?;
         let ctx = egui::Context::default();
@@ -473,8 +588,9 @@ mod tests {
                 {"id":"c","title":"交付","kind":"human","reads":["b.comment"]}
             ]},"bodies":{"a":"确认需求","b":"核对需求","c":"交付结果"}}});
         let db = app.db.as_ref().unwrap();
+        let conversation = db.latest_or_create(&scope)?;
         let id = db.append_message(
-            db.latest_or_create(&scope)?,
+            conversation,
             &flow::Message {
                 role: Speaker::Assistant,
                 content: "三步建图".into(),
@@ -483,6 +599,7 @@ mod tests {
         )?;
         // An imported history entry can be inspected, but cannot grant apply authority.
         assert!(db.apply(root.path(), id, Apply::Workflow, &|_| {}).is_err());
+        app.open_latest_chat();
         for palette in THEMES {
             apply_theme(&ctx, palette);
             for size in [vec2(1180., 760.), vec2(820., 520.)] {
@@ -527,7 +644,9 @@ mod tests {
         app.load_workflow(path, None)?;
         app.choose_node("b", false)?;
         app.sync_chat()?;
-        assert!(app.tab == Tab::Chat);
+        assert!(app.chat.current == Some(Current::Saved(conversation)));
+        assert_eq!(app.chat.messages.len(), 1);
+        app.open_node_chat("b".into())?;
         assert!(matches!(&app.chat.scope,Some(Scope::Node{node_id,..}) if node_id=="b"));
         assert!(app.chat.messages.is_empty());
         assert!(app.composer.is_some());

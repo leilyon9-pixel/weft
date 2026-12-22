@@ -40,7 +40,7 @@ impl Composer {
                 egui::ScrollArea::vertical()
                     .max_height(canvas.height() * 0.60)
                     .show(ui, |ui| {
-                        send = self.composer_body(ui, false);
+                        send = self.composer_body(ui, None);
                     });
             });
         let height = response.response.rect.height();
@@ -51,15 +51,27 @@ impl Composer {
         send
     }
 
-    pub(super) fn chat(&mut self, ui: &mut Ui, busy: bool) -> bool {
+    /// The message box of a conversation. `choices` draws the model pickers
+    /// inside it and returns whether they can be sent with.
+    pub(super) fn chat(
+        &mut self,
+        ui: &mut Ui,
+        busy: bool,
+        choices: &mut dyn FnMut(&mut Ui) -> bool,
+    ) -> bool {
         self.busy = busy;
-        self.composer_body(ui, true)
+        self.composer_body(ui, Some(choices))
     }
     pub(super) fn draft(&mut self, text: String) {
         self.prompt = text;
     }
 
-    fn composer_body(&mut self, ui: &mut Ui, chat: bool) -> bool {
+    fn composer_body(
+        &mut self,
+        ui: &mut Ui,
+        mut choices: Option<&mut dyn FnMut(&mut Ui) -> bool>,
+    ) -> bool {
+        let chat = choices.is_some();
         let id = ui.id().with(if chat { "message" } else { "requirement" });
         let action = if chat { "发送" } else { "执行" };
         let t = theme(ui.ctx());
@@ -111,6 +123,11 @@ impl Composer {
                             .color(t.ph),
                         ),
                 );
+                if let Some(choices) = &mut choices
+                    && !choices(ui)
+                {
+                    self.busy = true;
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
                     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;

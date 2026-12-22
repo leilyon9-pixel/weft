@@ -19,7 +19,9 @@ pub(super) struct Workspace {
     pub notes: std::collections::HashMap<i64, String>,
     pub constraints: std::collections::HashMap<i64, String>,
     pub edits: std::collections::HashMap<(PathBuf, String), inspector::Draft>,
-    pub collapsed: [bool; 4],
+    pub todo_collapsed: bool,
+    /// The message whose proposed workflow is on the canvas, unsaved.
+    pub preview: Option<i64>,
     pub version: Option<u64>,
     pub poll_at: Option<Instant>,
     last_tick: Option<Instant>,
@@ -96,6 +98,7 @@ impl App {
         }
         self.canvas = canvas;
         self.work.dir = Some(dir);
+        self.work.preview = None;
         self.work.view = Some(view);
         self.work.steps = steps;
         self.work.run_id = run;
@@ -103,10 +106,10 @@ impl App {
         self.work.starting = None;
         self.work.follow = false;
         self.last_error = None;
-        self.tab = if run.is_some() {
-            Tab::Process
+        self.page = if run.is_some() {
+            panel::Detail::Process
         } else {
-            Tab::Definition
+            panel::Detail::Definition
         };
         self.update_status();
         self.sync_inspector()?;
@@ -135,9 +138,22 @@ impl App {
         } else {
             self.canvas.select_id(id)?;
         }
-        self.show_right = true;
-        self.tab = Tab::Chat;
         self.sync_inspector()
+    }
+
+    /// Leaves the canvas with no workflow on it.
+    pub(super) fn clear_canvas(&mut self) {
+        self.work.run_id = None;
+        self.work.dir = None;
+        self.work.view = None;
+        self.work.preview = None;
+        self.work.steps.clear();
+        self.work.inspect = Default::default();
+        self.work.starting = None;
+        self.work.follow = false;
+        self.canvas = Canvas::default();
+        self.composer = None;
+        self.update_status();
     }
 
     fn follow_latest(&mut self) {
@@ -146,11 +162,11 @@ impl App {
             && self.canvas.selected_id() != Some(&step.node)
         {
             let _ = self.canvas.select_id(&step.node);
-            self.tab = Tab::Process;
+            self.page = panel::Detail::Process;
         }
     }
 
-    fn update_status(&mut self) {
+    pub(super) fn update_status(&mut self) {
         self.status = if self.work.starting.is_some() {
             "正在检查工作流和订阅连接…".into()
         } else if let Some(run) = self.work.active() {
@@ -205,10 +221,10 @@ impl App {
         } else {
             self.work.inspect.pinned = None;
             self.work.follow = true;
-            self.tab = Tab::Process;
+            self.page = panel::Detail::Process;
         }
         self.last_error = None;
-        self.show_right = true;
+        self.layout.show(panel::PanelTab::Workflow);
         self.update_status();
         Ok(())
     }

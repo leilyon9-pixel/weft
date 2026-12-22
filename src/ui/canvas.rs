@@ -294,8 +294,14 @@ impl Canvas {
         self.clicked = false;
         let selected = self.selected;
         let (viewport, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        if self.viewport.is_some_and(|previous| previous != viewport) && self.target.is_none() {
-            self.target = selected;
+        if let Some(previous) = self.viewport
+            && previous != viewport
+        {
+            // The same point stays in the middle as the panel changes size.
+            self.pan += (viewport.size() - previous.size()) * 0.5;
+            if self.target.is_none() {
+                self.target = selected;
+            }
         }
         self.viewport = Some(viewport);
         let paint = ui.painter_at(viewport);
@@ -379,7 +385,7 @@ impl Canvas {
             paint.text(
                 viewport.min + vec2(32., 56.),
                 Align2::LEFT_TOP,
-                "从右侧对话开始设计工作流",
+                "用对话设计工作流",
                 FontId::proportional(15.),
                 t.fg,
             );
@@ -800,7 +806,8 @@ fn draw_card(
 }
 
 impl App {
-    pub(super) fn graph_workspace(&mut self, ui: &mut egui::Ui) {
+    /// `composer` is whether there is room for the new-run box.
+    pub(super) fn graph_workspace(&mut self, ui: &mut egui::Ui, composer: bool) {
         let t = theme(ui.ctx());
         let well = ui.max_rect();
         ui.painter().rect(
@@ -817,7 +824,7 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     ui.label(title(
                         t,
-                        if self.work.dir.is_none() {
+                        if self.work.preview.is_some() {
                             "工作流预览"
                         } else {
                             "工作流画布"
@@ -842,6 +849,7 @@ impl App {
         let dock = self
             .composer
             .as_ref()
+            .filter(|_| composer)
             .map_or(0., |c| c.height.min(content.height() * 0.65) + 24.);
         let graph = Rect::from_min_max(
             content.min,
@@ -877,22 +885,18 @@ impl App {
         if self.canvas.selected_edge != prev_edge && self.canvas.selected_edge.is_some() {
             self.work.follow = false;
             self.editors.role_draft = None;
-            self.show_right = true;
             ui.ctx().request_repaint();
         }
         if self.canvas.selected != previous || self.canvas.clicked {
             self.work.follow = false;
             self.editors.role_draft = None;
-            if self.canvas.selected.is_some() {
-                self.show_right = true;
-            }
-            self.tab = Tab::Chat;
             let result = self.sync_inspector();
             self.report(result);
             ui.ctx().request_repaint();
         }
         let busy = self.job.is_some() || self.work.busy();
-        if let Some(composer) = &mut self.composer
+        let requirement = self.composer.as_mut().filter(|_| composer);
+        if let Some(composer) = requirement
             && composer.show(ui.ctx(), content, busy)
             && let Some(dir) = self.work.dir.clone()
         {
@@ -945,54 +949,6 @@ impl App {
         {
             self.canvas.focus_selected();
         }
-        if self.work.dir.is_some() && self.work.run_id.is_none() {
-            ui.add_space(6.);
-            let connecting = self.canvas.connect_from.is_some();
-            if ui
-                .add_enabled_ui(self.canvas.selected.is_some() || connecting, |ui| {
-                    button(
-                        ui,
-                        if connecting { "取消连线" } else { "连线" },
-                        if connecting {
-                            ButtonKind::Primary
-                        } else {
-                            ButtonKind::Ghost
-                        },
-                    )
-                })
-                .inner
-                .on_hover_text("从当前选中节点发起连线，点击目标节点选择传递产出或失败回边")
-                .clicked()
-            {
-                if connecting {
-                    self.canvas.connect_from = None;
-                } else {
-                    self.canvas.connect_from = self.canvas.selected;
-                    self.status = "连线模式：点击画布中的目标节点建立连线，按 Esc 取消".into();
-                }
-            }
-            if button(ui, "+ 节点", ButtonKind::Ghost)
-                .on_hover_text("自由新建节点或从共享节点库组合加入当前工作流")
-                .clicked()
-            {
-                let default_read = self
-                    .canvas
-                    .selected_id()
-                    .and_then(|id| {
-                        self.work
-                            .view
-                            .as_ref()?
-                            .workflow
-                            .node_outputs(id)
-                            .ok()?
-                            .into_iter()
-                            .next()
-                            .map(|out| format!("{id}.{out}"))
-                    })
-                    .or_else(|| Some("run.requirement".into()));
-                self.editors.new_node = Some(roles::NewNodeDialog::inline(default_read));
-            }
-        }
         ui.menu_button(RichText::new(icon::DOTS_THREE).size(16.), |ui| {
             ui.label(
                 RichText::new("双击节点聚焦 · Esc 取消选择")
@@ -1000,6 +956,59 @@ impl App {
                     .color(t.fg2),
             );
         });
+    }
+
+    /// Connecting and adding nodes, for a definition that can be edited.
+    /// Laid out from the right.
+    pub(super) fn edit_tools(&mut self, ui: &mut egui::Ui) {
+        if self.work.dir.is_none() || self.work.run_id.is_some() {
+            return;
+        }
+        if button(ui, "+ 节点", ButtonKind::Ghost)
+            .on_hover_text("自由新建节点或从共享节点库组合加入当前工作流")
+            .clicked()
+        {
+            let default_read = self
+                .canvas
+                .selected_id()
+                .and_then(|id| {
+                    self.work
+                        .view
+                        .as_ref()?
+                        .workflow
+                        .node_outputs(id)
+                        .ok()?
+                        .into_iter()
+                        .next()
+                        .map(|out| format!("{id}.{out}"))
+                })
+                .or_else(|| Some("run.requirement".into()));
+            self.editors.new_node = Some(roles::NewNodeDialog::inline(default_read));
+        }
+        let connecting = self.canvas.connect_from.is_some();
+        if ui
+            .add_enabled_ui(self.canvas.selected.is_some() || connecting, |ui| {
+                button(
+                    ui,
+                    if connecting { "取消连线" } else { "连线" },
+                    if connecting {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Ghost
+                    },
+                )
+            })
+            .inner
+            .on_hover_text("从当前选中节点发起连线，点击目标节点选择传递产出或失败回边")
+            .clicked()
+        {
+            if connecting {
+                self.canvas.connect_from = None;
+            } else {
+                self.canvas.connect_from = self.canvas.selected;
+                self.status = "连线模式：点击画布中的目标节点建立连线，按 Esc 取消".into();
+            }
+        }
     }
 }
 
@@ -1125,7 +1134,8 @@ mod tests {
                 worker.join().unwrap()
             })?;
             assert_eq!(state.node_id.as_deref(), Some("approve"));
-            assert_eq!(state.tab.as_deref(), Some("chat"));
+            assert_eq!(state.tab.as_deref(), Some("definition"));
+            assert_eq!(state.panel.as_deref(), Some("docked"));
             assert_eq!(state.nodes.len(), 6);
             assert!(state.workflow.unwrap().ends_with("workflows/weft-dev"));
         }
@@ -1178,9 +1188,10 @@ mod tests {
         assert_eq!(app.work.inspect.inputs.len(), 1);
         assert!(labels.iter().any(|s| s == "通过并继续"), "{labels:?}");
         assert!(labels.iter().any(|s| s == "打回"));
+        let conversation = app.chat.current.clone();
         app.choose_node("check", true)?;
-        assert!(app.tab == Tab::Chat);
-        app.tab = Tab::Process;
+        assert_eq!(app.chat.current, conversation);
+        app.page = panel::Detail::Process;
         let labels = render_app(&mut app, &ctx, vec2(1180., 760.));
         assert!(labels.iter().any(|s| s == "查看命令日志"), "{labels:?}");
         assert!(labels.iter().any(|s| s == "从此节点重跑"));
@@ -1215,7 +1226,12 @@ mod tests {
                 };
                 let output = ctx.run(input, |ctx| app.update(ctx, &mut frame));
                 let area = app.canvas.viewport.unwrap();
-                assert!(area.is_positive() && area.left() >= 164. && area.right() <= size.x - 248.);
+                // Sidebar, conversation, then the workflow panel.
+                assert!(
+                    area.is_positive()
+                        && area.left() >= 164. + CHAT_MIN
+                        && area.right() <= size.x
+                );
                 assert!(
                     area.top() >= TITLE_HEIGHT + PANEL_HEADER
                         && area.bottom() <= size.y - STATUS_HEIGHT
@@ -1300,6 +1316,7 @@ mod tests {
 
             // 2. Canvas selected edge editor view (both solid and dashed back edge)
             app.canvas.selected = None;
+            app.layout.tab = panel::PanelTab::Workflow;
             app.canvas.selected_edge = Some(SelectedEdge {
                 from: "plan".into(),
                 to: "approve".into(),

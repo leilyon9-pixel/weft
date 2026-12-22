@@ -1,7 +1,8 @@
 use super::*;
-use egui::{FontId, Sense, Ui, pos2};
+use egui::{Sense, Ui};
 
 use super::background::Action;
+use super::panel::Detail;
 use anyhow::Context;
 use weft::{
     effort,
@@ -50,92 +51,72 @@ impl Draft {
 }
 
 impl App {
-    pub(super) fn inspector(&mut self, ctx: &egui::Context) {
-        let t = theme(ctx);
-        egui::SidePanel::right("inspector")
-            .default_width(RIGHT_WIDTH)
-            .width_range(248.0..=(ctx.available_rect().width() - 440.).clamp(248., 520.))
-            .resizable(true)
-            .frame(egui::Frame::new().fill(t.shell).inner_margin(egui::Margin {
-                left: 1,
-                right: 5,
-                top: 0,
-                bottom: 5,
-            }))
-            .show_separator_line(false)
-            .show(ctx, |ui| {
-                ui.painter().rect_stroke(
-                    ui.max_rect(),
-                    6,
-                    Stroke::new(1.0_f32, t.groove),
-                    egui::StrokeKind::Inside,
-                );
-                if self.editors.role_draft.is_some() {
-                    self.role_editor_panel(ui);
-                    return;
-                }
-                if let Some(edge) = self.canvas.selected_edge.clone() {
-                    self.edge_editor(ui, edge);
-                    return;
-                }
-                if self.work.dir.is_none() {
-                    self.tab = Tab::Chat;
-                    self.chat_panel(ui);
-                    return;
-                }
-                let info = &self.work.inspect;
-                self.tabs(ui, (Some(info.count), Some(info.outputs.len())));
-                if self.tab == Tab::Chat {
-                    self.chat_panel(ui);
-                    return;
-                }
-                if self.canvas.selected.is_some() {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(9, 5))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            self.controls(ui);
-                        });
-                    ui.separator();
-                }
-                let live = self.tab == Tab::Process
-                    && self
-                        .work
-                        .active()
-                        .is_some_and(|r| r.status == RunStatus::Running);
-                egui::ScrollArea::vertical()
-                    .id_salt((
-                        self.tab,
-                        self.work.run_id,
-                        self.work.inspect.step,
-                        self.canvas.selected_id(),
-                    ))
-                    .stick_to_bottom(live)
-                    .auto_shrink([false, false])
+    /// The chosen node's process and definition, or the run's progress.
+    pub(super) fn node_detail(&mut self, ui: &mut Ui) {
+        let chosen = self.canvas.selected.is_some();
+        if chosen {
+            self.detail_tabs(ui);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(9, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.controls(ui);
+                });
+            ui.separator();
+        }
+        let live = self.page == Detail::Process
+            && self
+                .work
+                .active()
+                .is_some_and(|r| r.status == RunStatus::Running);
+        egui::ScrollArea::vertical()
+            .id_salt((
+                self.page,
+                self.work.run_id,
+                self.work.inspect.step,
+                self.canvas.selected_id(),
+            ))
+            .stick_to_bottom(live)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(8, 9))
                     .show(ui, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(8, 9))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.spacing_mut().text_edit_width = ui.available_width();
-                                ui.spacing_mut().combo_width = ui.available_width();
-                                if self.canvas.selected.is_none() {
-                                    self.overview(ui);
-                                } else if self.tab == Tab::Process {
-                                    self.process(ui);
-                                } else {
-                                    self.definition(ui);
-                                }
-                            });
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().text_edit_width = ui.available_width();
+                        ui.spacing_mut().combo_width = ui.available_width();
+                        if !chosen {
+                            self.overview(ui);
+                        } else if self.page == Detail::Process {
+                            self.process(ui);
+                        } else {
+                            self.definition(ui);
+                        }
                     });
             });
+    }
+
+    fn detail_tabs(&mut self, ui: &mut Ui) {
+        let (events, outputs) = (self.work.inspect.count, self.work.inspect.outputs.len());
+        ui.horizontal(|ui| {
+            ui.add_space(6.);
+            ui.spacing_mut().item_spacing.x = 4.;
+            for (page, name, count) in [
+                (Detail::Process, "Loop 过程", events),
+                (Detail::Definition, "定义与产出", outputs),
+            ] {
+                if tab_button(ui, self.page == page, name, Some(count)) {
+                    self.page = page;
+                }
+            }
+        });
     }
 
     fn overview(&mut self, ui: &mut Ui) {
         let t = theme(ui.ctx());
         let Some(view) = &self.work.view else {
             ui.label(title(t, "工作流", 14.));
-            ui.weak("从工程的 workflows 目录选择工作流，或在左侧打开共享工作流目录。");
+            ui.weak("从工程的 workflows 目录选择工作流，或打开共享工作流目录。");
             return;
         };
         ui.label(title(t, &view.workflow.name, 15.));
@@ -175,10 +156,19 @@ impl App {
         let Ok(node) = view.workflow.node(&inspect.node) else {
             return;
         };
+        let mut chat = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(title(theme(ui.ctx()), &node.title, 14.));
             ui.weak(format!("{} · {}", kind_name(node.kind), node.id));
+            let caption = format!("{}  就此节点对话", icon::CHAT_CIRCLE);
+            chat = button(ui, &caption, ButtonKind::Secondary).clicked();
         });
+        if chat {
+            let id = node.id.clone();
+            let result = self.open_node_chat(id);
+            self.report(result);
+            return;
+        }
         let Some(id) = self.work.run_id else { return };
         let mut pinned = inspect.pinned;
         let attempts: Vec<_> = self
@@ -234,7 +224,7 @@ impl App {
             self.report(result);
             return;
         }
-        if self.tab != Tab::Process {
+        if self.page != Detail::Process {
             return;
         }
         let Some(run) = self.work.runs.iter().find(|r| r.id == id) else {
@@ -815,7 +805,7 @@ impl App {
                     let r = match (r, keep) {
                         (Ok(()), Some(keep_id)) => {
                             let res = self.choose_node(&keep_id, false);
-                            self.tab = Tab::Definition;
+                            self.page = Detail::Definition;
                             res
                         }
                         (other, _) => other,
@@ -864,7 +854,7 @@ impl App {
                 .and_then(|_| self.load_workflow(path.clone(), None))
                 .and_then(|_| self.choose_node(&id, false));
             if result.is_ok() && save {
-                self.tab = Tab::Definition;
+                self.page = Detail::Definition;
                 self.status = "工作流已保存 · 新运行生效".into();
             }
             self.report(result);
@@ -904,7 +894,7 @@ impl App {
         }
     }
 
-    fn edge_editor(&mut self, ui: &mut Ui, edge: canvas::SelectedEdge) {
+    pub(super) fn edge_editor(&mut self, ui: &mut Ui, edge: canvas::SelectedEdge) {
         let t = theme(ui.ctx());
         let Some(view) = &self.work.view else {
             self.canvas.selected_edge = None;
@@ -1080,67 +1070,6 @@ impl App {
                 Err(e) => self.report(Err(e)),
             }
         }
-    }
-
-    fn tabs(&mut self, ui: &mut Ui, (events, outputs): (Option<usize>, Option<usize>)) {
-        let t = theme(ui.ctx());
-        let narrow = ui.available_width() < 310.;
-        ui.horizontal(|ui| {
-            ui.add_space(4.);
-            ui.spacing_mut().item_spacing.x = 4.;
-            let standard = [
-                (Tab::Chat, "对话", None),
-                (Tab::Process, "Loop 过程", events),
-                (Tab::Definition, "定义与产出", outputs),
-            ];
-            for (tab, name, count) in standard {
-                let on = self.tab == tab;
-                let color = if on { t.strong } else { t.fg };
-                let p = ui.painter();
-                let label = p.layout_no_wrap(name.to_owned(), FontId::proportional(13.), color);
-                let badge = count
-                    .filter(|_| !narrow || tab == Tab::Process)
-                    .filter(|&n| n > 0)
-                    .map(|n| p.layout_no_wrap(n.to_string(), FontId::proportional(11.), t.fg));
-                let badge_width = badge.as_ref().map_or(0., |b| b.size().x + 12. + 6.);
-                let (rect, response) = ui.allocate_exact_size(
-                    vec2(label.size().x + badge_width + 12., PANEL_HEADER),
-                    Sense::click(),
-                );
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, name)
-                });
-                focus_ring(ui, &response);
-                let p = ui.painter();
-                let text_left = rect.left() + 8.;
-                p.galley(
-                    pos2(text_left, rect.center().y - label.size().y / 2.),
-                    label.clone(),
-                    color,
-                );
-                if let Some(badge) = badge {
-                    let chip = Rect::from_min_size(
-                        pos2(text_left + label.size().x + 6., rect.center().y - 8.),
-                        vec2(badge.size().x + 12., 16.),
-                    );
-                    p.rect_filled(chip, 8, t.chip);
-                    p.galley(chip.center() - badge.size() / 2., badge, t.fg);
-                }
-                if on {
-                    p.rect_filled(
-                        Rect::from_min_max(
-                            pos2(rect.left(), rect.bottom() - 1.),
-                            rect.right_bottom(),
-                        ),
-                        0,
-                        t.accent,
-                    );
-                }
-                if response.clicked() {
-                    self.tab = tab;
-                }
-            }
-        });
     }
 }
 

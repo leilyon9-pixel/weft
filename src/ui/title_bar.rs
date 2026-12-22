@@ -169,13 +169,13 @@ impl App {
                             && icon_button_with(
                                 ui,
                                 icon::SIDEBAR_SIMPLE,
-                                "切换详情 · Ctrl+J",
+                                "工作流面板 · Ctrl+J",
                                 28.,
                                 true,
                             )
                             .clicked()
                         {
-                            self.show_right = !self.show_right;
+                            self.layout.open = !self.layout.open;
                         }
                         self.settings_menu(ui);
                         self.connections_menu(ui);
@@ -189,61 +189,30 @@ impl App {
             });
     }
 
-    /// Project name in the middle of the title bar; clicking switches project.
+    /// Project and conversation in the middle of the title bar; clicking
+    /// switches project.
     fn workspace_switcher(&mut self, ui: &mut Ui, bar: Rect) {
         let project = self.project.as_deref();
-        let t = theme(ui.ctx());
         let rect = Rect::from_center_size(
             bar.center(),
             vec2((bar.width() - 560.).clamp(160., 440.), 24.),
         );
-        let response = ui.interact(rect, ui.id().with("workspace_switcher"), Sense::click());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "切换工程"));
-        let p = ui.painter();
-        p.rect(
-            rect,
-            5,
-            if response.hovered() { t.hover } else { t.shell },
-            Stroke::new(1.0f32, t.groove),
-            egui::StrokeKind::Inside,
-        );
-        glyph(
-            p,
-            pos2(rect.left() + 16., rect.center().y),
-            icon::FOLDER,
-            14.,
-            t.fg2,
-            false,
-        );
         let name = project
             .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy())
-            .unwrap_or("打开工程".into());
-        let name = format!("{name}  /  {}", self.work.title());
-        line(
-            p,
-            pos2(rect.left() + 30., rect.center().y),
-            &name,
-            FontId::proportional(12.),
-            t.fg2,
-            rect.width() - 64.,
-        );
-        glyph(
-            p,
-            pos2(rect.right() - 16., rect.center().y),
-            icon::CARET_DOWN,
-            12.,
-            t.fg2,
-            false,
-        );
-        focus_ring(ui, &response);
+            .map_or("打开工程".into(), |name| name.to_string_lossy());
+        let conversation = match self.chat.title.as_str() {
+            "" => "新对话",
+            title => title,
+        };
+        let label = format!("{name}  /  {conversation}");
         let path = project.map_or(String::new(), |p| format!("{}\n", p.display()));
+        let response = dropdown(ui, rect, "workspace_switcher", icon::FOLDER, &label)
+            .on_hover_text(format!("{path}切换工程"));
         let popup = ui.id().with("switch_workspace");
-        let response = response.on_hover_text(format!("{path}切换工程、工作流或运行"));
         if response.clicked() {
             ui.memory_mut(|m| m.toggle_popup(popup));
         }
+        let mut pick = None;
         egui::popup_below_widget(
             ui,
             popup,
@@ -268,10 +237,24 @@ impl App {
                             self.opening = true;
                             ui.memory_mut(|m| m.close_popup());
                         }
-                        self.navigation(ui, true);
+                        for path in &self.recent {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            let current = self.project.as_ref() == Some(path);
+                            if row(ui, current, Lead::Icon(icon::FOLDER), &name, None, &[])
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                pick = Some(path.clone());
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
                     });
             },
         );
+        if let Some(path) = pick {
+            let result = self.open(&path);
+            self.report(result);
+        }
     }
 
     fn settings_menu(&mut self, ui: &mut Ui) {

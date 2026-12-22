@@ -1,3 +1,5 @@
+use super::chat::Current;
+use super::panel::{Detail, PanelTab};
 use super::{App, egui};
 use weft::view_control::{Command, POLL_INTERVAL, Pending, ViewState};
 
@@ -23,8 +25,12 @@ impl App {
                     request.reply(Err(e.to_string()));
                     return None;
                 }
+                self.layout.show(PanelTab::Workflow);
             }
-            Command::Fit => self.canvas.fit(),
+            Command::Fit => {
+                self.layout.show(PanelTab::Workflow);
+                self.canvas.fit();
+            }
             Command::Inspect => {}
         }
         Some(request)
@@ -37,12 +43,25 @@ impl App {
             state.workflow = self.work.dir.clone();
             state.run_id = self.work.run_id;
             state.event_count = self.work.inspect.count;
-            if self.show_right {
+            if let Some(Current::Saved(id)) = self.chat.current {
+                state.conversation = Some(id);
+            }
+            let layout = &self.layout;
+            state.panel = Some(
+                match (layout.open, layout.max) {
+                    (false, _) => "closed",
+                    (true, false) => "docked",
+                    (true, true) => "max",
+                }
+                .into(),
+            );
+            if layout.open {
                 state.tab = Some(
-                    match self.tab {
-                        super::Tab::Chat => "chat",
-                        super::Tab::Process => "loop",
-                        super::Tab::Definition => "definition",
+                    match layout.tab {
+                        PanelTab::Workflow if self.page == Detail::Process => "loop",
+                        PanelTab::Workflow => "definition",
+                        PanelTab::Runs => "runs",
+                        PanelTab::Roles => "roles",
                     }
                     .into(),
                 );

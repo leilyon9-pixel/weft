@@ -31,6 +31,10 @@ pub struct ViewState {
     pub run_id: Option<i64>,
     pub node_id: Option<String>,
     pub tab: Option<String>,
+    /// The workflow panel: closed, docked beside the conversation or max.
+    pub panel: Option<String>,
+    /// The stored conversation on show.
+    pub conversation: Option<i64>,
     pub nodes: Vec<String>,
     pub event_count: usize,
     pub status: String,
