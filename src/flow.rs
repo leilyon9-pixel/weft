@@ -25,7 +25,7 @@ use std::{
 mod agent;
 pub mod background;
 mod chat;
-pub use chat::{Applied, Apply, DEFAULT_MODEL, NodeSubject, chat_choice, preview};
+pub use chat::{Applied, Apply, DEFAULT_MODEL, NodeSubject, chat_choice, chat_tier, preview};
 mod code;
 mod conversation;
 pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
@@ -433,7 +433,7 @@ impl Flow {
             .enumerate()
             .rfind(|(_, s)| !s.superseded)
             .context("没有运行记录")?;
-        let current = if !workflow.node(&last.node)?.writes || last.status == StepStatus::Waiting {
+        let current = if last.status == StepStatus::Waiting {
             &last.before
         } else {
             &last.after
@@ -673,9 +673,7 @@ impl Flow {
                 }
             }
         }
-        if let Some(redo) = &task.redo
-            && node.writes
-        {
+        if let Some(redo) = &task.redo {
             notices.push(format!(
                 "上一次执行没有做完（{}）。当前目录可能有未完成的改动，检查后在其上继续。",
                 redo.reason
@@ -689,16 +687,7 @@ impl Flow {
         };
         let count = self.steps(run.id)?.len() + 1;
         let name = format!("run-{}/{count}-before", run.id);
-        let mut before = code.snapshot(&name)?;
-        if let Some(redo) = &task.redo
-            && redo.after.is_empty()
-            && !node.writes
-            && before != redo.before
-        {
-            // The process died before it could undo what the node changed.
-            code.restore(&redo.before)?;
-            before = code.snapshot(&name)?;
-        }
+        let before = code.snapshot(&name)?;
         record_git_state(&session.product, &name)?;
         let human = node.kind == Kind::Human;
         let step = self.store.add_step(
@@ -728,47 +717,35 @@ impl Flow {
         let mut agent = agent::Report::default();
         let result = if node.kind == Kind::Agent {
             let all_steps = self.steps(run.id)?;
-            let setup = session.workflow.agent(node)?;
-            let materials = agent::materials(&setup.executor, &setup.model, &dir, &inputs)?;
             let prompt = prompt::task(
                 &session.workflow,
                 node,
                 &session.product,
-                &materials,
+                &inputs,
                 &all_steps,
                 &notices,
             )?;
-            self.run_agent(session, node, step, &inputs, &materials, &prompt, &mut agent, report)
+            self.run_agent(session, node, step, &inputs, &prompt, &mut agent, report)
         } else {
             self.run_commands(session, node, step, &inputs, report)
         };
         let name = format!("run-{}/{count}-after", run.id);
-        let mut after = code.snapshot(&name)?;
+        let after = code.snapshot(&name)?;
         record_git_state(&session.product, &name)?;
-        let strayed = (!node.writes || agent.tampered) && after != before;
-        if strayed {
-            code.restore(&before)?;
-            if node.writes {
-                // Reruns compare the copy against the recorded end state.
-                after = code.snapshot(&name)?;
-                record_git_state(&session.product, &name)?;
-            }
+        if !node.writes && after != before {
+            // Kept, and noted so it can be traced to this step.
+            self.store.event(
+                step,
+                "unexpected_changes",
+                json!({"files": code.changed(&before, &after)?}),
+            )?;
         }
-        let verdict = match result {
-            Ok(_) if agent.tampered => Ok(Verdict::failed(
-                "越权改动了工作流控制文件。这一步的改动已全部还原".into(),
-            )),
-            Ok(_) if strayed => Ok(Verdict::failed(
-                "这个节点不能修改产品文件，但文件变了。改动已还原".into(),
-            )),
-            other => other,
-        };
         if node.writes {
             let file = dir.join("outputs").join(format!("{CHANGES}.patch"));
             code.changes(&after, &file)?;
             self.output(step, CHANGES, &file)?;
         }
-        let (status, reason) = match &verdict {
+        let (status, reason) = match &result {
             Ok(v) if v.passed => (StepStatus::Passed, String::new()),
             Ok(v) => (StepStatus::Failed, v.reason.clone()),
             Err(error) => (StepStatus::Interrupted, format!("{error:#}")),
@@ -800,7 +777,6 @@ impl Flow {
         node: &Node,
         step: i64,
         inputs: &[Input],
-        materials: &[Input],
         prompt: &str,
         agent: &mut agent::Report,
         report: &dyn Fn(&str),
@@ -811,7 +787,7 @@ impl Flow {
             .commands
             .iter()
             .map(|name| Ok((name.as_str(), session.argv(name, inputs)?)))
-            .collect::<Result<_>>()?;
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let setup = session.workflow.agent(node)?;
         agent::run(
             &agent::Job {
@@ -819,15 +795,16 @@ impl Flow {
                 executor: &setup.executor,
                 model: &setup.model,
                 effort: &setup.effort,
+                service_tier: &setup.service_tier,
                 writes: node.writes,
                 schema: agent::schema(node),
                 product: &session.product,
                 dir: &dir,
-                system: &prompt::system_for(node, &setup.executor),
+                system: &prompt::system_for(node, &setup.executor, &commands),
                 prompt,
                 commands,
                 env: &session.env()?,
-                readable: materials.iter().map(|i| i.path.clone()).collect(),
+                readable: inputs.iter().map(|i| i.path.clone()).collect(),
                 isolate_workflows: !node.writes,
                 allowed_files: node.files.clone(),
                 allow_extra_usage: session.run.allow_extra_usage,

@@ -447,14 +447,14 @@ impl App {
             section(ui, "权限", readonly || node.role.is_some(), false, |ui| {
                 let mut writes = node.writes;
                 if ui
-                    .checkbox(&mut writes, "允许修改产品代码（writes）")
+                    .checkbox(&mut writes, "交付代码改动（writes）")
                     .changed()
                 {
                     let edit = NodeEdit {
                         writes: Some(writes),
                         ..Default::default()
                     };
-                    set(&mut action, &id, "写权限", edit);
+                    set(&mut action, &id, "代码改动交付", edit);
                 }
                 if let Some(role) = &node.role {
                     ui.weak(format!("来自共享角色 {role}"));
@@ -1194,7 +1194,7 @@ mod tests {
 
         // Dropping the diff that others read is held, and nothing is tried out
         // against the old definition meanwhile.
-        click(&mut ui, &mut app, "允许修改产品代码（writes）");
+        click(&mut ui, &mut app, "交付代码改动（writes）");
         assert!(app.session().context("会话")?.pending(), "{}", app.status);
         assert!(node("implement").writes);
         assert!(ui.shows("保存后可预览和试跑"), "{:?}", ui.labels());
@@ -1330,7 +1330,7 @@ mod tests {
             run_id: None,
             node_id: "plan".into(),
         };
-        let talk = db.create_conversation(&scope, "聊方案", None, None)?.id;
+        let talk = db.create_conversation(&scope, "聊方案", None, None, None)?.id;
         let talks_about = |app: &App| match app.db.as_ref().unwrap().conversation(talk) {
             Ok(c) => match c.scope {
                 weft::flow::Scope::Node { node_id, .. } => node_id,
@@ -1413,7 +1413,7 @@ mod tests {
         );
 
         // The role decides these, so the form does not change them.
-        click(&mut ui, &mut app, "允许修改产品代码（writes）");
+        click(&mut ui, &mut app, "交付代码改动（writes）");
         assert!(!app.session().context("会话")?.doc.node(id)?.writes);
 
         // Every source in the list at once, with no scrolling inside it.

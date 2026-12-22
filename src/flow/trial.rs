@@ -10,7 +10,7 @@ use super::{
     prompt,
     store::{Input, StepStatus},
 };
-use crate::{effort, runner::Limit};
+use crate::{effort, runner::Limit, service_tier};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -84,6 +84,7 @@ pub struct TrialOptions {
     pub body_file: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub service_tier: Option<String>,
     pub timeout_minutes: Option<u64>,
 }
 
@@ -118,6 +119,11 @@ pub struct TrialReport {
     pub node: String,
     pub model: String,
     pub effort: String,
+    #[serde(skip_serializing_if = "service_tier::is_follow")]
+    pub service_tier: String,
+    /// Something the run did differently from what was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<&'static str>,
     pub changed: Vec<&'static str>,
     pub blocked_commands: Vec<String>,
     pub baseline: BaselineSummary,
@@ -324,11 +330,17 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
         agent_cfg.effort = effort.clone();
         changed.push("effort");
     }
+    if let Some(tier) = &options.service_tier {
+        agent_cfg.service_tier = tier.clone();
+        changed.push("service_tier");
+    } else if options.model.is_some() {
+        agent_cfg.drop_unsupported_tier();
+    }
     effort::check(&agent_cfg.executor, &agent_cfg.model, &agent_cfg.effort)?;
+    service_tier::check(&agent_cfg.executor, &agent_cfg.model, &agent_cfg.service_tier)?;
 
     let mut trial_node = case.node.clone();
-    // Trials never mutate repository state or run side-effecting commands.
-    trial_node.writes = false;
+    // Commands that publish are not suggested to a trial.
     let mut blocked_commands = Vec::new();
     let mut allowed_commands = BTreeMap::new();
     for name in &trial_node.commands {
@@ -400,11 +412,12 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
             executor: &agent_cfg.executor,
             model: &agent_cfg.model,
             effort: &agent_cfg.effort,
-            writes: false,
+            service_tier: &agent_cfg.service_tier,
+            writes: trial_node.writes,
             schema: agent::schema(&trial_node),
             product: &sandbox_product,
             dir: &sandbox_step,
-            system: &prompt::system_for(&trial_node, &agent_cfg.executor),
+            system: &prompt::system_for(&trial_node, &agent_cfg.executor, &commands_ref),
             prompt: &prompt_text,
             commands: commands_ref,
             env: &case.env,
@@ -444,15 +457,6 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
             } else {
                 "runtime"
             }),
-            outputs: BTreeMap::new(),
-            denied: agent_report.denied,
-            usage,
-        },
-        Ok(()) if agent_report.tampered => TrialOutcome {
-            status: StepStatus::Failed,
-            passed: false,
-            reason: "越权改动了工作流控制文件，已还原".into(),
-            failure_layer: Some("verdict"),
             outputs: BTreeMap::new(),
             denied: agent_report.denied,
             usage,
@@ -521,6 +525,8 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
         node: trial_node.id,
         model: agent_cfg.model,
         effort: agent_cfg.effort,
+        service_tier: agent_cfg.service_tier,
+        notice: agent_report.notice,
         changed,
         blocked_commands,
         baseline,

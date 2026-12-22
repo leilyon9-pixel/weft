@@ -663,7 +663,7 @@ impl App {
         let id = match self.chat.current {
             Some(Current::Saved(id)) => id,
             _ => {
-                let id = db.create_conversation(&scope, "", None, None)?.id;
+                let id = db.create_conversation(&scope, "", None, None, None)?.id;
                 self.chat.current = Some(Current::Saved(id));
                 id
             }
@@ -679,6 +679,7 @@ impl App {
                 conversation: id,
                 model: picked.then(|| self.chat.model.clone()),
                 effort: picked.then(|| self.chat.effort.clone()),
+                service_tier: None,
                 text: text.clone(),
             },
         )?;
@@ -1029,7 +1030,7 @@ mod tests {
         // Once stored it goes by the same name in the list, until renamed.
         let scope = app.chat.scope.clone().unwrap();
         let db = app.db.as_ref().unwrap();
-        let id = db.create_conversation(&scope, "", None, None)?.id;
+        let id = db.create_conversation(&scope, "", None, None, None)?.id;
         app.chat.listed_at = None;
         app.open_chat(Current::Saved(id))?;
         ui.settle(&mut app);

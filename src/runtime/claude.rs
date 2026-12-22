@@ -2,24 +2,15 @@
 
 use super::{
     AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
-    executor::{
-        Outcome, Request, Usage, classify_error, extra_readable_dirs, node_tools,
-        parse_structured_text,
-    },
-    tools,
+    executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
 };
 use crate::{
-    runner::{Limit, Pipe, client_env, probe_combined},
-    sys::{cli_exe, command, data_dir},
+    runner::{BYPASS_KEYS, Limit, Pipe, client_env, probe_combined},
+    sys::{command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
+use serde_json::{Map, Value, json};
+use std::{fs, path::PathBuf, process::Command, time::Duration};
 
 pub(super) struct Claude;
 
@@ -236,16 +227,28 @@ impl RuntimeAdapter for Claude {
     }
 }
 
-/// An absolute path in Claude Code permission-rule form: `//c/dir/file` on
-/// Windows, `//dir/file` elsewhere. A single leading `/` would be relative.
-fn rule_path(path: &Path) -> String {
-    let text = tools::real(path).to_string_lossy().replace('\\', "/");
-    match text.as_bytes() {
-        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => {
-            format!("//{}{}", drive.to_ascii_lowercase() as char, &text[2..])
-        }
-        _ => format!("/{text}"),
+/// Settings passed on the command line, which win over the user's and the
+/// product's. Their `env` may not move the CLI off the subscription login, and
+/// terminal and MCP calls get the node's whole time instead of minutes.
+fn session_settings(limit: &Limit) -> Value {
+    let mut env: Map<String, Value> = BYPASS_KEYS
+        .iter()
+        .filter(|key| {
+            ["ANTHROPIC_", "CLAUDE_", "AWS_BEARER_TOKEN_BEDROCK"]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        })
+        .map(|key| ((*key).to_owned(), json!("")))
+        .collect();
+    let timeout = limit.timeout.as_millis().to_string();
+    for key in [
+        "BASH_DEFAULT_TIMEOUT_MS",
+        "BASH_MAX_TIMEOUT_MS",
+        "MCP_TOOL_TIMEOUT",
+    ] {
+        env.insert(key.into(), json!(timeout));
     }
+    json!({"apiKeyHelper": "", "env": env})
 }
 
 fn is_overage(info: &Value) -> bool {
@@ -265,21 +268,20 @@ pub(crate) fn run(
 ) -> Result<()> {
     let schema_json = serde_json::to_string(req.schema)?;
     let mut cmd = claude_cmd(req.env)?;
-    // Never pass `--bare`: Claude Code disables OAuth under `--bare`. Nor
-    // `--safe-mode`: it also turns off the node-tools MCP server.
-    // `--restricted` ignores user and project settings, removes every
-    // command-running tool and confines the file tools to the product and
-    // `--add-dir`. CLAUDE.md files and auto memory are switched off here.
+    // Never pass `--bare`: Claude Code disables OAuth under `--bare`.
+    // CLAUDE.md files and auto memory stay off so a step sees only what it is
+    // given; the agent can still read them itself.
     cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
         .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    let settings = req.dir.join("claude-settings.json");
+    fs::write(&settings, session_settings(&req.limit).to_string())?;
     cmd.args([
         "--print",
-        "--restricted",
+        "--dangerously-skip-permissions",
+        // Nobody is there to answer a question.
         "--permission-prompts",
         "none",
         "--no-session-persistence",
-        "--strict-mcp-config",
-        "--disable-slash-commands",
         "--model",
         req.model,
         "--system-prompt",
@@ -291,47 +293,9 @@ pub(crate) fn run(
         "--json-schema",
         &schema_json,
     ]);
+    cmd.arg("--settings").arg(&settings);
     if req.effort != "off" {
         cmd.args(["--effort", req.effort]);
-    }
-    if req.writes {
-        cmd.args([
-            "--tools",
-            "Read,Glob,Grep,Edit,Write",
-            "--permission-mode",
-            "acceptEdits",
-        ]);
-    } else {
-        cmd.args(["--tools", "Read,Glob,Grep"]);
-    }
-    // Materials outside the product are readable only; protected control
-    // files are neither readable nor writable.
-    let mut deny = Vec::new();
-    for dir in extra_readable_dirs(req.product, req.readable) {
-        let rule = format!("{}/**", rule_path(&dir));
-        deny.extend([format!("Edit({rule})"), format!("Write({rule})")]);
-        cmd.arg("--add-dir").arg(dir);
-    }
-    for file in req.protected {
-        let rule = rule_path(&file.path);
-        deny.extend(["Read", "Edit", "Write"].map(|tool| format!("{tool}({rule})")));
-    }
-    let settings = req.dir.join("claude-settings.json");
-    fs::write(&settings, json!({"permissions": {"deny": deny}}).to_string())?;
-    cmd.arg("--settings").arg(&settings);
-    if !req.commands.is_empty() {
-        let config = node_tools(req, false)?;
-        let servers = json!({"mcpServers": {"weft": {
-            "type": "stdio",
-            "command": cli_exe()?,
-            "args": ["node-tools", config],
-        }}});
-        let mcp = req.dir.join("claude-mcp.json");
-        fs::write(&mcp, servers.to_string())?;
-        cmd.arg("--mcp-config")
-            .arg(&mcp)
-            .args(["--allowedTools", "mcp__weft__run_command"])
-            .env("MCP_TOOL_TIMEOUT", req.limit.timeout.as_millis().to_string());
     }
 
     let mut pipe = Pipe::open_headless(

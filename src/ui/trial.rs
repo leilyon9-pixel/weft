@@ -256,7 +256,7 @@ impl App {
 
                 ui.add_space(4.);
                 ui.weak(format!(
-                    "来源：运行 #{} · 节点 {} · 第 {} 次尝试 · 输入 {} 份 · 基准：{} · 隔离目录禁写执行",
+                    "来源：运行 #{} · 节点 {} · 第 {} 次尝试 · 输入 {} 份 · 基准：{} · 隔离临时目录执行",
                     case.source.run,
                     case.node.id,
                     case.source.attempt,
@@ -389,6 +389,9 @@ impl App {
                     if let Some(reason) = report["trial"]["reason"].as_str().filter(|s| !s.is_empty()) {
                         ui.colored_label(t.fail, format!("试跑说明：{reason}"));
                     }
+                    if let Some(notice) = report["notice"].as_str() {
+                        ui.weak(notice);
+                    }
 
                     ui.add_space(4.);
                     egui::ScrollArea::vertical()
@@ -450,6 +453,7 @@ impl App {
                         body_file,
                         model,
                         effort,
+                        service_tier: None,
                     },
                 )?;
                 self.trial.report = None;

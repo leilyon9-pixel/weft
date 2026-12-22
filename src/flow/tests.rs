@@ -196,6 +196,7 @@ fn nothing_is_sent_unless_the_extension_answers() -> Result<()> {
         executor: &setup.executor,
         model: &setup.model,
         effort: &setup.effort,
+        service_tier: &setup.service_tier,
         writes: false,
         schema: agent::schema(node),
         product: dir.path(),
@@ -342,7 +343,7 @@ fn old_histories_become_conversations_and_later_old_writes_join_them() -> Result
     assert_eq!(db.proposal(proposed)?.0, db.conversation(id(&node(None))?)?.scope);
 
     // An old program still writes, into what it sees as one history per scope.
-    let newer = db.create_conversation(&architect, "新的", "", "")?;
+    let newer = db.create_conversation(&architect, "新的", "", "", "")?;
     insert("architect", &one, false, None, "user", "旧版又问", None)?;
     insert("architect", &two, false, None, "assistant", "旧版又答", None)?;
     drop(db);
@@ -520,7 +521,7 @@ fn a_node_conversation_goes_by_its_node_until_the_user_names_it() -> Result<()> 
         };
         db.append_message(id, &message)
     };
-    let id = db.create_conversation(&scope, "", None, None)?.id;
+    let id = db.create_conversation(&scope, "", None, None, None)?.id;
     ask(id, "第一句话")?;
     assert_eq!(db.conversation(id)?.title, title);
     assert_eq!(db.conversations(None)?[0].title, title);
@@ -531,7 +532,7 @@ fn a_node_conversation_goes_by_its_node_until_the_user_names_it() -> Result<()> 
     db.rename_conversation(id, "我起的名字")?;
     assert_eq!(db.conversation(id)?.title, "我起的名字");
     // A definition that is gone leaves the node ID.
-    let other = db.create_conversation(&scope, "", None, None)?.id;
+    let other = db.create_conversation(&scope, "", None, None, None)?.id;
     std::fs::remove_dir_all(&dir)?;
     assert_eq!(db.conversation(other)?.title, "step1");
     Ok(())
@@ -811,5 +812,77 @@ fn renaming_copying_and_removing_keep_references_and_files_in_step() -> Result<(
     assert!(!dir.join("nodes/again.md").exists());
     assert_eq!(saved.bodies["Commit"], "做事");
     assert_eq!(fs::read_to_string(dir.join("nodes/notes.md"))?, "用户自己的文件");
+    Ok(())
+}
+
+#[test]
+fn a_service_tier_follows_its_model_and_is_not_written_when_following() -> Result<()> {
+    use super::{Agent, chat_tier};
+    let folder = tempfile::tempdir()?;
+    let dir = folder.path();
+    let gpt = "openai-codex/gpt-6.2-sol";
+    let claude = "anthropic/claude-opus-5-5";
+    let node = json!({"id":"a","title":"实现","kind":"agent","gives":{"result":"结果"},
+        "agent":{"executor":"codex","model":gpt,"effort":"medium","service_tier":"follow"}});
+    let original = load(dir, json!([node]))?;
+    let written = |w: &Workflow| -> Result<String> {
+        w.save_checked(dir, None)?;
+        Ok(fs::read_to_string(dir.join("workflow.json"))?)
+    };
+    assert!(!written(&original)?.contains("service_tier"));
+
+    let mut draft = original.clone();
+    draft.set_service_tier("a", "fast")?;
+    assert!(written(&draft)?.contains(r#""service_tier": "fast""#));
+    draft.edit_node("a", None, Some("openai-codex/gpt-6.3-astra"), None)?;
+    assert_eq!(draft.agent(draft.node("a")?)?.service_tier, "fast");
+    draft.edit_node("a", None, Some(claude), None)?;
+    assert!(!written(&draft)?.contains("service_tier"));
+    let error = draft.set_service_tier("a", "standard").unwrap_err();
+    assert!(error.to_string().contains("只有 Codex"), "{error}");
+    assert!(draft.set_service_tier("a", "turbo").is_err());
+
+    let agent = Agent {
+        executor: "auto".into(),
+        model: gpt.into(),
+        effort: "medium".into(),
+        service_tier: "fast".into(),
+    };
+    let node = Some(&agent);
+    // The node's tier, until the conversation or the turn says otherwise.
+    assert_eq!(chat_tier(node, ("", ""), gpt, None), "fast");
+    assert_eq!(chat_tier(node, ("", "follow"), gpt, None), "follow");
+    assert_eq!(chat_tier(node, ("", "standard"), gpt, None), "standard");
+    assert_eq!(chat_tier(node, ("", "standard"), gpt, Some("follow")), "follow");
+    // A saved tier belongs to the model it was picked with.
+    assert_eq!(chat_tier(node, (claude, "standard"), gpt, None), "fast");
+    assert_eq!(chat_tier(node, ("", "standard"), claude, None), "follow");
+    assert_eq!(chat_tier(None, ("", ""), gpt, None), "follow");
+    assert_eq!(chat_tier(node, ("", ""), claude, Some("fast")), "fast");
+    Ok(())
+}
+
+#[test]
+fn conversations_saved_before_service_tiers_are_upgraded() -> Result<()> {
+    use super::{Flow, Scope};
+    let home = tempfile::tempdir()?;
+    let scope = Scope::Architect {
+        project: home.path().into(),
+    };
+    let db = Flow::open_in(home.path().into())?;
+    let id = db
+        .create_conversation(&scope, "旧对话", Some("openai-codex/gpt-6.2-sol"), Some("low"), None)?
+        .id;
+    drop(db);
+    rusqlite::Connection::open(home.path().join("flow.sqlite"))?
+        .execute_batch("ALTER TABLE conversations DROP COLUMN service_tier")?;
+    let db = Flow::open_in(home.path().into())?;
+    let old = db.conversation(id)?;
+    assert_eq!(
+        (old.title.as_str(), old.effort.as_str(), old.service_tier.as_str()),
+        ("旧对话", "low", "")
+    );
+    let new = db.create_conversation(&scope, "", None, None, Some("fast"))?;
+    assert_eq!(new.service_tier, "fast");
     Ok(())
 }

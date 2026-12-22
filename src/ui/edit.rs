@@ -825,14 +825,14 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::ui) mod tests {
     use super::super::canvas::tests::{at, move_node, window};
     use super::super::probe::Probe;
     use super::*;
     use weft::flow::NodeEdit;
     use egui::{Key, Modifiers, Pos2, vec2};
 
-    fn menu(ui: &mut Probe, app: &mut App, at: Pos2, item: &str) {
+    pub(in crate::ui) fn menu(ui: &mut Probe, app: &mut App, at: Pos2, item: &str) {
         ui.right_click(app, at);
         let entry = ui.find(|text, _| text == item);
         ui.click(app, entry);
@@ -1230,7 +1230,7 @@ mod tests {
             ui.settle(app);
             assert!(ui.shows(note), "{:?}", ui.labels());
             assert!(!ui.shows("删除此节点"));
-            for control in ["允许修改产品代码（writes）", "删除产出"] {
+            for control in ["交付代码改动（writes）", "删除产出"] {
                 let spot = ui.find(|text, _| text == control);
                 ui.click(app, spot);
             }

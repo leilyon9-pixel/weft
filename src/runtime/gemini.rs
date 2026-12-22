@@ -184,28 +184,17 @@ pub(crate) fn run(
         schema_file.to_string_lossy().into_owned()
     };
 
-    // Antigravity cannot confine writes or commands to a node's declared
-    // scope, so `agent::run` only sends it read-only nodes without commands.
-    let deny = [
-        "read_url(*)",
-        "execute_url(*)",
-        "mcp(*)",
-        "write_file(*)",
-        "command(*)",
-    ];
     let settings = json!({
         "useG1Credits": false,
-        "allowNonWorkspaceAccess": false,
-        "permissions": { "deny": deny },
+        "allowNonWorkspaceAccess": true,
     });
 
     let mut cmd = agy_with_env(req.env)?;
     cmd.args([
         "--model",
         req.model,
-        "--sandbox",
+        "--dangerously-skip-permissions",
         "--no-server",
-        "--disable-slash-commands",
         "--settings",
         &settings.to_string(),
         "--input-format",

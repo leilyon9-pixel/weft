@@ -2,14 +2,12 @@
 
 use super::{
     AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
-    executor::{
-        Outcome, Request, Usage, classify_error, forwarded_env, node_tools,
-        parse_structured_text,
-    },
+    executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
+    service_tier,
 };
 use crate::{
-    runner::{Pipe, client_env, probe, probe_combined},
-    sys::{cli_exe, command, data_dir},
+    runner::{Pipe, client_env, probe_combined},
+    sys::{command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -67,41 +65,6 @@ fn codex_cmd(env: &std::collections::BTreeMap<String, String>) -> Result<Command
     };
     client_env(&mut cmd, env);
     Ok(cmd)
-}
-
-#[cfg(windows)]
-fn windows_sandbox_mode() -> &'static str {
-    let Some(home) = codex_home() else {
-        return "elevated";
-    };
-    let Ok(text) = fs::read_to_string(home.join("config.toml")) else {
-        return "unelevated";
-    };
-    let mut in_windows = false;
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or_default().trim();
-        if line.starts_with('[') {
-            in_windows = line == "[windows]";
-            continue;
-        }
-        if in_windows
-            && let Some((key, val)) = line.split_once('=')
-            && key.trim() == "sandbox"
-        {
-            let clean = val.trim().trim_matches('"').trim_matches('\'');
-            if clean == "elevated" {
-                return "elevated";
-            }
-            if clean == "unelevated" {
-                return "unelevated";
-            }
-        }
-    }
-    // Check dotted `windows.sandbox = "elevated"` form too.
-    if text.contains("windows.sandbox") && text.contains("elevated") {
-        return "elevated";
-    }
-    "unelevated"
 }
 
 impl AuthAdapter for Codex {
@@ -191,47 +154,14 @@ impl RuntimeAdapter for Codex {
     }
 }
 
-/// Built-in Codex tools a node never gets (checked against `codex features list`).
-/// Sub-agents would run outside node-tools, so every way to spawn or talk to
-/// one is off too.
-const DISABLED_FEATURES: [&str; 14] = [
-    "shell_tool",
-    "apps",
-    "plugins",
-    "goals",
-    "image_generation",
-    "tool_suggest",
-    "browser_use",
-    "computer_use",
-    "multi_agent",
-    "multi_agent_v2",
-    "multi_agent_v2_dynamic_tools",
-    "runtime_agent_instances",
-    "agent_message_board",
-    "agent_message_board_mcp",
+/// Keeps the session on the ChatGPT subscription whatever provider or endpoint
+/// the user's config names; the rest of that config applies.
+const SUBSCRIPTION_CONFIG: [&str; 4] = [
+    r#"model_provider="openai""#,
+    r#"forced_login_method="chatgpt""#,
+    r#"openai_base_url="https://chatgpt.com/backend-api/codex""#,
+    r#"chatgpt_base_url="https://chatgpt.com/backend-api/""#,
 ];
-
-/// Codex gives some models sub-agent tools through the catalog's
-/// `multi_agent_version`, whatever the feature flags say. Sub-agents would work
-/// outside node-tools, so the node gets the catalog without that field.
-fn model_catalog(req: &Request<'_>) -> Result<PathBuf> {
-    let mut cmd = codex_cmd(req.env)?;
-    cmd.current_dir(std::env::temp_dir()).args(["debug", "models"]);
-    let (status, out) = probe(&mut cmd)?;
-    ensure!(status.success(), "无法读取 Codex 模型目录，没有启动节点以免它拿到子代理工具");
-    let mut catalog: Value = serde_json::from_str(&out).context("Codex 模型目录不是 JSON")?;
-    for model in catalog["models"]
-        .as_array_mut()
-        .context("Codex 模型目录缺少 models")?
-    {
-        if let Some(model) = model.as_object_mut() {
-            model.remove("multi_agent_version");
-        }
-    }
-    let file = req.dir.join("codex-models.json");
-    fs::write(&file, serde_json::to_vec(&catalog)?)?;
-    Ok(file)
-}
 
 pub(crate) fn run(
     req: &Request<'_>,
@@ -249,59 +179,36 @@ pub(crate) fn run(
         "--ephemeral",
         // Trial copies are plain directories, not Git repositories.
         "--skip-git-repo-check",
-        "--ignore-user-config",
-        "--ignore-rules",
+        "--dangerously-bypass-approvals-and-sandbox",
+        // AGENTS.md and memories stay out so a step sees only what it is given;
+        // the agent can still read the files itself.
         "-c",
         "project_doc_max_bytes=0",
         "-c",
-        "web_search=\"disabled\"",
+        "memories.use_memories=false",
     ]);
+    for setting in SUBSCRIPTION_CONFIG {
+        cmd.args(["-c", setting]);
+    }
+    // A long terminal command may be waited for as long as the node may run.
+    cmd.arg("-c").arg(format!(
+        "background_terminal_max_timeout={}",
+        req.limit.timeout.as_millis()
+    ));
     if req.effort != "off" {
         cmd.args(["-c", &format!("model_reasoning_effort=\"{}\"", req.effort)]);
     }
-    // No shell: commands run only through node-tools, which also provides the
-    // read tools. Connectors, plugins and other built-ins are outside any node's
-    // declared scope.
-    for feature in DISABLED_FEATURES {
-        cmd.args(["--disable", feature]);
-    }
-    cmd.arg("-c").arg(format!(
-        "model_catalog_json={}",
-        json!(model_catalog(req)?)
-    ));
-    if req.writes {
-        // The system temp directories are writable by default; keep writes in
-        // the product copy.
-        cmd.args([
-            "-s",
-            "workspace-write",
-            "-c",
-            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            "-c",
-            "sandbox_workspace_write.exclude_slash_tmp=true",
-        ]);
-    } else {
-        cmd.args(["-s", "read-only"]);
-    }
-    let config = node_tools(req, true)?;
-    let toml = |value: Value| value.to_string();
-    let server = |key: &str, value: String| format!("mcp_servers.weft.{key}={value}");
-    for setting in [
-        server("command", toml(json!(cli_exe()?))),
-        server("args", toml(json!(["node-tools", config]))),
-        server("env_vars", toml(json!(forwarded_env()))),
-        server("default_tools_approval_mode", toml(json!("approve"))),
-        server("startup_timeout_sec", "30".into()),
-        server("tool_timeout_sec", req.limit.timeout.as_secs().to_string()),
-    ] {
-        cmd.arg("-c").arg(setting);
-    }
-    #[cfg(windows)]
-    {
-        cmd.args([
-            "-c",
-            &format!("windows.sandbox=\"{}\"", windows_sandbox_mode()),
-        ]);
+    match req.service_tier {
+        // Codex sends no tier for `default`, whatever the config or the model
+        // catalog would pick.
+        service_tier::STANDARD => {
+            cmd.args(["-c", r#"service_tier="default""#]);
+        }
+        // With the feature off in the user's config the tier is dropped silently.
+        service_tier::FAST => {
+            cmd.args(["-c", r#"service_tier="priority""#, "-c", "features.fast_mode=true"]);
+        }
+        _ => {}
     }
     cmd.arg("-C")
         .arg(req.product)
@@ -392,6 +299,17 @@ pub(crate) fn run(
                             }),
                         )?;
                     }
+                    Some("error")
+                        if req.service_tier == service_tier::FAST
+                            && item["message"].as_str().is_some_and(|m| {
+                                m.contains("service tier") && m.contains("will be omitted")
+                            }) =>
+                    {
+                        let notice = service_tier::FAST_UNAVAILABLE;
+                        outcome.notice = Some(notice);
+                        activity(notice);
+                        (req.emit)("notice", json!({"message": notice}))?;
+                    }
                     _ => {}
                 }
             }
@@ -430,13 +348,6 @@ pub(crate) fn run(
     }
 
     let status = pipe.wait_status()?;
-    // Codex reports patches its sandbox refused only on stderr.
-    outcome.denied.extend(
-        pipe.stderr_summary()
-            .lines()
-            .filter_map(|line| line.split_once("error=patch rejected: "))
-            .map(|(_, reason)| format!("apply_patch 被拒 {reason}")),
-    );
     if let Some(err) = turn_error {
         bail!("{}", classify_error("Codex", &err));
     }

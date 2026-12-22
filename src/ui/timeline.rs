@@ -129,6 +129,7 @@ impl Inspection {
                 self.live_log = Some(PathBuf::from(field("log")));
                 (format!("执行 · {}", field("name")), String::new())
             }
+            "unexpected_changes" => ("改了产品文件（未声明 writes，已保留）".into(), pretty("files")),
             "command_end" => (
                 format!("{} · 退出码 {}", field("name"), p["code"]),
                 field("error").into(),
@@ -137,6 +138,7 @@ impl Inspection {
                 format!("模型 · {}", field("stopReason")),
                 field("error").into(),
             ),
+            "notice" => ("提示".into(), field("message").into()),
             "error" => ("中断".into(), field("message").into()),
             _ => (e.kind.clone(), p.to_string()),
         };

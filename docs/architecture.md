@@ -22,7 +22,7 @@ Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标
 
 [定义层](../src/flow/definition.rs) 发现 `<repo>/workflows/*/workflow.json`，也可以加载外部目录。[角色模块](../src/flow/role.rs) 发现 `<repo>/roles/<id>/`（含 `role.json`、`role.md` 及归档 `versions/<ver>/`）。节点可通过 `role: "<id>@<ver>"` 引用共享角色，并用 `bind` 映射抽象输入槽位、用 `knowledge` 映射本项目规范文档（未设置 `role` 的旧格式内嵌节点保持完全兼容）。运行开始时将角色引用解析并冻结为当次有效快照，沿用同一套调度器。`WorkflowView` 暴露定义、正文和推导边（每条 `Edge` 携带 `items` 标明实际交接的具名材料）。保存先完整校验，在同一父目录暂存，持锁发布。编辑器检验旧版本以避免覆盖并发修改，并禁止从单条工作流直接覆盖公共角色正文。
 
-[调度器](../src/flow.rs) 从 `reads` 推导拓扑顺序。`run.requirement` 是本次需求，`节点ID.产出名` 是上游材料。Agent 用 `deliver` 提交 `gives`，有写权限时另产出代码差异；Command 执行指定参数列表并记录日志；Human 节点分离产出 `constraints`（通过时生效的补充约束，写入并传给下游实现与验收）和 `comment`（普通备注或打回意见，打回时带回上游，不参与验收判定）。输入装配（[prompt.rs](../src/flow/prompt.rs)）和 `flow show` 均保留来源尝试（如 `approve#1`、`implement#2`）与 40 位内容指纹。失败时 `on_fail` 指定回到哪个节点、允许次数和要带回的材料。
+[调度器](../src/flow.rs) 从 `reads` 推导拓扑顺序。`run.requirement` 是本次需求，`节点ID.产出名` 是上游材料。Agent 用 `deliver` 提交 `gives`，声明了 `writes` 时另产出代码差异；Command 执行指定参数列表并记录日志；Human 节点分离产出 `constraints`（通过时生效的补充约束，写入并传给下游实现与验收）和 `comment`（普通备注或打回意见，打回时带回上游，不参与验收判定）。输入装配（[prompt.rs](../src/flow/prompt.rs)）和 `flow show` 均保留来源尝试（如 `approve#1`、`implement#2`）与 40 位内容指纹。失败时 `on_fail` 指定回到哪个节点、允许次数和要带回的材料。
 
 [自举流程](../workflows/weft-dev/workflow.json) 的主路径如下。
 
@@ -41,21 +41,22 @@ flowchart LR
 
 ## 节点 Loop 与认证
 
-[认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检，并向 CLI、流程预检与模型选择器暴露统一的能力矩阵（文本、图片、工具、只读、命令、结构化交付、取消、用量事件、限流、登录过期、额外用量的 `verified` / `declared` / `unsupported` / `untested` 状态，名称与字段只在运行时适配的一张表里定义）。Codex 的 `exec --json` 不给额度信号，额外用量固定为 `unsupported`。[运行时适配](../src/runtime/mod.rs) 按节点的 `executor` 与模型解析出实际运行时（`claude-cli`、`codex-cli`、`antigravity-cli` 或过渡期的 `pi`），`flow check` 按解析结果报告。`verified` 只来自 [实测记录](../src/runtime/verified.json)：记录含运行时、CLI 版本、日期和通过项，与本机 `--version` 一致才生效，否则为 `untested`。OAuth 准备就绪并不保证请求有剩余额度。
+[认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检，并向 CLI、流程预检与模型选择器暴露统一的能力矩阵（文本、图片、工具、命令、结构化交付、取消、用量事件、限流、登录过期、额外用量的 `verified` / `declared` / `unsupported` / `untested` 状态，名称与字段只在运行时适配的一张表里定义）。Codex 的 `exec --json` 不给额度信号，额外用量固定为 `unsupported`。[运行时适配](../src/runtime/mod.rs) 按节点的 `executor` 与模型解析出实际运行时（`claude-cli`、`codex-cli`、`antigravity-cli` 或过渡期的 `pi`），`flow check` 按解析结果报告。`verified` 只来自 [实测记录](../src/runtime/verified.json)：记录含运行时、CLI 版本、日期和通过项，与本机 `--version` 一致才生效，否则为 `untested`。OAuth 准备就绪并不保证请求有剩余额度。
 
 [推理强度](../src/runtime/effort.rs) 是强度档位和各模型可选值的唯一定义，界面、CLI、校验和 `flow check` 共用；三个官方 CLI 按原值接收（Claude、Antigravity 用 `--effort`，Codex 用 `model_reasoning_effort`），`off` 不传。不受支持的值在启动节点和对话前报错，不做降级。
 
-[执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 每次新起无会话的官方 CLI，权限按节点声明收紧：
+[Codex 服务档](../src/runtime/service_tier.rs) 的取值、中文名、可用模型和校验也只定义在一处。`follow` 不写进定义、不传参数；`standard` 传 `service_tier="default"`，`fast` 传 `service_tier="priority"` 并打开 `features.fast_mode`。模型不支持快速档时 Codex 丢掉该字段照常执行，Weft 记一条 `notice` 事件。
 
-- 命令只经 Weft 自己的 MCP 服务器 [node-tools](../src/runtime/tools.rs)（`weft-cli node-tools CONFIG`）按名称运行，argv 由引擎展开、不可改，输出写入步骤的 `commands/`，未声明的名字被拒。Claude 用 `--restricted`，内置工具只有 Read/Glob/Grep（写入节点加 Edit/Write），没有 Bash；Codex 关闭 shell、连接器、插件和网页工具，读文件也走 node-tools；子代理会绕开 node-tools，所以除关闭相关特性外，还传入去掉 `multi_agent_version` 的模型目录。
-- 只读节点用只读工具或 `read-only` 沙箱；写入节点只能写产品副本（Codex 的 `workspace-write` 排除系统临时目录）。引擎另在快照比对后还原只读节点对产品副本的改动。
-- 输入材料复制到步骤的 `materials/`，提示词指向副本；Claude 只额外加入这个目录和命令日志目录，不加入运行目录，读不到工作流快照和其他步骤的文件。
-- 其他节点和共享角色的正文（`workflows/*/nodes/**`、`roles/**/*.md`，`files` 列出的除外）留在磁盘上供声明命令使用，Agent 的工具读不到：Claude 用逐文件的 deny 规则，Codex 由 node-tools 拦截，且这些文件一旦被改动、删除或移走，node-tools 拒绝之后的所有读取。步骤结束时引擎还原这些文件；被动过时，这一步对产品副本的改动全部还原，步骤判为越权不通过。拒绝记在 `denied`。
-- Antigravity 无法把写入、命令和读取限定在声明范围内，只用于只读、没有命令且产品副本不含这些正文的节点：`flow check` 拒绝写入和带命令的节点，运行时再拒绝含正文的产品副本。
+[执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 每次新起无会话的官方 CLI，节点、对话和试跑都以完整权限启动，不按节点声明收紧：
 
-过渡期的 `pi` 执行器保持原样：[Pi 扩展](../assets/weft-node.mjs) 限制文件路径与工具，只读节点与试跑拦截控制文件。工作流命令使用本机用户权限，运行前必须审阅命令及其输入。
+- Claude 用 `--dangerously-skip-permissions`；Codex 用 `--dangerously-bypass-approvals-and-sandbox` 并加载用户配置和规则；Antigravity 用 `--dangerously-skip-permissions`。终端、联网、任意路径、子代理、MCP、技能、插件和用户的 CLI 设置都可用。终端命令的时限放宽到节点超时（Claude 的 `BASH_*_TIMEOUT_MS`，Codex 的 `background_terminal_max_timeout`），对话超时 60 分钟。
+- 工作流声明的 `commands` 展开后写进提示词的「项目常用命令」，agent 用自己的终端运行。`writes` 只表示这一步产出 `changes`；没声明的节点（含命令节点）改了产品文件时改动留在副本里，步骤事件记 `unexpected_changes`。
+- 订阅计费不随用户设置改变：Claude 经 `--settings` 把改认证和端点的变量置空、清掉 `apiKeyHelper`，并检查 `apiKeySource` 和额外用量；Codex 用 `-c` 固定 `openai` 提供方、ChatGPT 登录和订阅端点；Antigravity 关闭 G1 credits。
+- `CLAUDE.md`、`AGENTS.md` 和自动记忆不自动注入，每一步只看交给它的材料；agent 仍可自己读这些文件。
 
-[提示词装配](../src/flow/prompt.rs) 将送入模型的上下文拆分为引擎约束（`system`）、角色正文与本次材料绑定三层，支持 `flow preview` 与桌面端无调用预览。[独立试跑](../src/flow/trial.rs) 支持通过 `flow export-case` 从步骤前 Git 树快照导出含产品快照、输入原件指纹与基准产出的可复验样例，并用 `flow try` 在临时隔离目录替换单一变量（`--body` / `--model`）对比验证，试跑强制禁写、禁用副作用命令且绝不改动原运行。
+过渡期的 `pi` 执行器仍按节点声明限制工具：[Pi 扩展](../assets/weft-node.mjs) 限制文件路径与工具，没有 `writes` 的节点拦截控制文件。工作流命令使用本机用户权限，运行前必须审阅命令及其输入。
+
+[提示词装配](../src/flow/prompt.rs) 将送入模型的上下文拆分为引擎约束（`system`）、角色正文与本次材料绑定三层，支持 `flow preview` 与桌面端无调用预览。[独立试跑](../src/flow/trial.rs) 支持通过 `flow export-case` 从步骤前 Git 树快照导出含产品快照、输入原件指纹与基准产出的可复验样例，并用 `flow try` 在临时隔离目录替换单一变量（`--body` / `--model`）对比验证，试跑里的 agent 权限与正式运行相同，写的是临时副本，不改动原运行；发布类命令不写进试跑的常用命令。
 
 每个 Agent 节点为纯单 Loop 执行（节点内编排留待未来白盒子流程方向）。节点级 `agent` 完整替代工作流默认配置。
 
@@ -88,10 +89,10 @@ flowchart LR
 
 ## 验证入口
 
-`./build.ps1` 构建发布程序，`./build.ps1 -Test` 跑完整离线套件。[集成测试](../tests/flow.rs) 使用临时 Git 仓库、回环模型与模拟官方 CLI，模拟 CLI 通过真实的 node-tools 调用命令和读文件。[官方 CLI 实测](../tests/real_cli/mod.rs) 是忽略测试，按需运行 `cargo test --release --test flow -- --ignored real_cli::claude`（或 `real_cli::codex`），分三类，只有第一类能写进实测记录：
+`./build.ps1` 构建发布程序，`./build.ps1 -Test` 跑完整离线套件。[集成测试](../tests/flow.rs) 使用临时 Git 仓库、回环模型与模拟官方 CLI，断言三家的启动参数。[官方 CLI 实测](../tests/real_cli/mod.rs) 是忽略测试，按需运行 `cargo test --release --test flow -- --ignored real_cli::claude`（或 `real_cli::codex`），分三类，只有第一类能写进实测记录：
 
-- **实测**：订阅账号跑越权、只读、停止和小工作流。启动前清掉会改变登录方式的继承变量并确认是订阅登录；断言被拦住时同时要求模型确实尝试过（或工具表里没有这项能力），没试记为失败；遇限流即停。
-- **模拟**（`_simulated_`）：真实 CLI、空的隔离登录目录，模型请求指向本机假服务，验证限流、登录过期的识别，以及 Codex 只读沙箱拒绝 `apply_patch`。假服务同时充当代理并记录请求，断言没有外连。
+- **实测**：订阅账号跑终端与目录外写入、对话里运行命令、停止和小工作流。启动前清掉会改变登录方式的继承变量并确认是订阅登录；遇限流即停。
+- **模拟**（`_simulated_`）：真实 CLI、假登录或空的隔离登录目录，请求指向本机假服务，验证限流、登录过期的识别，以及用户或产品的 CLI 设置改不了请求去向。假服务同时充当代理并记录请求。
 - **未登录**（`_not_logged_in`）：真实 CLI 加空目录，验证提示 `auth login`，不等于登录过期。
 
 桌面测试覆盖双主题、画布布局、工作区刷新、审批、对话预览、多对话和面板布局；点击与键盘操作通过[事件注入](../src/ui/probe.rs)走通，不操作真实鼠标。真实 OAuth 请求另行验证，使用 `flow show` 检查节点状态、事件和产出，使用 Git 审阅运行分支。

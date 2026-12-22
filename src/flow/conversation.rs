@@ -132,6 +132,8 @@ pub struct Conversation {
     pub model: String,
     /// Likewise.
     pub effort: String,
+    /// Likewise; `follow` is a picked choice, unlike empty.
+    pub service_tier: String,
     pub updated: String,
     pub age_seconds: u64,
     /// A reply is being written, by this process or another.
@@ -166,6 +168,7 @@ CREATE TABLE IF NOT EXISTS conversations(
   id INTEGER PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, workflow TEXT,
   run_id INTEGER REFERENCES runs(id), node_id TEXT,
   title TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '',
+  service_tier TEXT NOT NULL DEFAULT '',
   created TEXT NOT NULL DEFAULT (datetime('now','localtime')),
   updated TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now','localtime')),
   deleted TEXT);
@@ -194,7 +197,7 @@ impl Store {
         self.db.execute_batch(SCHEMA)?;
         // Look before writing: a running process must not have to give up
         // its write lock just because another one opens the database.
-        if self.linked()? && !self.has_orphans()? {
+        if self.linked()? && self.tiered()? && !self.has_orphans()? {
             return Ok(());
         }
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
@@ -205,15 +208,28 @@ impl Store {
                  CREATE INDEX IF NOT EXISTS message_conversation ON messages(conversation,id);",
             )?;
         }
+        if !self.tiered()? {
+            self.db.execute_batch(
+                "ALTER TABLE conversations ADD COLUMN service_tier TEXT NOT NULL DEFAULT ''",
+            )?;
+        }
         self.adopt()?;
         tx.commit()?;
         Ok(())
     }
 
     fn linked(&self) -> Result<bool> {
+        self.has_column("messages", "conversation")
+    }
+
+    fn tiered(&self) -> Result<bool> {
+        self.has_column("conversations", "service_tier")
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
         Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='conversation')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, column],
             |r| r.get(0),
         )?)
     }
@@ -238,7 +254,7 @@ impl Store {
             let id = match self.latest_of(&key)? {
                 Some(id) => id,
                 None => {
-                    let id = self.insert_conversation(&key, "", "", "")?;
+                    let id = self.insert_conversation(&key, "", "", "", "")?;
                     let first: Option<String> = self
                         .db
                         .query_row(
@@ -291,11 +307,12 @@ impl Store {
         title: &str,
         model: &str,
         effort: &str,
+        service_tier: &str,
     ) -> Result<i64> {
         self.db.execute(
-            "INSERT INTO conversations(scope,project,workflow,run_id,node_id,title,model,effort)
-             VALUES(?,?,?,?,?,?,?,?)",
-            &[&key.params()[..], &[&title, &model, &effort]].concat()[..],
+            "INSERT INTO conversations(scope,project,workflow,run_id,node_id,title,model,effort,service_tier)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+            &[&key.params()[..], &[&title, &model, &effort, &service_tier]].concat()[..],
         )?;
         Ok(self.db.last_insert_rowid())
     }
@@ -306,8 +323,9 @@ impl Store {
         title: &str,
         model: &str,
         effort: &str,
+        service_tier: &str,
     ) -> Result<i64> {
-        self.insert_conversation(&scope.key()?, title.trim(), model, effort)
+        self.insert_conversation(&scope.key()?, title.trim(), model, effort, service_tier)
     }
 
     fn conversation_row(&self, r: &Row) -> rusqlite::Result<Conversation> {
@@ -326,6 +344,7 @@ impl Store {
             title,
             model: r.get("model")?,
             effort: r.get("effort")?,
+            service_tier: r.get("service_tier")?,
             updated: r.get("updated")?,
             age_seconds: r.get("age_seconds")?,
             busy: lock_is_held(&self.turn_lock(id)).unwrap_or(false),
@@ -503,7 +522,7 @@ impl Store {
         user: &str,
         assistant: &Message,
         previous: Option<i64>,
-        (model, effort): (&str, &str),
+        (model, effort, service_tier): (&str, &str, &str),
     ) -> Result<i64> {
         let tx = self.db.unchecked_transaction()?;
         self.append_message(
@@ -534,8 +553,8 @@ impl Store {
             tx.execute("INSERT INTO chat_proposals(message) VALUES(?)", [id])?;
         }
         tx.execute(
-            "UPDATE conversations SET model=?, effort=? WHERE id=?",
-            params![model, effort, conversation],
+            "UPDATE conversations SET model=?, effort=?, service_tier=? WHERE id=?",
+            params![model, effort, service_tier, conversation],
         )?;
         tx.commit()?;
         Ok(id)
