@@ -4,19 +4,21 @@ use background::{Action, Job};
 use egui::Ui;
 use weft::{
     effort,
-    flow::{self, Apply, Conversation, SavedMessage, Speaker},
+    flow::{self, Apply, SavedMessage, Scope, Speaker},
 };
 
 #[derive(Default)]
 pub(super) struct Panel {
-    scope: Option<Conversation>,
+    scope: Option<Scope>,
     messages: Vec<SavedMessage>,
     version: Option<u64>,
     composer: Option<composer::Composer>,
-    drafts: Vec<(Conversation, String)>,
+    drafts: Vec<(Scope, String)>,
     model: String,
     effort: String,
-    pending: Option<(Job, Conversation, String)>,
+    /// The model and level as this conversation opened, before any pick.
+    shown: (String, String),
+    pending: Option<(Job, Scope, String)>,
     preview: Option<i64>,
     confirm: Option<i64>,
 }
@@ -46,10 +48,7 @@ impl Panel {
         Ok(())
     }
 
-    fn select(&mut self, scope: Conversation, default_model: String, default_effort: String) {
-        if self.scope.as_ref() == Some(&scope) {
-            return;
-        }
+    fn select(&mut self, scope: Scope, choice: (String, String)) {
         if let (Some(previous), Some(c)) = (self.scope.take(), self.composer.take())
             && !c.text().is_empty()
         {
@@ -64,8 +63,8 @@ impl Panel {
         self.version = None;
         self.confirm = None;
         self.messages.clear();
-        self.model = default_model;
-        self.effort = default_effort;
+        (self.model, self.effort) = choice.clone();
+        self.shown = choice;
     }
 }
 
@@ -89,30 +88,41 @@ impl App {
 
     fn sync_chat(&mut self) -> Result<()> {
         let project = self.project.clone().context("请先选择工程")?;
-        let mut model = "anthropic/claude-opus-5-5".to_owned();
-        let mut level = "medium".to_owned();
+        let mut agent = None;
         let scope = if let (Some(dir), Some(id)) = (&self.work.dir, self.canvas.selected_id()) {
             if let Some(view) = &self.work.view
                 && let Ok(node) = view.workflow.node(id)
-                && let Ok(agent) = view.workflow.agent(node)
+                && node.kind == flow::Kind::Agent
             {
-                model = agent.model.clone();
-                level = agent.effort.clone();
+                agent = view.workflow.agent(node).ok().cloned();
             }
-            Conversation::Node {
+            Scope::Node {
                 project,
                 workflow: dir.clone(),
                 node_id: id.into(),
                 run_id: self.work.run_id,
             }
         } else {
-            Conversation::Architect { project }
+            Scope::Architect { project }
         };
-        self.chat.select(scope.clone(), model, level);
         let db = self.db.as_ref().context("运行库不可用")?;
+        if self.chat.scope.as_ref() != Some(&scope) {
+            let saved = db
+                .latest_conversation(&scope)?
+                .map(|id| db.conversation(id))
+                .transpose()?;
+            let saved = saved
+                .as_ref()
+                .map_or(("", ""), |c| (c.model.as_str(), c.effort.as_str()));
+            let choice = flow::chat_choice(agent.as_ref(), saved, None, None);
+            self.chat.select(scope.clone(), choice);
+        }
         let version = self.work.version.unwrap_or_default();
         if self.chat.version != Some(version) {
-            self.chat.messages = db.messages(&scope)?;
+            self.chat.messages = match db.latest_conversation(&scope)? {
+                Some(id) => db.messages(id)?,
+                None => Vec::new(),
+            };
             self.chat.version = Some(version);
         }
         if self.work.dir.is_none() {
@@ -151,16 +161,16 @@ impl App {
             return;
         }
         let scope = self.chat.scope.clone().unwrap();
-        let architect = matches!(scope, Conversation::Architect { .. });
+        let architect = matches!(scope, Scope::Architect { .. });
         let heading = match &scope {
-            Conversation::Node {
+            Scope::Node {
                 node_id, run_id, ..
             } => format!(
                 "{} · {}",
                 node_id,
                 run_id.map_or("工作流定义".into(), |r| format!("#{r}"))
             ),
-            Conversation::Architect { .. } => "对话建图".into(),
+            Scope::Architect { .. } => "对话建图".into(),
         };
         let mut action = None;
         let mut send = false;
@@ -271,17 +281,22 @@ impl App {
         }
     }
 
-    fn send_chat(&mut self, scope: Conversation, text: String) -> Result<()> {
+    fn send_chat(&mut self, scope: Scope, text: String) -> Result<()> {
         ensure!(self.chat.pending.is_none(), "正在回复");
-        if matches!(scope, Conversation::Architect { .. }) && self.work.dir.is_some() {
+        if matches!(scope, Scope::Architect { .. }) && self.work.dir.is_some() {
             self.begin_architect();
         }
+        let db = self.db.as_ref().context("运行库不可用")?;
+        let conversation = db.latest_or_create(&scope)?;
+        // Untouched selectors stay unsaved, so the conversation keeps
+        // following its node.
+        let picked = self.chat.shown.0 != self.chat.model || self.chat.shown.1 != self.chat.effort;
         let job = Job::launch(
             self.project.as_deref().context("请先打开工程")?,
             Action::Chat {
-                scope: scope.clone(),
-                model: self.chat.model.clone(),
-                effort: self.chat.effort.clone(),
+                conversation,
+                model: picked.then(|| self.chat.model.clone()),
+                effort: picked.then(|| self.chat.effort.clone()),
                 text: text.clone(),
             },
         )?;
@@ -305,7 +320,7 @@ impl App {
         self.chat.version = None;
         if let Some(path) = applied.workflow {
             let node = match &self.chat.scope {
-                Some(Conversation::Node { node_id, .. }) => Some(node_id.clone()),
+                Some(Scope::Node { node_id, .. }) => Some(node_id.clone()),
                 _ => None,
             };
             self.work.definitions = flow::discover(project)?;
@@ -448,7 +463,7 @@ mod tests {
             Some(root.path().into()),
         );
         let mut frame = eframe::Frame::_new_kittest();
-        let scope = Conversation::Architect {
+        let scope = Scope::Architect {
             project: app.project.clone().unwrap(),
         };
         let draft = json!({"kind":"propose_workflow","status":"pending","diff":"workflow.json",
@@ -459,7 +474,7 @@ mod tests {
             ]},"bodies":{"a":"确认需求","b":"核对需求","c":"交付结果"}}});
         let db = app.db.as_ref().unwrap();
         let id = db.append_message(
-            &scope,
+            db.latest_or_create(&scope)?,
             &flow::Message {
                 role: Speaker::Assistant,
                 content: "三步建图".into(),
@@ -513,7 +528,7 @@ mod tests {
         app.choose_node("b", false)?;
         app.sync_chat()?;
         assert!(app.tab == Tab::Chat);
-        assert!(matches!(&app.chat.scope,Some(Conversation::Node{node_id,..}) if node_id=="b"));
+        assert!(matches!(&app.chat.scope,Some(Scope::Node{node_id,..}) if node_id=="b"));
         assert!(app.chat.messages.is_empty());
         assert!(app.composer.is_some());
         Ok(())

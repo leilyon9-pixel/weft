@@ -59,7 +59,7 @@ fn lock_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn lock_is_held(path: &Path) -> io::Result<bool> {
+pub(crate) fn lock_is_held(path: &Path) -> io::Result<bool> {
     match FileExt::try_lock_shared(&File::open(path)?) {
         Ok(()) => Ok(false),
         Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(true),
