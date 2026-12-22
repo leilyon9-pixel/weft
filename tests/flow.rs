@@ -3145,3 +3145,227 @@ fn role_library_crud_free_node_creation_and_free_edge_editing() -> Result<()> {
     assert_eq!(removed["view"]["workflow"]["nodes"].as_array().unwrap().len(), 2);
     Ok(())
 }
+
+/// Every variable that must never reach an official CLI or a workflow command.
+const REROUTING: &str = "
+    CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_MANTLE
+    CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD CLAUDE_CODE_USE_GATEWAY
+    CLAUDE_CODE_SKIP_BEDROCK_AUTH CLAUDE_CODE_SKIP_VERTEX_AUTH CLAUDE_CODE_SKIP_FOUNDRY_AUTH
+    CLAUDE_CODE_SKIP_MANTLE_AUTH CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH
+    CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH
+    ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_OAUTH_TOKEN ANTHROPIC_AWS_API_KEY
+    ANTHROPIC_FOUNDRY_API_KEY ANTHROPIC_FOUNDRY_AUTH_TOKEN AWS_BEARER_TOKEN_BEDROCK
+    CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_SCOPES
+    CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
+    CLAUDE_CODE_GATEWAY_TOKEN CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR
+    CLAUDE_CODE_SESSION_ACCESS_TOKEN CLAUDE_CODE_SESSIONS_OAUTH_TOKEN
+    CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR CLAUDE_SESSION_INGRESS_TOKEN_FILE
+    ANTHROPIC_PROFILE ANTHROPIC_CONFIG_DIR ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID
+    ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID ANTHROPIC_IDENTITY_TOKEN
+    ANTHROPIC_IDENTITY_TOKEN_FILE
+    CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST CLAUDE_CODE_HOST_AUTH_ENV_VAR CLAUDE_CODE_HOST_CREDS_FILE
+    CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH CLAUDE_CODE_SIMPLE
+    ANTHROPIC_BASE_URL ANTHROPIC_AWS_BASE_URL ANTHROPIC_BEDROCK_BASE_URL
+    ANTHROPIC_BEDROCK_MANTLE_BASE_URL ANTHROPIC_FOUNDRY_BASE_URL ANTHROPIC_FOUNDRY_RESOURCE
+    ANTHROPIC_GOOGLE_CLOUD_BASE_URL ANTHROPIC_VERTEX_BASE_URL ANTHROPIC_UNIX_SOCKET
+    ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_BETAS CLAUDE_CODE_EXTRA_BODY CLAUDE_CODE_API_BASE_URL
+    CLAUDE_CODE_CUSTOM_OAUTH_URL CLAUDE_CODE_OAUTH_CLIENT_ID
+    OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN CODEX_CONNECTORS_TOKEN OPENAI_FEDERATION_RULE_ID
+    OPENAI_IDENTITY_TOKEN_FILE OPENAI_IDENTITY_TOKEN_SOURCE OPENAI_BASE_URL OPENAI_ORGANIZATION
+    OPENAI_PROJECT CODEX_AUTHAPI_BASE_URL CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL
+    CODEX_APP_SERVER_CHATGPT_BASE_URL CODEX_APP_SERVER_LOGIN_ISSUER CODEX_APP_SERVER_LOGIN_CLIENT_ID
+    CODEX_REFRESH_TOKEN_URL_OVERRIDE CODEX_REVOKE_TOKEN_URL_OVERRIDE
+    GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_CLOUD_API_KEY GOOGLE_APPLICATION_CREDENTIALS AGY_ADC_AUTH
+    GOOGLE_GENAI_USE_VERTEXAI GOOGLE_GENAI_USE_ENTERPRISE GOOGLE_CLOUD_PROJECT
+    GOOGLE_CLOUD_QUOTA_PROJECT JETSKI_OAUTH_TOKEN AGY_ACP_ENABLE_GATEWAY_AUTH AGY_LLM_GATEWAY_URL
+    AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_HEADERS GOOGLE_GEMINI_BASE_URL GOOGLE_VERTEX_BASE_URL
+    CLOUD_CODE_URL JETSKI_SERVICE_ENDPOINT_URL
+";
+
+/// Variables a client finds its saved login by. A workflow may set them for its
+/// commands only.
+const LOGIN_DIRS: [&str; 7] = [
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CODEX_HOME",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "USERPROFILE",
+    "APPDATA",
+];
+
+#[test]
+fn no_variable_can_move_a_cli_or_command_off_the_subscription() -> Result<()> {
+    let agent = |id: &str, executor: &str, model: &str| {
+        json!({
+            "id": id, "title": id, "kind": "agent", "reads": ["run.requirement"],
+            "commands": if executor == "agy" { json!([]) } else { json!(["dump"]) },
+            "gives": {"note": "说明"},
+            "agent": {"executor": executor, "model": model, "effort": "low"}
+        })
+    };
+    let lab = Lab::new(json!([
+        agent("plan", "claude", "anthropic/claude-haiku-5-5"),
+        agent("implement", "codex", "openai-codex/gpt-6.2-sol"),
+        agent("review", "agy", "google/gemini-mock"),
+        // Pi starts Antigravity itself and runs the commands in its own process.
+        agent("pinode", "pi", "google/gemini-mock"),
+        {"id": "check", "title": "检查", "kind": "command", "run": ["dump"]}
+    ]))?;
+    write(&lab.path("mcp-client.mjs"), MCP_CLIENT)?;
+    let log = lab.path("seen.txt");
+    let dirs_log = lab.path("dirs.txt");
+    let names: Vec<&str> = REROUTING.split_whitespace().collect();
+    // Writes which of the variables this process was given.
+    write(
+        &lab.path("record.mjs"),
+        &format!(
+            r#"
+            import {{ appendFileSync }} from "node:fs";
+            export function record(who) {{
+                const got = {names}.filter((name) => process.env[name] !== undefined);
+                appendFileSync({log}, `${{who}}:${{got.join(",")}}\n`);
+                const dirs = {login}.map((name) => process.env[name] ?? null);
+                appendFileSync({dirs_log}, JSON.stringify([who, dirs]) + "\n");
+            }}
+            "#,
+            names = json!(names),
+            log = json!(log),
+            login = json!(LOGIN_DIRS),
+            dirs_log = json!(dirs_log),
+        ),
+    )?;
+    write(
+        &lab.path("dump.mjs"),
+        r#"import { record } from "./record.mjs"; record("command");"#,
+    )?;
+    let client = lab.path("client.mjs");
+    write(
+        &client,
+        r#"
+        import { readFileSync, writeFileSync } from "node:fs";
+        import { record } from "./record.mjs";
+        import { weftTools } from "./mcp-client.mjs";
+        const args = process.argv.slice(2);
+        const who = args.includes("--print") ? "claude-run"
+            : args[0] === "exec" ? "codex-run"
+            : args.includes("--sandbox") ? "agy-run"
+            : args.includes("--input-format") ? "pi-agy" : args.slice(0, 2).join(" ");
+        record(who);
+        const reply = (text) => { console.log(text); process.exit(0); };
+        if (args[0] === "auth") reply(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
+        if (who === "login status") reply("Logged in using ChatGPT");
+        if (who === "login --status") reply("Signed in as fake (Google OAuth).");
+        if (args[0] === "--version") reply("1.6.0");
+        if (args[0] === "debug") reply(JSON.stringify({models: []}));
+        if (args[0] === "models") reply("gemini-mock");
+        if (args[0] === "conversations") process.exit(0);
+        if (who === "agy-run") {
+            reply(JSON.stringify({event: "result", result: {status: "SUCCESS", structured_output: {note: "ok"}, usage: {}}}));
+        }
+        if (who === "pi-agy") {
+            const done = JSON.parse(readFileSync(0, "utf8")).message.content.includes('"role":"toolResult"');
+            const action = done ? {tool: "deliver", arguments: JSON.stringify({note: "ok"})}
+                : {tool: "run_command", arguments: JSON.stringify({name: "dump"})};
+            reply(JSON.stringify({event: "result", result: {status: "SUCCESS", structured_output: action, usage: {}}}));
+        }
+        const tools = await weftTools(args);
+        await tools.call("run_command", {name: "dump"});
+        tools.close();
+        if (who === "codex-run") {
+            writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({note: "ok"}));
+            console.log(JSON.stringify({type: "turn.completed", usage: {}}));
+        } else {
+            console.log(JSON.stringify({type: "result", is_error: false, usage: {}, structured_output: {note: "ok"}}));
+        }
+    "#,
+    )?;
+    let definition = lab.path("workflow/workflow.json");
+    let mut workflow: Value = serde_json::from_slice(&fs::read(&definition)?)?;
+    workflow["commands"]["dump"] = json!(["node", lab.path("dump.mjs")]);
+
+    // What Weft itself inherits for the login variables: its own values, a
+    // stand-in of the test's, or nothing. The Windows user folders stay real.
+    let movable = &LOGIN_DIRS[..5];
+    let inherited_dirs = |present: bool| -> Vec<Option<String>> {
+        LOGIN_DIRS
+            .iter()
+            .map(|name| match movable.contains(name) {
+                true => present.then(|| format!("inherited-{name}")),
+                false => std::env::var(name).ok(),
+            })
+            .collect()
+    };
+    let run = |mut cmd: Command, bypass: bool, dirs: bool| -> Result<()> {
+        cmd.env("WEFT_CLAUDE", &client)
+            .env("WEFT_CODEX", &client)
+            .env("WEFT_AGY", &client);
+        for (name, value) in LOGIN_DIRS.iter().zip(inherited_dirs(dirs)) {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
+        if bypass {
+            cmd.envs(names.iter().map(|name| (name, "inherited")));
+        }
+        let out = cmd.output()?;
+        ensure!(
+            out.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    // Clients must get what Weft inherited; commands what `commands` says.
+    let check = |expected: &[&str], dirs: bool, commands: &[Option<String>]| -> Result<()> {
+        let seen = fs::read_to_string(&log)?;
+        for who in expected {
+            assert!(seen.lines().any(|l| l.starts_with(&format!("{who}:"))), "{who} 没有启动\n{seen}");
+        }
+        let leaked: Vec<&str> = seen.lines().filter(|l| !l.ends_with(':')).collect();
+        assert!(leaked.is_empty(), "{leaked:#?}");
+        let client = inherited_dirs(dirs);
+        let mut moved = Vec::new();
+        for line in fs::read_to_string(&dirs_log)?.lines() {
+            let (who, got): (String, Vec<Option<String>>) = serde_json::from_str(line)?;
+            let wanted = if who == "command" { commands } else { &client };
+            if got != wanted {
+                moved.push(format!("{who}: {got:?}"));
+            }
+        }
+        assert!(moved.is_empty(), "{moved:#?}");
+        fs::remove_file(&log)?;
+        fs::remove_file(&dirs_log)?;
+        Ok(())
+    };
+    let sessions = ["claude-run", "codex-run", "agy-run", "pi-agy", "command", "auth status", "login status", "login --status", "debug models"];
+
+    // Inherited from whoever started Weft.
+    write(&definition, &workflow.to_string())?;
+    run(lab.command(&START), true, true)?;
+    check(&sessions, true, &inherited_dirs(true))?;
+    for args in [["auth", "status"], ["auth", "models"]] {
+        let provider: &[&str] = if args[1] == "models" { &["gemini"] } else { &[] };
+        run(lab.command_with(["--json", args[0]], &[&args[1..], provider].concat()), true, true)?;
+    }
+    check(&["auth status", "login status", "login --status", "models"], true, &[])?;
+
+    // Set by the workflow itself. Windows ignores the case of the names.
+    for name in &names {
+        workflow["env"][*name] = json!("workflow");
+    }
+    let own: Vec<Option<String>> = LOGIN_DIRS.iter().map(|name| Some(format!("workflow-{name}"))).collect();
+    for (present, lower) in [(true, false), (false, false), (true, cfg!(windows)), (false, cfg!(windows))] {
+        let mut workflow = workflow.clone();
+        for (name, value) in LOGIN_DIRS.iter().zip(&own) {
+            let name = if lower { name.to_lowercase() } else { (*name).to_owned() };
+            workflow["env"][name] = json!(value);
+        }
+        write(&definition, &workflow.to_string())?;
+        run(lab.command(&START), false, present)?;
+        check(&sessions, present, &own)?;
+    }
+    Ok(())
+}

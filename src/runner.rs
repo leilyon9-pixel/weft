@@ -2,6 +2,8 @@ use crate::sys::{command, data_dir};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -33,7 +35,7 @@ pub fn packaged(name: &str) -> Result<Command> {
 
 pub(crate) fn packaged_with_env(
     name: &str,
-    env: &std::collections::BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
 ) -> Result<Command> {
     let rel = match name {
         "pi" => "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
@@ -47,35 +49,158 @@ pub(crate) fn packaged_with_env(
     } else {
         command(name)
     };
-    // Apply workflow overrides first so they cannot restore a billing key.
+    // Apply workflow overrides first so they cannot restore a removed variable.
     cmd.envs(env).env("PI_CODING_AGENT_DIR", pi_profile()?);
     subscription_env(&mut cmd);
     Ok(cmd)
 }
 
-/// Credentials that would bill per request instead of the subscription.
-pub(crate) const BILLING_KEYS: [&str; 13] = [
+/// Variables that would move an official CLI off its saved subscription login:
+/// another credential or token, another provider, another endpoint or extra
+/// request content. Proxy, certificate and login-directory variables stay.
+pub(crate) const BYPASS_KEYS: &[&str] = &[
+    // Claude Code: cloud providers and their authentication.
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    "CLAUDE_CODE_SKIP_MANTLE_AUTH",
+    "CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH",
+    "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH",
+    // Claude Code: keys and tokens.
     "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_GATEWAY_TOKEN",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN",
+    "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
+    "CLAUDE_SESSION_INGRESS_TOKEN_FILE",
+    // Claude Code: profiles and workload identity.
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_CONFIG_DIR",
     "ANTHROPIC_FEDERATION_RULE_ID",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_GENAI_USE_VERTEXAI",
-    "AGY_ADC_AUTH",
-    "GOOGLE_GEMINI_BASE_URL",
-    "OPENAI_BASE_URL",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID",
+    "ANTHROPIC_WORKSPACE_ID",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    // Claude Code: authentication handed over by a host, and bare mode.
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+    "CLAUDE_CODE_HOST_CREDS_FILE",
+    "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+    "CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH",
+    "CLAUDE_CODE_SIMPLE",
+    // Claude Code: endpoints and request content.
     "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_UNIX_SOCKET",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_BETAS",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "CLAUDE_CODE_API_BASE_URL",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_OAUTH_CLIENT_ID",
+    // Codex.
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_CONNECTORS_TOKEN",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_IDENTITY_TOKEN_SOURCE",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORGANIZATION",
+    "OPENAI_PROJECT",
+    "CODEX_AUTHAPI_BASE_URL",
+    "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
+    "CODEX_APP_SERVER_CHATGPT_BASE_URL",
+    "CODEX_APP_SERVER_LOGIN_ISSUER",
+    "CODEX_APP_SERVER_LOGIN_CLIENT_ID",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+    // Antigravity and Pi's Google route.
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_CLOUD_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AGY_ADC_AUTH",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_ENTERPRISE",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "JETSKI_OAUTH_TOKEN",
+    "AGY_ACP_ENABLE_GATEWAY_AUTH",
+    "AGY_LLM_GATEWAY_URL",
+    "AGY_LLM_GATEWAY_API_KEY",
+    "AGY_LLM_GATEWAY_HEADERS",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GOOGLE_VERTEX_BASE_URL",
+    "CLOUD_CODE_URL",
+    "JETSKI_SERVICE_ENDPOINT_URL",
 ];
 
 /// Always apply this after workflow overrides, including on login and preflight.
 pub(crate) fn subscription_env(cmd: &mut Command) -> &mut Command {
-    for key in BILLING_KEYS {
+    for key in BYPASS_KEYS {
         cmd.env_remove(key);
     }
     cmd
+}
+
+/// Variables the official clients find their saved login by. A workflow may set
+/// them for its commands, never for a client.
+const LOGIN_DIR_KEYS: [&str; 7] = [
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CODEX_HOME",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "USERPROFILE",
+    "APPDATA",
+];
+
+/// What Weft itself inherited for each of them, `None` when unset.
+pub(crate) fn inherited_login_dirs() -> impl Iterator<Item = (&'static str, Option<OsString>)> {
+    LOGIN_DIR_KEYS
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+}
+
+/// Environment of an official client: the workflow's `env`, except where the
+/// login is found, and nothing that bypasses the subscription.
+pub(crate) fn client_env(cmd: &mut Command, env: &BTreeMap<String, String>) {
+    cmd.envs(env);
+    for (key, value) in inherited_login_dirs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    subscription_env(cmd);
 }
 
 /// Bound probes so a stalled OAuth refresh cannot permanently lock the menu.
@@ -465,14 +590,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pi_processes_remove_billing_keys_even_after_workflow_overrides() -> Result<()> {
-        let keys = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"];
-        let env = keys.map(|k| (k.to_owned(), "test".to_owned())).into();
+    fn pi_processes_lose_bypass_keys_even_after_workflow_overrides() -> Result<()> {
+        let keys = BYPASS_KEYS;
+        let env = keys.iter().map(|&k| (k.to_owned(), "test".to_owned())).collect();
         for cmd in [packaged("pi")?, packaged_with_env("pi", &env)?] {
             for key in keys {
                 assert!(
                     cmd.get_envs()
-                        .any(|(name, value)| name == key && value.is_none())
+                        .any(|(name, value)| name == *key && value.is_none())
                 );
             }
         }

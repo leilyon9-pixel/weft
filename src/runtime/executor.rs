@@ -1,7 +1,7 @@
 //! Unified headless executor abstractions shared by Claude, Codex and Antigravity CLIs.
 
 use super::{Provider, claude, codex, gemini, tools};
-use crate::runner::{BILLING_KEYS, Limit};
+use crate::runner::{BYPASS_KEYS, Limit};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -157,11 +157,11 @@ pub(crate) fn tool_denials(dir: &Path) -> Vec<String> {
 }
 
 /// Names of the variables a CLI should pass on to node-tools, whose commands
-/// need the user's normal environment. Billing keys are never forwarded.
+/// need the user's normal environment. `BYPASS_KEYS` are never forwarded.
 pub(crate) fn forwarded_env() -> Vec<String> {
     std::env::vars_os()
         .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| !BILLING_KEYS.iter().any(|key| key.eq_ignore_ascii_case(name)))
+        .filter(|name| !BYPASS_KEYS.iter().any(|key| key.eq_ignore_ascii_case(name)))
         .collect()
 }
 
