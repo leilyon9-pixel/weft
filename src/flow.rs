@@ -41,12 +41,12 @@ mod trial;
 mod tests;
 
 use code::{Code, fingerprint};
-use definition::{CHANGES, COMMENT, CONSTRAINTS, LOG, REQUIREMENT, fill, split_ref};
+use definition::{fill, split_ref};
 use store::{Finish, NewStep, Store};
 
 pub use definition::{
-    Agent, Edge, Give, Issue, Kind, Link, Node, NodeEdit, OnFail, Part, Removal, Workflow, WorkflowEntry,
-    WorkflowView, discover,
+    Agent, CHANGES, COMMENT, CONSTRAINTS, Edge, Give, Issue, Kind, LOG, Link, Node, NodeEdit, OnFail,
+    Part, REQUIREMENT, Removal, Workflow, WorkflowEntry, WorkflowView, discover,
 };
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
 pub use role::{

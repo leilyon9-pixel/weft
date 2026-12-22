@@ -293,7 +293,7 @@ impl App {
 
                     cols[1].label(title(t, "对比变量 ②：订阅模型（可跨模型横向对比）", 12.));
                     cols[1].add_enabled_ui(!busy, |ui| {
-                        self.model_lists.editor(
+                        self.model_lists.inline_editor(
                             ui,
                             executor,
                             &mut self.trial.model_draft,

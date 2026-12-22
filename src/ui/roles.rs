@@ -574,7 +574,7 @@ impl App {
                 ui.add_space(4.);
                 ui.label("默认订阅模型（提供方/模型ID）");
                 self.model_lists
-                    .editor(ui, "auto", &mut dlg.model, &mut dlg.effort);
+                    .inline_editor(ui, "auto", &mut dlg.model, &mut dlg.effort);
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
                     if button(ui, "创建并打开", ButtonKind::Primary).clicked() {

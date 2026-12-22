@@ -1,6 +1,6 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Vec2, pos2};
-use weft::flow::{Kind, Part};
+use weft::flow::Kind;
 use weft::flow::layout::{self, Layout};
 use weft::view_control::ViewState;
 use std::collections::HashSet;
@@ -99,8 +99,6 @@ pub(super) struct Canvas {
     pub(super) refusals: HashMap<String, String>,
     /// What the menus offer, set by the window.
     pub(super) offers: Offers,
-    /// The nodes that keep the definition from being saved.
-    pub(super) unfinished: HashSet<String>,
     /// What a menu or a drag has just asked for, for the window to do.
     pub(super) command: Option<edit::Command>,
     /// What the context menu of the background is about.
@@ -135,7 +133,6 @@ impl Default for Canvas {
             wiring: None,
             refusals: HashMap::new(),
             offers: Offers::default(),
-            unfinished: HashSet::new(),
             command: None,
             menu: None,
             viewport: None,
@@ -268,18 +265,16 @@ impl Canvas {
         }
     }
 
-    /// Keeps the selection on a node whose ID changes.
-    pub(super) fn rename_node(&mut self, old: &str, new: &str) {
-        for card in self.cards.iter_mut().filter(|c| c.id == old) {
-            card.id = new.into();
-        }
-        if let Some(edge) = &mut self.selected_edge {
-            for end in [&mut edge.from, &mut edge.to] {
-                if end == old {
-                    *end = new.into();
-                }
-            }
-        }
+    /// Where on screen a node's title is written, if it is on show.
+    pub(super) fn title_rect(&self, id: &str) -> Option<Rect> {
+        let card = self.cards.iter().find(|c| c.id == id)?;
+        let viewport = self.viewport?;
+        let r = self.screen_rect(viewport.min, card.rect());
+        let title = Rect::from_min_size(
+            pos2(r.left() + 24. * self.zoom, r.top() + 17. * self.zoom - 11.),
+            vec2((r.width() - 30. * self.zoom).max(120.), 22.),
+        );
+        viewport.intersects(title).then_some(title)
     }
 
     pub(super) fn selected_id(&self) -> Option<&str> {
@@ -498,25 +493,23 @@ impl Canvas {
         let mut pick = None;
         if self.offers.edit {
             for (label, kind) in [
-                ("新建 Agent", Kind::Agent),
+                ("新建 AI 步骤", Kind::Agent),
                 ("新建人工确认", Kind::Human),
-                ("新建命令", Kind::Command),
             ] {
                 if ui.button(label).clicked() {
                     pick = Some(edit::NewNode::Kind(kind));
                 }
             }
-            ui.menu_button("新建共享节点", |ui| {
-                for (spec, title) in &self.offers.roles {
-                    if ui.button(format!("{title} · {spec}")).clicked() {
-                        pick = Some(edit::NewNode::Shared(spec.clone()));
-                        ui.close_menu();
+            if !self.offers.roles.is_empty() {
+                ui.menu_button("新建共享节点", |ui| {
+                    for (spec, title) in &self.offers.roles {
+                        if ui.button(format!("{title} · {spec}")).clicked() {
+                            pick = Some(edit::NewNode::Shared(spec.clone()));
+                            ui.close_menu();
+                        }
                     }
-                }
-                if self.offers.roles.is_empty() {
-                    ui.weak("工程的 roles 目录里还没有共享节点");
-                }
-            });
+                });
+            }
             ui.separator();
         }
         if let Some(new) = pick {
@@ -545,6 +538,7 @@ impl Canvas {
             entry(ui, "就此节点对话", Command::Talk(id.into()));
         }
         if self.offers.edit {
+            entry(ui, "改标题", Command::Rename(id.into()));
             entry(ui, "连线到", Command::ConnectFrom(id.into()));
             entry(ui, "复制", Command::Copy(id.into()));
             entry(ui, "删除", Command::Delete(id.into()));
@@ -980,7 +974,6 @@ impl Canvas {
                 selected == Some(i) || from == Some(i),
                 response.hovered(),
                 talking,
-                self.unfinished.contains(&node.id),
             );
             focus_ring(ui, response);
             // Painted with their card, so a card above covers them too.
@@ -1122,7 +1115,6 @@ fn draw_card(
     selected: bool,
     hovered: bool,
     talking: bool,
-    unfinished: bool,
 ) {
     let fill = if selected {
         t.sel
@@ -1135,11 +1127,7 @@ fn draw_card(
         r,
         (5. * zoom).round() as u8,
         fill,
-        if unfinished {
-            Stroke::new(1.5_f32, t.run)
-        } else {
-            Stroke::new(1.0_f32, if selected { t.accent } else { t.groove })
-        },
+        Stroke::new(1.0_f32, if selected { t.accent } else { t.groove }),
         egui::StrokeKind::Inside,
     );
     let clipped = paint.with_clip_rect(paint.clip_rect().intersect(r.shrink(1.)));
@@ -1253,8 +1241,7 @@ impl App {
             header.bottom(),
             Stroke::new(1.0_f32, t.groove),
         );
-        let mut content = Rect::from_min_max(pos2(well.left(), header.bottom() + 1.), well.max);
-        let blocked = self.unsaved_notice(ui, &mut content);
+        let content = Rect::from_min_max(pos2(well.left(), header.bottom() + 1.), well.max);
         let dock = self
             .composer
             .as_ref()
@@ -1273,6 +1260,10 @@ impl App {
         self.offer();
         ui.scope_builder(egui::UiBuilder::new().max_rect(graph), |ui| {
             self.canvas.draw(ui);
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(graph), |ui| {
+            ui.set_clip_rect(graph);
+            self.title_box(ui);
         });
         if let Some((id, start)) = self.canvas.dropped.take() {
             self.keep_position(&id, start);
@@ -1297,89 +1288,13 @@ impl App {
         let busy = self.job.is_some() || self.work.busy();
         let requirement = self.composer.as_mut().filter(|_| composer);
         if let Some(composer) = requirement
-            && composer.show(ui.ctx(), content, busy, blocked)
+            && composer.show(ui.ctx(), content, busy, None)
             && let Some(dir) = self.work.dir.clone()
         {
             let action = background::Action::Start(dir, composer.text());
             let result = self.launch(action);
             self.report(result);
         }
-    }
-
-    /// Lists what keeps the definition from being saved, above the canvas,
-    /// whose room it takes. Returns why a run cannot start meanwhile.
-    fn unsaved_notice(&mut self, ui: &mut egui::Ui, content: &mut Rect) -> Option<&'static str> {
-        let session = self.session().filter(|s| s.pending())?;
-        if self.work.run_id.is_some() {
-            return Some("工作流有未保存的改动，回到定义视图补齐或放弃后才能运行");
-        }
-        let t = theme(ui.ctx());
-        let conflict = session.conflict;
-        let issues: Vec<_> = session
-            .issues
-            .iter()
-            .map(|i| {
-                // A command belongs to no node: go to one that uses it.
-                let node = i.node.clone().or_else(|| match &i.part {
-                    Part::Command(name) => session
-                        .doc
-                        .nodes
-                        .iter()
-                        .find(|n| n.run.contains(name) || n.commands.contains(name))
-                        .map(|n| n.id.clone()),
-                    _ => None,
-                });
-                (node, i.part.clone(), i.message.clone())
-            })
-            .collect();
-        let mut pick = None;
-        let mut discard = false;
-        let rows = issues.len() + usize::from(conflict);
-        let height = (36. + 20. * rows as f32).min(content.height() * 0.35);
-        let area = Rect::from_min_size(content.min, vec2(content.width(), height));
-        content.min.y = area.bottom();
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(area.shrink2(vec2(10., 3.))),
-            |ui| {
-                ui.set_clip_rect(area);
-                ui.spacing_mut().item_spacing.y = 2.;
-                ui.horizontal(|ui| {
-                    ui.colored_label(t.run, format!("未保存 · {} 项待完成", issues.len()));
-                    discard = button(ui, "放弃", ButtonKind::Secondary).clicked();
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("unsaved")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if conflict {
-                            ui.colored_label(t.fail, "文件已在别处修改，这些改动只能放弃");
-                        }
-                        for (node, part, message) in &issues {
-                            let link = egui::Label::new(RichText::new(message).size(12.))
-                                .truncate()
-                                .sense(egui::Sense::click());
-                            if ui.add(link).on_hover_text(message).clicked() {
-                                pick = node.clone().map(|node| (node, part.clone()));
-                            }
-                        }
-                    });
-            },
-        );
-        ui.painter().hline(
-            area.x_range(),
-            area.bottom(),
-            Stroke::new(1.0_f32, t.groove),
-        );
-        if let Some((id, part)) = pick {
-            self.work.reveal = Some(part);
-            let result = self.choose_node(&id, true);
-            self.page = panel::Detail::Definition;
-            self.report(result);
-        }
-        if discard {
-            self.discard_changes();
-        }
-        Some("工作流有未保存的改动，补齐或放弃后才能运行")
     }
 
     fn canvas_tools(&mut self, ui: &mut egui::Ui) {
@@ -1448,12 +1363,7 @@ impl App {
         let offers = &mut self.canvas.offers;
         offers.edit = editable;
         offers.workflow = self.work.dir.is_some();
-        offers.roles = self
-            .work
-            .roles
-            .iter()
-            .map(|r| (format!("{}@{}", r.id, r.version), r.title.clone()))
-            .collect();
+        offers.roles = self.work.addable.clone();
         let idle = self.job.is_none()
             && self.work.run_id.is_some()
             && !self.work.busy();
@@ -1662,14 +1572,13 @@ pub(super) mod tests {
         assert_eq!(app.work.run_id, Some(1), "{:?}", app.last_error);
         assert_eq!(app.canvas.selected_id(), Some("approve"));
         assert_eq!(app.work.inspect.inputs.len(), 1);
-        assert!(labels.iter().any(|s| s == "通过并继续"), "{labels:?}");
+        assert!(labels.iter().any(|s| s == "通过"), "{labels:?}");
         assert!(labels.iter().any(|s| s == "打回"));
         let conversation = app.chat.current.clone();
         app.choose_node("check", true)?;
         assert_eq!(app.chat.current, conversation);
-        app.page = panel::Detail::Process;
         let labels = render_app(&mut app, &ctx, vec2(1180., 760.));
-        assert!(labels.iter().any(|s| s == "查看命令日志"), "{labels:?}");
+        assert!(labels.iter().any(|s| s == "命令日志"), "{labels:?}");
         assert!(labels.iter().any(|s| s == "从此节点重跑"));
         assert_eq!(app.work.inspect.count, 4);
         app.work.poll_at = None;

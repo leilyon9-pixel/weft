@@ -213,7 +213,7 @@ impl Composer {
                     let small = |text: String| RichText::new(text).size(12.).color(t.fg);
                     if !chat {
                         ui.label(small(format!("{}  按节点配置执行", icon::ROBOT)))
-                            .on_hover_text("在节点的「定义与产出」中切换订阅模型");
+                            .on_hover_text("点节点可换模型和强度");
                     }
                     let ready = !self.busy && !self.prompt.trim().is_empty();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -7,14 +7,14 @@ Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标
 [原生入口](../src/main.rs) 启动 eframe。[App](../src/ui.rs) 装配工作台，`ui/design.rs` 管理 ONE_DARK、WARM_INK、内嵌字体及控件，`ui/chrome.rs` 管理自绘窗口。`ui/canvas.rs` 对依赖分层布局，实线表示产出依赖，虚线表示失败回边。缩放范围 0.16 到 1.90，低于 0.90 切换概览，聚焦时突出关联路径。
 
 - [工作区](../src/ui/workspace.rs) 管理项目、工作流、运行与提案预览，[模型选择器](../src/ui/models.rs) 按订阅提供方加载可选模型。Claude 的列表来自官方 CLI 启动时对 `initialize` 控制请求的回答（限时，不调用模型），并上 [运行时适配](../src/runtime/claude.rs) 里 CLI 未列出的模型，失败时退回内置列表；没人选过模型时的默认值只有[对话业务层](../src/flow/chat.rs)的 `DEFAULT_MODEL` 一处。
-- [左栏](../src/ui/sidebar.rs) 按工程列出对话和待办，中间是[当前对话](../src/ui/chat.rs)，[右侧面板](../src/ui/panel.rs) 有工作流、运行记录、共享节点三个页签，节点详情（Loop 过程、定义与产出）在工作流页签内。面板的打开、占满、页签和宽度存 `%LOCALAPPDATA%\Weft\ui-layout.json`。当前对话只由左栏、新对话、「就此节点对话」和打开工程改变，选节点或切换工作流不影响它。
+- [左栏](../src/ui/sidebar.rs) 按工程列出对话和待办，中间是[当前对话](../src/ui/chat.rs)，[右侧面板](../src/ui/panel.rs) 有工作流、运行记录、共享节点三个页签，节点详情在工作流页签内：[节点面板](../src/ui/inspector.rs) 一页显示节点做什么（定义）或产出、材料和执行过程（运行），可选的只有模型和强度。面板的打开、占满、页签和宽度存 `%LOCALAPPDATA%\Weft\ui-layout.json`。当前对话只由左栏、新对话、「就此节点对话」和打开工程改变，选节点或切换工作流不影响它。
 - [后台任务](../src/flow/background.rs) 启动同目录下的 `weft-cli`，通过临时文件句柄传递输入和记录执行结果。关闭窗口不终止运行。CLI 持有执行锁并控制模型与命令的进程树。
 - [CLI 入口](../src/bin/weft-cli.rs) 处理全局选项、版本、认证和窗口命令。[flow 子命令](../src/bin/weft-cli/flow.rs) 调用同一套业务方法并输出文本或 JSON。运行结束时用退出码 3 表示等待，具体原因见 `flow todo`。
 - [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\Weft\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。`view` 返回面板状态 `panel`（closed / docked / max）、页签 `tab` 和当前对话号 `conversation`；`focus` 和 `fit` 会先打开面板的工作流页签。
 
 ## 画布编辑
 
-定义视图里的每项改动都经过[编辑会话](../src/ui/edit.rs)：每个工作流目录一个，改动通过全部检查就立即保存；只是没填完的留在会话里，磁盘保持上一个完整版本；结构性错误直接拒绝。`Workflow::issues` 是保存和界面共用的检查，每项注明节点和设置。撤销记录改动前后的定义、节点位置和 ID 改名，撤销前核对磁盘仍是会话所知的版本。改名落盘后，`finish_rename`（CLI 与桌面共用）让节点位置和节点对话跟随。[详情区表单](../src/ui/form.rs)负责节点的全部设置，[走线](../src/ui/route.rs)为绘制和命中算同一组点。
+定义视图里的每项改动都经过[编辑会话](../src/ui/edit.rs)：每个工作流目录一个，改动经 `save_checked` 通过全部检查才保存，通不过就整个拒绝。撤销记录改动前后的定义和节点位置，撤销前核对磁盘仍是会话所知的版本。界面只改标题、模型与强度、节点和连线的增删；节点 ID 改名走 CLI（`flow node rename`，引用、位置和节点对话跟随）。[走线](../src/ui/route.rs)为绘制和命中算同一组点。
 
 节点位置存工作流目录的 `layout.json`（[布局模块](../src/flow/layout.rs)），持定义锁按条目合并写入；它不属于定义，不参与指纹、提案校验和运行快照。没有记录的节点按分层算法排列。
 

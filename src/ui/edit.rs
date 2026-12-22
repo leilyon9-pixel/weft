@@ -1,12 +1,11 @@
 //! Direct editing of the definition on show. Every change goes through the one
-//! session of its workflow, which saves it, or holds it until it is complete,
-//! and can take it back.
+//! session of its workflow, which saves it and can take it back.
 
 use super::*;
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use std::collections::BTreeMap;
 use weft::flow::{
-    Flow, Issue, Kind, Link, OnFail, Workflow,
+    Kind, Link, NodeEdit, OnFail, Workflow,
     layout::{self, Layout},
 };
 
@@ -21,111 +20,52 @@ type Placing = BTreeMap<String, Option<[i32; 2]>>;
 /// Where each node a change moved stood before and after it.
 type Moves = BTreeMap<String, (Option<[i32; 2]>, Option<[i32; 2]>)>;
 
-/// Node IDs changed, old then new, in the order it happened.
-pub(super) type Renames = Vec<(String, String)>;
-
-fn renamed(id: &str, renames: &Renames) -> String {
-    renames
-        .iter()
-        .fold(id.to_owned(), |id, (old, new)| match id == *old {
-            true => new.clone(),
-            false => id,
-        })
-}
-
-struct Definition {
-    before: Workflow,
-    after: Workflow,
-    renames: Renames,
-}
-
 struct Change {
     label: String,
-    /// Absent when only positions changed.
-    definition: Option<Definition>,
+    /// The definition before and after. Absent when only positions changed.
+    definition: Option<(Workflow, Workflow)>,
     moves: Moves,
-}
-
-/// What followed a change, beyond what `doc` shows.
-#[derive(Default)]
-pub(super) struct Done {
-    /// Renames the change made to what is on show.
-    shown: Renames,
-    /// Renames that have just reached the disk, those held before included.
-    saved: Renames,
-    /// What could not be written beside the definition.
-    error: Option<String>,
 }
 
 /// The editing of one workflow directory, kept while the window is open.
 pub(super) struct Session {
     dir: PathBuf,
     /// What the directory holds, as last read.
-    disk: Workflow,
-    /// What is on show: `disk`, or changes not complete enough to save.
     pub doc: Workflow,
-    /// What `doc` still needs before it can be saved.
-    pub issues: Vec<Issue>,
-    /// The directory was changed by someone else while `doc` held changes.
-    pub conflict: bool,
-    /// Positions not in layout.json: of nodes not saved yet, or ones that
-    /// could not be written.
+    /// Positions that could not be written to layout.json.
     unwritten: Placing,
-    /// Renames not saved yet.
-    renames: Renames,
     undo: Vec<Change>,
     redo: Vec<Change>,
-    /// How many of the steps in `undo` had reached the disk.
-    saved: usize,
 }
 
 impl Session {
-    pub(super) fn new(dir: PathBuf, disk: Workflow) -> Self {
+    pub(super) fn new(dir: PathBuf, doc: Workflow) -> Self {
         Self {
             dir,
-            doc: disk.clone(),
-            disk,
-            issues: Vec::new(),
-            conflict: false,
+            doc,
             unwritten: Placing::new(),
-            renames: Renames::new(),
             undo: Vec::new(),
             redo: Vec::new(),
-            saved: 0,
         }
-    }
-
-    pub(super) fn pending(&self) -> bool {
-        !self.doc.same_as(&self.disk)
     }
 
     pub(super) fn on_disk(&self, id: &str) -> bool {
-        self.disk.node(id).is_ok()
+        self.doc.node(id).is_ok()
     }
 
     /// Takes in what the directory holds now. A change made elsewhere ends the
-    /// history, and conflicts with changes still held.
+    /// history.
     pub(super) fn sync(&mut self, fresh: Workflow) {
-        if fresh.same_as(&self.disk) {
-            return;
-        }
-        self.undo.clear();
-        self.redo.clear();
-        self.saved = 0;
-        if self.pending() && !fresh.same_as(&self.doc) {
-            self.conflict = true;
-        } else {
-            self.doc = fresh.clone();
-            self.disk = fresh;
-            self.issues.clear();
-            self.renames.clear();
-            self.conflict = false;
+        if !fresh.same_as(&self.doc) {
+            self.undo.clear();
+            self.redo.clear();
+            self.doc = fresh;
         }
     }
 
-    /// What the node the directory calls `id` is called on show.
+    /// What the node the directory calls `id` is called on show: the same.
     pub(super) fn shown_id(&self, id: &str) -> String {
-        renamed(id, &self.renames)
+        id.to_owned()
     }
 
     /// The positions to show: layout.json with what is not written over it.
@@ -137,11 +77,6 @@ impl Session {
                 Some(format!("节点位置没有读到，按自动排列显示：{e:#}")),
             ),
         };
-        for (old, new) in &self.renames {
-            if let Some(position) = found.remove(old) {
-                found.insert(new.clone(), position);
-            }
-        }
         for (id, position) in &self.unwritten {
             match position {
                 Some(position) => found.insert(id.clone(), *position),
@@ -151,163 +86,80 @@ impl Session {
         (found, error)
     }
 
-    /// Writes positions, keeping back those of nodes the disk does not hold
-    /// that way yet. Returns why nothing could be written.
+    /// Writes positions. Returns why they could not be.
     fn place(&mut self, changes: Placing, others: Layout) -> Option<String> {
-        let pending = self.pending();
-        let on_disk = |id: &str| self.disk.node(id).is_ok();
-        let (mut now, mut later) = (Placing::new(), Placing::new());
-        let others = others.into_iter().filter(|(id, position)| {
-            let held = !on_disk(id);
-            if held {
-                later.entry(id.clone()).or_insert(Some(*position));
+        match layout::record(&self.dir, &changes, &others) {
+            Ok(()) => {
+                for id in changes.keys() {
+                    self.unwritten.remove(id);
+                }
+                None
             }
-            !held
-        });
-        let others: Layout = others.collect();
-        for (id, position) in changes {
-            // A removed node keeps its entry until the removal is saved.
-            if !on_disk(&id) || pending && position.is_none() {
-                later.insert(id, position);
-            } else {
-                now.insert(id, position);
+            Err(error) => {
+                self.unwritten.extend(changes);
+                Some(format!("节点位置没有保存，仅本次有效：{error:#}"))
             }
         }
-        self.unwritten.extend(later);
-        for id in now.keys() {
-            self.unwritten.remove(id);
-        }
-        let error = layout::record(&self.dir, &now, &others).err()?;
-        self.unwritten.extend(now);
-        Some(format!("节点位置没有保存，仅本次有效：{error:#}"))
     }
 
-    /// Shows `next`, saving it if nothing is left to fill in. Once saved,
-    /// what is kept by node ID beside the definition follows the renames.
-    fn commit(&mut self, next: Workflow, renames: &Renames, db: Option<&Flow>) -> Result<Done> {
-        ensure!(
-            !self.conflict,
-            "文件已在别处修改，未保存的内容只能放弃"
-        );
-        let mut done = Done {
-            shown: renames.clone(),
-            ..Default::default()
-        };
-        if next.same_as(&self.disk) {
-            self.doc = self.disk.clone();
-            self.issues.clear();
-            self.renames.clear();
-            return Ok(done);
+    /// Saves `next`; one the engine will not save is refused whole.
+    fn commit(&mut self, next: Workflow) -> Result<()> {
+        if !next.same_as(&self.doc) {
+            next.save_checked(&self.dir, Some(&self.doc))?;
+            self.doc = Workflow::load(&self.dir)?;
         }
-        let issues = next.issues(&self.dir);
-        if let Some(broken) = issues.iter().find(|i| i.structural) {
-            bail!("{}", broken.message);
-        }
-        if issues.is_empty() {
-            let removed: Vec<String> = self
-                .disk
-                .nodes
-                .iter()
-                .filter(|n| next.node(&n.id).is_err())
-                .map(|n| n.id.clone())
-                .collect();
-            next.save_checked(&self.dir, Some(&self.disk))?;
-            self.disk = Workflow::load(&self.dir)?;
-            self.doc = self.disk.clone();
-            done.saved = std::mem::take(&mut self.renames);
-            done.saved.extend(renames.clone());
-            // Before the positions below: a rename moves the old entry.
-            for (old, new) in &done.saved {
-                let finished = db
-                    .context("运行库不可用")
-                    .and_then(|db| db.finish_rename(&self.dir, old, new));
-                if let Err(e) = finished {
-                    done.error = Some(format!("节点 {new} 的对话或位置没有跟着改名：{e:#}"));
-                }
-            }
-            let mut held = std::mem::take(&mut self.unwritten);
-            held.retain(|id, _| self.disk.node(id).is_ok());
-            held.extend(removed.into_iter().map(|id| (id, None)));
-            if layout::update(&self.dir, &held).is_err() {
-                self.unwritten = held;
-            }
-        } else {
-            self.doc = next;
-            self.renames.extend(renames.clone());
-        }
-        self.issues = issues;
-        Ok(done)
+        Ok(())
     }
 
     fn remember(&mut self, change: Change) {
         self.redo.clear();
-        // Steps beyond the point of the last save are gone with the redo list.
-        self.saved = self.saved.min(self.undo.len());
         self.undo.push(change);
         if self.undo.len() > HISTORY {
             self.undo.remove(0);
-            self.saved = self.saved.saturating_sub(1);
-        }
-        if !self.pending() {
-            self.saved = self.undo.len();
         }
     }
 
-    /// Applies `edit` to the definition, which changes the node IDs `renames`
-    /// tells. `shown` is where every card stands,
-    /// and `at` where a node the edit adds goes.
+    /// Applies `edit` to the definition. `shown` is where every card stands,
+    /// and `at` where a node the edit adds goes. Returns also why positions
+    /// could not be written.
     fn edit<T>(
         &mut self,
         label: &str,
         shown: &Layout,
         at: Option<[i32; 2]>,
-        renames: Renames,
-        db: Option<&Flow>,
         edit: impl FnOnce(&mut Workflow) -> Result<T>,
-    ) -> Result<(T, Done)> {
+    ) -> Result<(T, Option<String>)> {
         let before = self.doc.clone();
         let mut next = before.clone();
         let out = edit(&mut next)?;
         if next.same_as(&before) {
-            return Ok((out, Done::default()));
+            return Ok((out, None));
         }
         let mut moves = Moves::new();
         for node in &before.nodes {
-            if next.node(&renamed(&node.id, &renames)).is_err() {
+            if next.node(&node.id).is_err() {
                 moves.insert(node.id.clone(), (shown.get(&node.id).copied(), None));
             }
         }
         for node in &next.nodes {
-            if !before
-                .nodes
-                .iter()
-                .any(|n| renamed(&n.id, &renames) == node.id)
-            {
+            if before.node(&node.id).is_err() {
                 moves.insert(node.id.clone(), (None, at));
             }
         }
-        let shown: Layout = shown
-            .iter()
-            .map(|(id, position)| (renamed(id, &renames), *position))
-            .collect();
-        let mut done = self.commit(next, &renames, db)?;
+        self.commit(next)?;
         let changes: Placing = moves.iter().map(|(id, m)| (id.clone(), m.1)).collect();
         let others = shown
             .iter()
             .filter(|(id, _)| !moves.contains_key(*id))
             .map(|(id, position)| (id.clone(), *position))
             .collect();
-        done.error = done.error.take().or(self.place(changes, others));
+        let error = self.place(changes, others);
         self.remember(Change {
             label: label.into(),
-            definition: Some(Definition {
-                before,
-                after: self.doc.clone(),
-                renames,
-            }),
+            definition: Some((before, self.doc.clone())),
             moves,
         });
-        Ok((out, done))
+        Ok((out, error))
     }
 
     /// Records a change of positions alone, and writes it.
@@ -353,34 +205,17 @@ impl Session {
 
     /// Takes the last step back, or redoes the last one taken back. Without
     /// `definition` only a change of positions may be.
-    fn step(
-        &mut self,
-        redo: bool,
-        definition: bool,
-        db: Option<&Flow>,
-    ) -> Result<Option<(String, Done)>> {
+    fn step(&mut self, redo: bool, definition: bool) -> Result<Option<(String, Option<String>)>> {
         let stack = if redo { &self.redo } else { &self.undo };
         let Some(change) = stack.last() else {
             return Ok(None);
         };
         let target = match &change.definition {
-            Some(Definition {
-                before,
-                after,
-                renames,
-            }) => {
+            Some((before, after)) => {
                 ensure!(definition, "这一步改的是工作流定义，请切回定义视图后再撤销");
                 let fresh = Workflow::load(&self.dir).context(CHANGED_ELSEWHERE)?;
-                ensure!(fresh.same_as(&self.disk), CHANGED_ELSEWHERE);
-                let renames: Renames = match redo {
-                    true => renames.clone(),
-                    false => renames
-                        .iter()
-                        .rev()
-                        .map(|(old, new)| (new.clone(), old.clone()))
-                        .collect(),
-                };
-                Some((if redo { after } else { before }.clone(), renames))
+                ensure!(fresh.same_as(&self.doc), CHANGED_ELSEWHERE);
+                Some((if redo { after } else { before }).clone())
             }
             None => None,
         };
@@ -400,11 +235,10 @@ impl Session {
             .iter()
             .map(|(id, m)| (id.clone(), ends(m).1))
             .collect();
-        let mut done = Done::default();
-        if let Some((target, renames)) = target {
-            done = self.commit(target, &renames, db)?;
+        if let Some(target) = target {
+            self.commit(target)?;
         }
-        done.error = done.error.take().or(self.place(changes, Layout::new()));
+        let error = self.place(changes, Layout::new());
         let (from, to) = match redo {
             true => (&mut self.redo, &mut self.undo),
             false => (&mut self.undo, &mut self.redo),
@@ -412,27 +246,18 @@ impl Session {
         let change = from.pop().context("没有可撤销的改动")?;
         let label = change.label.clone();
         to.push(change);
-        if !self.pending() {
-            self.saved = self.undo.len();
-        }
-        Ok(Some((label, done)))
-    }
-
-    /// Drops what is not saved and shows the directory again.
-    fn discard(&mut self) -> Result<()> {
-        let fresh = Workflow::load(&self.dir)?;
-        self.undo.truncate(self.saved);
-        self.redo.clear();
-        self.unwritten.retain(|id, _| fresh.node(id).is_ok());
-        self.renames.clear();
-        self.doc = fresh.clone();
-        self.disk = fresh;
-        self.issues.clear();
-        self.conflict = false;
-        Ok(())
+        Ok(Some((label, error)))
     }
 }
 
+/// A node's title being typed over its card.
+pub(super) struct Typing {
+    dir: PathBuf,
+    node: String,
+    text: String,
+    /// The box has yet to take the keyboard.
+    fresh: bool,
+}
 
 #[derive(Clone)]
 pub(super) enum NewNode {
@@ -450,6 +275,7 @@ pub(super) enum Command {
     ConnectFrom(String),
     Copy(String),
     Delete(String),
+    Rename(String),
     Rerun(String),
     Link(String, String),
     DeleteEdge(canvas::SelectedEdge),
@@ -484,6 +310,7 @@ impl App {
             }
             Command::Copy(id) => self.copy_node(&id),
             Command::Delete(id) => self.delete_node(&id),
+            Command::Rename(id) => self.start_rename(&id),
             Command::Rerun(id) => {
                 let result = self.choose_node(&id, false);
                 self.page = panel::Detail::Process;
@@ -495,6 +322,81 @@ impl App {
             Command::DeleteEdge(edge) => self.delete_edge(&edge),
             Command::Retype(edge) => self.retype_edge(&edge),
         }
+    }
+
+    /// Opens the title box on a node's card, with the old title chosen.
+    fn start_rename(&mut self, id: &str) {
+        self.settle_typing();
+        let Some(dir) = self.work.dir.clone().filter(|_| self.editable()) else {
+            return;
+        };
+        let Some(view) = &self.work.view else { return };
+        let Ok(node) = view.workflow.node(id) else {
+            return;
+        };
+        self.work.typing = Some(Typing {
+            dir,
+            node: id.into(),
+            text: node.title.clone(),
+            fresh: true,
+        });
+    }
+
+    /// Draws the title box over its card. Enter or a click elsewhere saves,
+    /// Escape gives up.
+    pub(super) fn title_box(&mut self, ui: &mut egui::Ui) {
+        let Some(typing) = &mut self.work.typing else {
+            return;
+        };
+        let rect = self
+            .canvas
+            .title_rect(&typing.node)
+            .filter(|_| self.work.run_id.is_none());
+        let Some(rect) = rect else {
+            self.settle_typing();
+            return;
+        };
+        let id = egui::Id::new("node_title");
+        let fresh = std::mem::take(&mut typing.fresh);
+        if fresh {
+            // The box may have been another node's, and undoing in it must not
+            // bring back that one's text.
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            state.clear_undoer();
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(typing.text.chars().count()),
+            );
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), id);
+        }
+        let response = ui.put(rect, egui::TextEdit::singleline(&mut typing.text).id(id));
+        if fresh {
+            response.request_focus();
+        } else if !response.has_focus() || ui.input(|i| i.viewport().close_requested()) {
+            self.settle_typing();
+        }
+    }
+
+    /// Saves the title being typed, if any; an empty one changes nothing.
+    pub(super) fn settle_typing(&mut self) {
+        let Some(Typing {
+            dir, node, text, ..
+        }) = self.work.typing.take()
+        else {
+            return;
+        };
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let edit = NodeEdit {
+            title: Some(text),
+            ..Default::default()
+        };
+        let label = format!("已改 {node} 的标题");
+        let result = self.change_in(&dir, &label, None, |w| w.edit_node_full(&node, edit));
+        self.report(result);
     }
 
     /// One edit of the definition on show.
@@ -509,7 +411,7 @@ impl App {
             return None;
         }
         let dir = self.work.dir.clone()?;
-        match self.change_in(&dir, label, None, Renames::new(), edit) {
+        match self.change_in(&dir, label, None, edit) {
             Ok(out) => Some(out),
             Err(e) => {
                 self.report(Err(e));
@@ -523,7 +425,6 @@ impl App {
         dir: &Path,
         label: &str,
         at: Option<[i32; 2]>,
-        renames: Renames,
         edit: impl FnOnce(&mut Workflow) -> Result<T>,
     ) -> Result<T> {
         let shown = self.work.dir.as_deref() == Some(dir) && self.work.run_id.is_none();
@@ -537,45 +438,21 @@ impl App {
             .sessions
             .get_mut(dir)
             .context("工作流没有打开")?;
-        let (out, done) = session.edit(label, &positions, at, renames, self.db.as_ref(), edit)?;
-        self.after_change(dir, label, done);
+        let (out, error) = session.edit(label, &positions, at, edit)?;
+        self.after_change(dir, format!("{label} · Ctrl+Z 撤销"), error);
         Ok(out)
     }
 
-    /// Takes what goes by node ID in the window along with renamed nodes.
-    fn follow(&mut self, dir: &Path, done: &Done) {
-        self.work.layout_error = done.error.clone();
-        if self.work.dir.as_deref() == Some(dir) && self.work.run_id.is_none() {
-            for (old, new) in &done.shown {
-                self.canvas.rename_node(old, new);
-            }
-        }
-        for (old, new) in &done.saved {
-            self.chat.follow_rename(dir, old, new);
-        }
-        if !done.saved.is_empty() {
-            self.refresh_subject();
-        }
-    }
-
     /// Redraws after a change and says how it stands.
-    fn after_change(&mut self, dir: &Path, label: &str, done: Done) {
-        self.work.rejected = None;
+    fn after_change(&mut self, dir: &Path, said: String, error: Option<String>) {
+        self.work.layout_error = error;
         self.last_error = None;
-        self.follow(dir, &done);
         if self.work.dir.as_deref() != Some(dir) {
             return;
         }
         let shown = self.show_session();
-        let waiting = self
-            .session()
-            .filter(|s| s.pending())
-            .map(|s| s.issues.len());
         self.update_status();
-        self.status = match waiting {
-            Some(count) => format!("{label} · 未保存，{count} 项待完成 · Ctrl+Z 撤销"),
-            None => format!("{label} · Ctrl+Z 撤销"),
-        };
+        self.status = said;
         if let Some(error) = &self.work.layout_error {
             self.status = format!("{error}  ·  {}", self.status);
         }
@@ -591,7 +468,7 @@ impl App {
         };
         let at = self.canvas.room_for(at);
         let from = dir.clone();
-        let added = self.change_in(&dir, "已新建节点", Some(at), Vec::new(), |w| match new {
+        let added = self.change_in(&dir, "已新建节点", Some(at), |w| match new {
             NewNode::Kind(kind) => w.add_default_node(&from, kind),
             NewNode::Shared(spec) => w.add_shared_node(&from, &project, &spec),
         });
@@ -605,9 +482,8 @@ impl App {
     fn select_new(&mut self, id: &str) {
         let result = self.choose_node(id, false);
         self.layout.show(panel::PanelTab::Workflow);
-        self.page = panel::Detail::Definition;
-        self.work.focus_title = true;
         self.report(result);
+        self.start_rename(id);
     }
 
     fn copy_node(&mut self, id: &str) {
@@ -620,15 +496,12 @@ impl App {
         let at = [x, y].map(|c| (c + 24).min(layout::LIMIT));
         let from = dir.clone();
         let label = format!("已复制 {id}");
-        let added = self.change_in(&dir, &label, Some(at), Vec::new(), |w| {
+        let added = self.change_in(&dir, &label, Some(at), |w| {
             let new = w.free_id(&from, id);
             w.copy_node(id, &new)?;
             Ok(new)
         });
         let result = added.and_then(|new| self.choose_node(&new, false));
-        if result.is_ok() {
-            self.page = panel::Detail::Definition;
-        }
         self.report(result);
     }
 
@@ -722,36 +595,14 @@ impl App {
             return;
         };
         let word = if redo { "重做" } else { "撤销" };
-        match session.step(redo, definition, self.db.as_ref()) {
-            Ok(Some((label, done))) => {
-                self.follow(&dir, &done);
-                self.last_error = None;
-                let shown = self.show_session();
-                self.update_status();
-                self.status = format!("已{word}：{}", label.trim_start_matches('已'));
-                if let Some(error) = &self.work.layout_error {
-                    self.status = format!("{error}  ·  {}", self.status);
-                }
-                self.report(shown);
+        match session.step(redo, definition) {
+            Ok(Some((label, error))) => {
+                let said = format!("已{word}：{}", label.trim_start_matches('已'));
+                self.after_change(&dir, said, error);
             }
             Ok(None) => self.status = format!("没有可{word}的改动"),
             Err(e) => self.report(Err(e)),
         }
-    }
-
-    pub(super) fn discard_changes(&mut self) {
-        let Some(dir) = self.work.dir.clone() else {
-            return;
-        };
-        let Some(session) = self.work.sessions.get_mut(&dir) else {
-            return;
-        };
-        let result = session.discard().and_then(|_| self.show_session());
-        if result.is_ok() {
-            self.update_status();
-            self.status = "已放弃未保存的改动".into();
-        }
-        self.report(result);
     }
 
     /// Remembers where a drag set a node down. A run writes to the workflow it
@@ -884,7 +735,7 @@ pub(in crate::ui) mod tests {
     fn nodes_are_added_from_the_menu_and_titled_in_place() -> Result<()> {
         let (_repo, dir, _ctx, mut app, mut ui) = window()?;
         let spot = blank(&app);
-        menu(&mut ui, &mut app, spot, "新建 Agent");
+        menu(&mut ui, &mut app, spot, "新建 AI 步骤");
         assert_eq!(app.canvas.selected_id(), Some("agent"), "{}", app.status);
         assert!(disk(&dir).node("agent").is_ok());
         let zoom = app.canvas.zoom();
@@ -906,96 +757,91 @@ pub(in crate::ui) mod tests {
         // The toolbar offers the same menu.
         let button = ui.find(|text, _| text == "+ 节点");
         ui.click(&mut app, button);
-        let entry = ui.find(|text, _| text == "新建 Agent");
+        let entry = ui.find(|text, _| text == "新建 AI 步骤");
         ui.click(&mut app, entry);
         assert!(disk(&dir).node("agent2").is_ok(), "{}", app.status);
         Ok(())
     }
 
-    #[test]
-    fn an_unfinished_node_is_held_until_it_is_complete() -> Result<()> {
-        let (_repo, dir, _ctx, mut app, mut ui) = window()?;
-        let manifest = std::fs::read(dir.join("workflow.json"))?;
-        let spot = blank(&app);
-        menu(&mut ui, &mut app, spot, "新建命令");
-        assert_eq!(std::fs::read(dir.join("workflow.json"))?, manifest);
-        assert!(ui.shows("未保存 · 1 项待完成"), "{:?}", ui.labels());
-        assert!(app.canvas.unfinished.contains("command"));
-
-        // The listed problem leads to its node; choosing its command saves.
-        let empty = blank(&app);
-        ui.click(&mut app, empty);
-        assert_eq!(app.canvas.selected_id(), None);
-        assert!(ui.shows("补齐或放弃后才能运行"), "{:?}", ui.labels());
-        let problem = ui.find(|text, _| text.contains("节点 command"));
-        ui.click(&mut app, problem);
-        assert_eq!(app.canvas.selected_id(), Some("command"));
-        // The form has scrolled to what is missing.
-        let run = ui.find(|text, _| text == "build");
-        ui.click(&mut app, run);
-        assert_eq!(disk(&dir).node("command")?.run, ["build"], "{}", app.status);
-        assert!(!app.session().unwrap().pending());
-        assert!(!ui.shows("未保存"));
-
-        // Someone else writing meanwhile leaves only giving up.
-        let spot = blank(&app) + vec2(0., 70.);
-        menu(&mut ui, &mut app, spot, "新建命令");
-        let mut changed = disk(&dir);
-        changed.edit_node_full(
-            "plan",
-            NodeEdit {
-                title: Some("别处改的".into()),
-                ..Default::default()
-            },
+    /// A shared role in the project: `wanted` fills its slot's `required`.
+    fn role(repo: &Path, id: &str, required: bool) -> Result<()> {
+        let dir = repo.join("roles").join(id);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("role.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "format": 1, "id": id, "version": "1.0.0", "title": id, "maintainer": "test",
+                "summary": "测试", "knowledge": {}, "writes": false, "commands": [],
+                "inputs": {"notes": {"about": "要读的材料", "required": required}},
+                "gives": {"result": "结论"},
+            }))?,
         )?;
-        changed.save(&dir)?;
-        app.rescan()?;
-        ui.settle(&mut app);
-        assert!(ui.shows("这些改动只能放弃"), "{:?}", ui.labels());
-        let discard = ui.find(|text, _| text == "放弃");
-        ui.click(&mut app, discard);
-        assert!(!app.session().unwrap().pending(), "{}", app.status);
-        assert!(disk(&dir).same_as(&changed));
-
-        // Given up, nothing of it is left.
-        app.layout.max = false;
-        ui.settle(&mut app);
-        let spot = blank(&app) + vec2(0., 70.);
-        menu(&mut ui, &mut app, spot, "新建命令");
-        let discard = ui.find(|text, _| text == "放弃");
-        ui.click(&mut app, discard);
-        assert!(!app.session().unwrap().pending());
-        assert!(!app.canvas.positions().contains_key("command2"));
-        assert!(disk(&dir).node("command").is_ok());
-        assert!(disk(&dir).node("command2").is_err());
+        std::fs::write(dir.join("role.md"), "照做。")?;
         Ok(())
     }
 
     #[test]
-    fn a_shared_node_waits_for_its_slots_and_takes_them_from_lines() -> Result<()> {
+    fn every_way_of_adding_a_node_saves_it_complete() -> Result<()> {
         let (repo, dir, _ctx, mut app, mut ui) = window()?;
-        let roles = repo.path().join("roles/independent-review");
-        std::fs::create_dir_all(&roles)?;
-        for file in std::fs::read_dir("roles/independent-review")? {
-            let file = file?;
-            if file.file_type()?.is_file() {
-                std::fs::copy(file.path(), roles.join(file.file_name()))?;
-            }
+        let manifest = std::fs::read(dir.join("workflow.json"))?;
+        // The workflow's own role has to be there beside the new ones.
+        let used = repo.path().join("roles/independent-review");
+        std::fs::create_dir_all(&used)?;
+        for file in ["role.json", "role.md"] {
+            let from = Path::new("roles/independent-review").join(file);
+            std::fs::copy(from, used.join(file))?;
         }
+        role(repo.path(), "ready", false)?;
+        role(repo.path(), "needy", true)?;
         app.rescan()?;
         ui.settle(&mut app);
         let spot = blank(&app);
         ui.right_click(&mut app, spot);
+        assert!(!ui.shows("新建命令"), "{:?}", ui.labels());
         let submenu = ui.find(|text, _| text.starts_with("新建共享节点"));
         ui.click(&mut app, submenu);
-        let role = ui.find(|text, _| text.contains("independent-review@1.0.0"));
-        ui.click(&mut app, role);
-        assert_eq!(app.canvas.selected_id(), Some("independent-review"));
-        assert!(app.session().unwrap().pending(), "{}", app.status);
-        let before = app.session().unwrap().issues.len();
-        draw_line(&mut ui, &mut app, "plan", "independent-review");
-        assert!(app.session().unwrap().issues.len() < before, "{}", app.status);
-        assert!(disk(&dir).node("independent-review").is_err());
+        assert!(!ui.shows("needy@1.0.0"), "{:?}", ui.labels());
+        assert!(!ui.shows("independent-review@1.0.0"), "{:?}", ui.labels());
+        let entry = ui.find(|text, _| text.contains("ready@1.0.0"));
+        ui.click(&mut app, entry);
+        assert!(disk(&dir).node("ready").is_ok(), "{}", app.status);
+        // A line into a slot fills it.
+        draw_line(&mut ui, &mut app, "plan", "ready");
+        assert_eq!(disk(&dir).node("ready")?.reads, ["plan.plan"], "{}", app.status);
+        undo(&mut ui, &mut app);
+        undo(&mut ui, &mut app);
+        assert_eq!(std::fs::read(dir.join("workflow.json"))?, manifest);
+        Ok(())
+    }
+
+    #[test]
+    fn a_title_is_typed_on_its_card() -> Result<()> {
+        let (_repo, dir, _ctx, mut app, mut ui) = window()?;
+        let title = |dir: &Path| disk(dir).node("plan").unwrap().title.clone();
+        let rename = |ui: &mut Probe, app: &mut App, text: &str| {
+            let card = at(app, "plan");
+            menu(ui, app, card, "改标题");
+            ui.type_text(app, text);
+        };
+        let before = title(&dir);
+        rename(&mut ui, &mut app, "不要");
+        ui.key(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(title(&dir), before, "{}", app.status);
+        assert!(app.work.typing.is_none());
+        rename(&mut ui, &mut app, "定方案");
+        ui.key(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(title(&dir), "定方案", "{}", app.status);
+        undo(&mut ui, &mut app);
+        assert_eq!(title(&dir), before, "{}", app.status);
+
+        // Left open when the window closes or goes to another workflow.
+        rename(&mut ui, &mut app, "关窗前");
+        ui.close(&mut app);
+        assert_eq!(title(&dir), "关窗前");
+        ui.settle(&mut app);
+        rename(&mut ui, &mut app, "换页前");
+        app.load_workflow(dir.clone(), None)?;
+        assert_eq!(title(&dir), "换页前");
         Ok(())
     }
 
@@ -1095,16 +941,14 @@ pub(in crate::ui) mod tests {
         assert!(disk(&dir).node("review").is_err());
         undo(&mut ui, &mut app);
 
-        // Deleting what others need holds the change back; undo drops it.
+        // Deleting what others need is refused, and nothing changes.
         app.choose_node("implement", false)?;
         ui.settle(&mut app);
         ui.key(&mut app, Key::Delete, Modifiers::NONE);
-        assert!(app.session().unwrap().pending(), "{}", app.status);
-        assert!(app.status.contains("项待完成"), "{}", app.status);
+        assert!(app.last_error.take().is_some(), "{}", app.status);
         assert!(disk(&dir).same_as(&original));
-        undo(&mut ui, &mut app);
-        assert!(!app.session().unwrap().pending(), "{}", app.status);
         assert!(app.canvas.positions().contains_key("implement"));
+        ui.settle(&mut app);
 
         // A line: the other type, then gone.
         app.select_edge("check", "implement", true);
@@ -1208,7 +1052,7 @@ pub(in crate::ui) mod tests {
         let spot = blank(&app);
         ui.click(&mut app, spot);
         ui.right_click(&mut app, spot);
-        assert!(ui.shows("自动排列") && !ui.shows("新建 Agent"));
+        assert!(ui.shows("自动排列") && !ui.shows("新建 AI 步骤"));
         ui.click(&mut app, spot + vec2(0., 250.));
         app.canvas.select_id("plan")?;
         ui.key(&mut app, Key::Delete, Modifiers::NONE);
@@ -1219,30 +1063,6 @@ pub(in crate::ui) mod tests {
         ui.release(&mut app, to);
         assert!(disk(&dir).same_as(&now));
 
-        // The form shows everything and changes nothing.
-        let read_only = |ui: &mut Probe, app: &mut App, note: &str| {
-            app.layout.show(panel::PanelTab::Workflow);
-            app.layout.max = true;
-            ui.size = vec2(1180., 4000.);
-            app.canvas.select_id("plan").unwrap();
-            app.sync_inspector().unwrap();
-            app.page = panel::Detail::Definition;
-            ui.settle(app);
-            assert!(ui.shows(note), "{:?}", ui.labels());
-            assert!(!ui.shows("删除此节点"));
-            for control in ["交付代码改动（writes）", "删除产出"] {
-                let spot = ui.find(|text, _| text == control);
-                ui.click(app, spot);
-            }
-            let title = ui.find(|text, at| text == "方案" && at.y > 100.);
-            ui.click(app, title);
-            ui.type_text(app, "改");
-            assert!(app.work.typing.is_none());
-            app.layout.max = false;
-            ui.size = vec2(1180., 760.);
-            ui.settle(app);
-        };
-        read_only(&mut ui, &mut app, "运行快照 · 只读");
         assert!(disk(&dir).same_as(&now));
 
         app.work.run_id = None;
@@ -1253,7 +1073,7 @@ pub(in crate::ui) mod tests {
         undo(&mut ui, &mut app);
         let spot = blank(&app);
         ui.right_click(&mut app, spot);
-        assert!(ui.shows("总览") && !ui.shows("新建 Agent") && !ui.shows("自动排列"));
+        assert!(ui.shows("总览") && !ui.shows("新建 AI 步骤") && !ui.shows("自动排列"));
         assert!(disk(&dir).same_as(&now));
         assert!(app.canvas.positions().contains_key("plan"));
         Ok(())
