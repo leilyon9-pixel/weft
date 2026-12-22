@@ -3554,6 +3554,8 @@ fn node_positions_live_beside_the_definition_and_follow_the_node() -> Result<()>
     lab.invoke(&["node", "move", "workflow", "plan", "10", "-20"], 0)?;
     lab.invoke(&["node", "move", "workflow", "missing", "1", "1"], 1)?;
     lab.invoke(&["node", "move", "workflow", "plan", "1.5", "1"], 1)?;
+    let far = lab.invoke(&["node", "move", "workflow", "plan", "2000000000", "1"], 1)?;
+    assert!(far["error"].as_str().unwrap().contains("以内"));
     assert_eq!(fs::read(&manifest)?, before);
     let view = lab.invoke(&["view", "workflow"], 0)?;
     assert_eq!(view["layout"].as_object().unwrap().len(), 9);

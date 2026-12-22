@@ -11,6 +11,14 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path};
 /// The top left corner of each placed card, in canvas coordinates, by node ID.
 pub type Layout = BTreeMap<String, [i32; 2]>;
 
+/// How far from the origin a node may be placed: far beyond any use, and small
+/// enough that the canvas arithmetic stays exact.
+pub const LIMIT: i32 = 1_000_000;
+
+fn within(position: &[i32; 2]) -> bool {
+    position.iter().all(|c| c.unsigned_abs() <= LIMIT as u32)
+}
+
 const FILE: &str = "layout.json";
 const VERSION: u32 = 1;
 /// How far a copied node lands from its original.
@@ -24,8 +32,8 @@ struct Document {
 
 #[derive(Serialize, Deserialize)]
 struct Point {
-    x: i32,
-    y: i32,
+    x: i64,
+    y: i64,
 }
 
 fn read(dir: &Path) -> Result<Layout> {
@@ -44,7 +52,11 @@ fn read(dir: &Path) -> Result<Layout> {
     Ok(document
         .nodes
         .into_iter()
-        .map(|(id, p)| (id, [p.x, p.y]))
+        // A node placed out of bounds counts as not placed.
+        .filter_map(|(id, p)| {
+            let position = [i32::try_from(p.x).ok()?, i32::try_from(p.y).ok()?];
+            within(&position).then_some((id, position))
+        })
         .collect())
 }
 
@@ -64,11 +76,21 @@ fn change(dir: &Path, edit: impl FnOnce(&mut Layout)) -> Result<()> {
     if after == before {
         return Ok(());
     }
+    ensure!(
+        after.values().all(within),
+        "节点坐标需要在 ±{LIMIT} 以内"
+    );
     let document = Document {
         version: VERSION,
         nodes: after
             .into_iter()
-            .map(|(id, [x, y])| (id, Point { x, y }))
+            .map(|(id, [x, y])| {
+                let point = Point {
+                    x: x.into(),
+                    y: y.into(),
+                };
+                (id, point)
+            })
             .collect(),
     };
     let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
@@ -118,13 +140,7 @@ pub fn rename(dir: &Path, old: &str, new: &str) -> Result<()> {
 pub fn copy(dir: &Path, from: &str, to: &str) -> Result<()> {
     change(dir, |layout| {
         match layout.get(from).copied() {
-            Some([x, y]) => layout.insert(
-                to.into(),
-                [
-                    x.saturating_add(COPY_OFFSET),
-                    y.saturating_add(COPY_OFFSET),
-                ],
-            ),
+            Some(at) => layout.insert(to.into(), at.map(|c| (c + COPY_OFFSET).min(LIMIT))),
             None => layout.remove(to),
         };
     })

@@ -1220,7 +1220,7 @@ fn run_node(args: &[OsString], project: &Path) -> Result<Output> {
             let wf_path = Path::new(wf_path);
             let node_id = utf8(node_id)?;
             let coordinate = |arg| -> Result<i32> {
-                utf8(arg)?.parse().context("坐标需要整数")
+                utf8(arg)?.parse().context("坐标需要整数，且在允许范围内")
             };
             let position = [coordinate(x)?, coordinate(y)?];
             flow::Workflow::load(wf_path)?.node(node_id)?;

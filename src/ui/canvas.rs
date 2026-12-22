@@ -1,7 +1,7 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Vec2, pos2};
 use weft::flow::Kind;
-use weft::flow::layout::Layout;
+use weft::flow::layout::{self, Layout};
 use weft::view_control::ViewState;
 use std::collections::HashSet;
 
@@ -383,7 +383,8 @@ impl Canvas {
             ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
         if let Some(pointer) = pointer {
             let world = (pointer - viewport.min - self.pan) / self.zoom;
-            card.origin = (world - drag.grab).to_pos2();
+            let (at, limit) = (world - drag.grab, layout::LIMIT as f32);
+            card.origin = pos2(at.x.clamp(-limit, limit), at.y.clamp(-limit, limit));
         }
         if down {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -609,7 +610,9 @@ impl Canvas {
             let picked = self.selected_edge.as_ref() == Some(&edge);
             let dimmed = !picked && (dim(wire.from) || dim(wire.to));
             let touched = selected.is_some_and(|i| i == wire.from || i == wire.to);
-            let color = if picked || (selected.is_some() && !dimmed) {
+            // A chosen line stands alone; a chosen node, with the lines on it.
+            let lit = picked || (self.selected_edge.is_none() && touched);
+            let color = if lit {
                 t.accent
             } else if wire.back {
                 t.wire
@@ -654,15 +657,16 @@ impl Canvas {
                 labels.push((galley, points.clone(), leftward, dimmed, tint));
             }
             if !wire.back {
-                ports.push((wire.from, points[0], dimmed, color));
-                ports.push((wire.to, points[points.len() - 1], dimmed, color));
+                ports.push((wire.from, points[0], dimmed, color, lit));
+                ports.push((wire.to, points[points.len() - 1], dimmed, color, lit));
             }
-            lines.push((picked, edge, points, color, dimmed, wire.back));
+            lines.push((lit, picked, edge, points, color, dimmed, wire.back));
         }
 
-        // Lines go under the cards, the selected one over the others.
+        // Lines go under the cards, the highlighted ones over the others.
         lines.sort_by_key(|line| line.0);
-        for (picked, _, points, color, dimmed, back) in &lines {
+        ports.sort_by_key(|port| port.4);
+        for (_, picked, _, points, color, dimmed, back) in &lines {
             let p = faded(*dimmed);
             let width = if *picked { z * 1.7 } else { z };
             let base = if *back { 1.35 } else { 1.5 };
@@ -717,7 +721,7 @@ impl Canvas {
             };
             let uncrossed = |spot: &Rect| {
                 !lines.iter().any(|line| {
-                    line.2
+                    line.3
                         .windows(2)
                         .any(|s| spot.intersects(Rect::from_two_pos(s[0], s[1])))
                 })
@@ -765,7 +769,7 @@ impl Canvas {
             );
             focus_ring(ui, response);
             // Painted with their card, so a card above covers them too.
-            for &(_, at, dimmed, color) in ports.iter().filter(|p| p.0 == i) {
+            for &(_, at, dimmed, color, _) in ports.iter().filter(|p| p.0 == i) {
                 port(&faded(dimmed), at, t, color, z);
             }
         }
@@ -780,7 +784,7 @@ impl Canvas {
             let picked_edge = bg.interact_pointer_pos().and_then(|pos| {
                 lines
                     .iter()
-                    .map(|line| (route::distance(pos, &line.2), &line.1))
+                    .map(|line| (route::distance(pos, &line.3), &line.2))
                     .filter(|(distance, _)| *distance < 8.)
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .map(|(_, edge)| edge.clone())
@@ -1593,6 +1597,65 @@ mod tests {
     }
 
     #[test]
+    fn a_position_that_cannot_be_written_holds_for_now_and_is_reported() -> Result<()> {
+        let (_repo, dir, _ctx, mut app, mut ui) = window()?;
+        let file = dir.join("layout.json");
+        let before = app.canvas.positions();
+        // Something else in the way of the file.
+        std::fs::create_dir(&file)?;
+        move_node(&mut app, &mut ui, "plan", vec2(70., 10.));
+        assert!(app.status.starts_with("节点位置没有保存"), "{}", app.status);
+        assert_ne!(app.canvas.positions()["plan"], before["plan"]);
+        std::fs::remove_dir(&file)?;
+
+        // Readable but not replaceable, which only Windows refuses.
+        #[cfg(windows)]
+        {
+            move_node(&mut app, &mut ui, "plan", vec2(-20., 0.));
+            assert!(app.work.layout_error.is_none());
+            let saved = std::fs::read(&file)?;
+            let mut permissions = std::fs::metadata(&file)?.permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&file, permissions.clone())?;
+            let held = app.canvas.positions()["check"];
+            move_node(&mut app, &mut ui, "check", vec2(60., 0.));
+            assert!(app.status.starts_with("节点位置没有保存"), "{}", app.status);
+            assert_ne!(app.canvas.positions()["check"], held);
+            assert_eq!(std::fs::read(&file)?, saved);
+            assert_eq!(std::fs::read_dir(&dir)?.count(), 3, "不留临时文件");
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&file, permissions)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn far_off_positions_are_ignored_and_the_farthest_allowed_still_route() -> Result<()> {
+        let (repo, dir, ctx, app, mut ui) = window()?;
+        let automatic = app.canvas.positions();
+        let far = flow::layout::LIMIT;
+        std::fs::write(
+            dir.join("layout.json"),
+            format!(
+                r#"{{"version":1,"nodes":{{"plan":{{"x":2000000000,"y":-2000000000}},
+                "approve":{{"x":{far},"y":{far}}},"review":{{"x":-{far},"y":-{far}}}}}}}"#
+            ),
+        )?;
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some(repo.path().into()));
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        let found = app.canvas.positions();
+        assert_eq!(found["plan"], automatic["plan"]);
+        assert_eq!(found["approve"], [far, far]);
+        assert_eq!(found["review"], [-far, -far]);
+        assert!(app.work.layout_error.is_none());
+        assert!(flow::layout::update(&dir, &[("plan".into(), Some([far + 1, 0]))].into()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_proposal_preview_moves_only_on_screen() -> Result<()> {
         let (_repo, dir, _ctx, mut app, mut ui) = window()?;
         let view = flow::Workflow::load(&dir)?.view();
@@ -1676,9 +1739,38 @@ mod tests {
         render(&mut canvas, vec![egui::Event::PointerMoved(pos)]);
         render(&mut canvas, vec![button(true)]);
         render(&mut canvas, vec![button(false)]);
-        let picked = canvas.selected_edge.context("没有点中连线")?;
+        let picked = canvas.selected_edge.clone().context("没有点中连线")?;
         assert_eq!(picked.from, canvas.cards[wire.from].id);
         assert_eq!(picked.to, canvas.cards[wire.to].id);
+
+        // Choosing a node lights the lines on it and no others, on top; a
+        // chosen line is lit alone.
+        let accent = theme(&ctx).accent;
+        let lit = |canvas: &mut Canvas| -> Vec<bool> {
+            render(canvas, Vec::new())
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(p) if !p.closed => Some(
+                        matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c == accent),
+                    ),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(lit(&mut canvas).iter().filter(|&&on| on).count(), 1);
+        canvas.selected_edge = None;
+        canvas.select_id("check")?;
+        let found = lit(&mut canvas);
+        let check = canvas.selected.context("没有选中")?;
+        let on_it = canvas
+            .links
+            .iter()
+            .filter(|l| l.from == check || l.to == check)
+            .count();
+        assert!(on_it > 0 && on_it < canvas.links.len());
+        assert_eq!(found.iter().filter(|&&on| on).count(), on_it, "{found:?}");
+        assert!(found.iter().rev().take(on_it).all(|&on| on), "{found:?}");
         Ok(())
     }
 
