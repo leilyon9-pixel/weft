@@ -2272,13 +2272,25 @@ fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_sto
             process.exit(0);
         }
         console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
-        console.log(JSON.stringify({type:"rate_limit_event",rate_limit_info:{status:"allowed",isUsingOverage:true}}));
+        // The event shape Claude Code 2.1.332 prints, once over its limit.
+        const info = {status: "rejected", resetsAt: 1797931200, rateLimitType: "five_hour",
+            overageStatus: "allowed", overageResetsAt: 1798761600, isUsingOverage: true};
+        if (process.env.OVERAGE_IN_USE) {
+            Object.assign(info, {status: "allowed", isUsingOverage: false, overageInUse: true});
+        }
+        console.log(JSON.stringify({type:"rate_limit_event",rate_limit_info:info}));
     "#,
     )?;
-    let out = lab.command(&START).env("WEFT_CLAUDE", &overage_claude).output()?;
-    assert_eq!(out.status.code(), Some(3));
-    let todo = lab.invoke(&["todo"], 0)?;
-    assert_eq!(todo["items"][0]["wait"], "额外用量");
+    for in_use in ["", "1"] {
+        let out = lab
+            .command(&START)
+            .env("WEFT_CLAUDE", &overage_claude)
+            .env("OVERAGE_IN_USE", in_use)
+            .output()?;
+        assert_eq!(out.status.code(), Some(3));
+        let started: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(started["run"]["wait"], "额外用量", "overageInUse={in_use}");
+    }
 
     // 2. Codex read-only node mutating product triggers Git rollback and Fail verdict.
     let lab2 = Lab::new(json!([{

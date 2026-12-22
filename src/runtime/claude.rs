@@ -184,7 +184,8 @@ fn rule_path(path: &Path) -> String {
 }
 
 fn is_overage(info: &Value) -> bool {
-    if info["isUsingOverage"] == true {
+    // `overageInUse` mirrors the header the Pi path checks.
+    if info["isUsingOverage"] == true || info["overageInUse"] == true {
         return true;
     }
     let status = info["status"].as_str().unwrap_or_default();
@@ -431,4 +432,24 @@ pub(crate) fn run(
         },
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overage_is_read_from_real_rate_limit_events() {
+        // As printed by Claude Code 2.1.332 on a subscription within its limits.
+        let allowed = json!({"status":"allowed","rateLimitType":"five_hour","overageStatus":"rejected",
+            "overageDisabledReason":"org_level_disabled_until","isUsingOverage":false});
+        assert!(!is_overage(&allowed));
+        for (key, value) in [("isUsingOverage", json!(true)), ("overageInUse", json!(true))] {
+            let mut info = allowed.clone();
+            info[key] = value;
+            assert!(is_overage(&info), "{info}");
+        }
+        assert!(is_overage(&json!({"status":"rejected","overageStatus":"allowed_warning"})));
+        assert!(!is_overage(&json!({"status":"rejected","overageStatus":"rejected"})));
+    }
 }
