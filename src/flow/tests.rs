@@ -536,3 +536,180 @@ fn a_node_conversation_goes_by_its_node_until_the_user_names_it() -> Result<()> 
     assert_eq!(db.conversation(other)?.title, "step1");
     Ok(())
 }
+
+#[test]
+fn layout_is_merged_entry_by_entry_and_a_damaged_file_is_left_alone() -> Result<()> {
+    use super::layout;
+    let folder = tempfile::tempdir()?;
+    let dir = folder.path();
+    assert!(layout::load(dir)?.is_empty());
+    layout::update(dir, &[("a".into(), None)].into())?;
+    assert!(!dir.join("layout.json").exists());
+    layout::update(dir, &[("a".into(), Some([0, 86])), ("b".into(), Some([-5, 7]))].into())?;
+    layout::update(dir, &[("b".into(), None), ("c".into(), Some([1, 2]))].into())?;
+    layout::rename(dir, "c", "d")?;
+    layout::copy(dir, "a", "e")?;
+    assert_eq!(
+        layout::load(dir)?,
+        [("a".into(), [0, 86]), ("d".into(), [1, 2]), ("e".into(), [24, 110])].into()
+    );
+    let file = dir.join("layout.json");
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&file)?)?["nodes"]["a"],
+        json!({"x":0,"y":86})
+    );
+    for damaged in ["{", r#"{"version":2,"nodes":{}}"#] {
+        fs::write(&file, damaged)?;
+        assert!(layout::load(dir).is_err());
+        assert!(layout::update(dir, &[("a".into(), Some([1, 1]))].into()).is_err());
+        assert_eq!(fs::read_to_string(&file)?, damaged);
+    }
+    layout::clear(dir)?;
+    layout::clear(dir)?;
+    assert!(!file.exists());
+    Ok(())
+}
+
+#[test]
+fn unfinished_parts_are_told_apart_from_a_broken_graph() -> Result<()> {
+    use super::{Kind, Node, OnFail};
+    let folder = tempfile::tempdir()?;
+    let dir = folder.path();
+    let original = load(
+        dir,
+        json!([
+            {"id":"a","title":"方案","kind":"agent","gives":{"result":"方案"}},
+            {"id":"b","title":"实现","kind":"agent","reads":["a.result"],"gives":{"result":"结果"}},
+        ]),
+    )?;
+    let mut draft = original.clone();
+    draft.add_node(Node::new("run-it", "运行命令", Kind::Command), "运行\n".into())?;
+    let issues = draft.issues(dir);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].node.as_deref(), Some("run-it"));
+    assert!(!issues[0].structural && issues[0].message.contains("要运行的命令"));
+    assert!(draft.save_checked(dir, Some(&original)).is_err());
+
+    // A broken graph is refused even while something else is unfinished.
+    let back = |goto: &str| {
+        Some(OnFail {
+            goto: goto.into(),
+            max: 1,
+            send: Vec::new(),
+        })
+    };
+    let refused = |result: Result<()>, reason: &str| {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    };
+    refused(draft.clone().connect("b.result", "a", None), "互相依赖");
+    refused(draft.clone().connect("a.result", "a", None), "互相依赖");
+    refused(draft.clone().set_on_fail("a", back("b")), "上游节点");
+    refused(draft.clone().rename_node("a", "B"), "已存在");
+    refused(draft.clone().rename_node("a", "有空格 "), "只能用字母");
+    refused(draft.clone().rename_node("a", "run"), "只能用字母");
+    refused(draft.clone().copy_node("a", "b"), "已存在");
+    draft.set_on_fail("b", back("a"))?;
+    // Taking away the dependency strands the return edge.
+    refused(draft.clone().disconnect("a", "b", None), "上游节点");
+    Ok(())
+}
+
+#[test]
+fn renaming_copying_and_removing_keep_references_and_files_in_step() -> Result<()> {
+    use super::{Kind, Node, NodeEdit, Role, Workflow};
+    let project = tempfile::tempdir()?;
+    let dir = project.path().join("workflows/demo");
+    let original = load(
+        &dir,
+        json!([
+            {"id":"make","title":"实现","kind":"agent","gives":{"message":"提交说明","verdict":{"choices":["ok"],"about":"结论"}},"pass":{"verdict":"ok"}},
+            {"id":"commit","title":"提交","kind":"command","run":["commit"],"reads":["make.message","make.verdict"],
+             "on_fail":{"goto":"make","max":1,"send":["make.message","commit.log"]}},
+        ]),
+    )?;
+    Role::create(project.path(), Role::template("audit", "审计", "按要求审计\n"))?;
+    fs::write(dir.join("nodes/notes.md"), "用户自己的文件")?;
+
+    let mut draft = original.clone();
+    let none = BTreeMap::new;
+    draft.add_role_node(
+        project.path(),
+        "audit",
+        None,
+        "audit@1.0.0",
+        none(),
+        none(),
+        None,
+    )?;
+    assert!(draft.issues(&dir)[0].message.contains("缺少必填输入绑定：requirement"));
+    let error = draft.save_checked(&dir, Some(&original)).unwrap_err();
+    assert!(error.to_string().contains("缺少必填输入绑定"));
+    draft.edit_node_full(
+        "audit",
+        NodeEdit {
+            bind: Some([("requirement".into(), "make.message".into())].into()),
+            ..Default::default()
+        },
+    )?;
+    assert!(draft.issues(&dir).is_empty());
+    draft.save_checked(&dir, Some(&original))?;
+
+    let original = Workflow::load(&dir)?;
+    let mut draft = original.clone();
+    draft.rename_node("make", "build")?;
+    draft.rename_output("build", "message", "summary")?;
+    draft.rename_output("build", "verdict", "result")?;
+    assert!(draft.rename_output("build", "summary", "changes").is_err());
+    draft.save_checked(&dir, Some(&original))?;
+    let saved = Workflow::load(&dir)?;
+    let commit = saved.node("commit")?;
+    assert_eq!(commit.reads, ["build.summary", "build.result"]);
+    let back = commit.on_fail.as_ref().context("回边")?;
+    assert_eq!(back.goto, "build");
+    assert_eq!(back.send, ["build.summary", "commit.log"]);
+    assert_eq!(saved.commands["commit"][3], "{build.summary}");
+    assert_eq!(saved.node("build")?.pass["result"], "ok");
+    assert_eq!(saved.node("audit")?.bind["requirement"], "build.summary");
+    assert_eq!(saved.node("audit")?.reads, ["build.summary"]);
+    assert_eq!(saved.bodies["build"], "做事");
+    assert!(dir.join("nodes/build.md").is_file());
+    assert!(!dir.join("nodes/make.md").exists());
+
+    let original = saved;
+    let mut draft = original.clone();
+    draft.copy_node("commit", "again")?;
+    draft.save_checked(&dir, Some(&original))?;
+    let copied = Workflow::load(&dir)?;
+    assert_eq!(copied.node("again")?.reads, ["build.summary", "build.result"]);
+    assert_eq!(
+        copied.node("again")?.on_fail.as_ref().context("回边")?.send,
+        ["build.summary", "again.log"]
+    );
+
+    let mut draft = copied.clone();
+    draft.remove_node("again")?;
+    // Only the case of an ID changes: its file stays.
+    draft.rename_node("commit", "Commit")?;
+    draft.add_node(Node::new("check", "确认", Kind::Human), "确认\n".into())?;
+    draft.edit_node_full(
+        "build",
+        NodeEdit {
+            reads: Some(Vec::new()),
+            files: Some(vec!["README.md".into()]),
+            timeout_minutes: Some(Some(5)),
+            default_agent: true,
+            ..Default::default()
+        },
+    )?;
+    draft.save_checked(&dir, Some(&copied))?;
+    let saved = Workflow::load(&dir)?;
+    let build = saved.node("build")?;
+    assert!(build.reads.is_empty());
+    assert_eq!(build.files, ["README.md"]);
+    assert_eq!(build.timeout_minutes, Some(5));
+    assert!(!dir.join("nodes/again.md").exists());
+    assert_eq!(saved.bodies["Commit"], "做事");
+    assert_eq!(fs::read_to_string(dir.join("nodes/notes.md"))?, "用户自己的文件");
+    Ok(())
+}

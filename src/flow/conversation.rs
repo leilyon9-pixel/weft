@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -389,6 +389,33 @@ impl Store {
             "UPDATE conversations SET title=? WHERE id=? AND deleted IS NULL",
             params![title.trim(), id],
         )
+    }
+
+    /// Moves a source definition's node conversations to the node's new name.
+    /// Those of a run stay with its snapshot, where the node keeps the old one.
+    pub fn rename_node_conversations(&self, workflow: &Path, old: &str, new: &str) -> Result<()> {
+        // Compare resolved paths: a folder can be spelled in more than one way.
+        let folder = workflow.canonicalize()?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        for table in ["conversations", "messages"] {
+            let rows = format!("FROM {table} WHERE scope='node' AND run_id IS NULL AND node_id=?");
+            let stored = self.query(&format!("SELECT DISTINCT workflow {rows}"), [old], |r| {
+                r.get::<_, String>(0)
+            })?;
+            for path in stored {
+                if Path::new(&path).canonicalize().is_ok_and(|p| p == folder) {
+                    self.db.execute(
+                        &format!(
+                            "UPDATE {table} SET node_id=?1
+                             WHERE scope='node' AND run_id IS NULL AND node_id=?2 AND workflow=?3"
+                        ),
+                        params![new, old, path],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Names an untitled conversation after its first message. One about a

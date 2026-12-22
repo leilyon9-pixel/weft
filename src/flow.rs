@@ -30,6 +30,7 @@ mod code;
 mod conversation;
 pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
 mod definition;
+pub mod layout;
 mod prompt;
 mod role;
 mod store;
@@ -42,7 +43,7 @@ use definition::{CHANGES, COMMENT, CONSTRAINTS, LOG, REQUIREMENT, fill, split_re
 use store::{Finish, NewStep, Store};
 
 pub use definition::{
-    Agent, Edge, Give, Kind, Node, NodeEdit, OnFail, Workflow, WorkflowEntry, WorkflowView,
+    Agent, Edge, Give, Issue, Kind, Node, NodeEdit, OnFail, Workflow, WorkflowEntry, WorkflowView,
     discover,
 };
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};

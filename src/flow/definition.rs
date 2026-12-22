@@ -1,3 +1,4 @@
+use super::layout::Layout;
 use crate::{effort, files};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -213,6 +214,9 @@ pub struct WorkflowView {
     pub bodies: BTreeMap<String, String>,
     #[serde(default)]
     pub edges: Vec<Edge>,
+    /// Filled by `flow view` only, and ignored when the view is saved.
+    #[serde(default, skip_serializing_if = "Layout::is_empty")]
+    pub layout: Layout,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -232,9 +236,29 @@ impl WorkflowView {
     }
 }
 
+/// Something that keeps a definition from being saved.
+#[derive(Clone, Debug)]
+pub struct Issue {
+    /// The node it is about, if it is about one.
+    pub node: Option<String>,
+    pub message: String,
+    /// The graph itself would be broken, so an edit causing this is refused.
+    /// Anything else is something not filled in yet.
+    pub structural: bool,
+}
+
+/// Fails with every listed issue at once.
+fn refuse(issues: Vec<Issue>) -> Result<()> {
+    if issues.is_empty() {
+        return Ok(());
+    }
+    let messages: Vec<_> = issues.into_iter().map(|i| i.message).collect();
+    bail!("工作流定义有误：\n- {}", messages.join("\n- "));
+}
+
 // Coordinate local readers with publication across processes, including
 // readers of read-only shared directories. No lock files in the Git project.
-fn definition_lock(write: bool) -> Result<fs::File> {
+pub(super) fn definition_lock(write: bool) -> Result<fs::File> {
     let home = crate::sys::data_dir()?;
     fs::create_dir_all(&home)?;
     let lock = fs::File::options()
@@ -299,6 +323,29 @@ pub struct NodeEdit {
     pub pass: Option<BTreeMap<String, String>>,
     pub commands: Option<Vec<String>>,
     pub run: Option<Vec<String>>,
+    /// Drops the node's own agent so it follows the workflow's again.
+    pub default_agent: bool,
+    pub reads: Option<Vec<String>>,
+    pub files: Option<Vec<String>>,
+    /// `Some(None)` removes the limit.
+    pub timeout_minutes: Option<Option<u64>>,
+    pub bind: Option<BTreeMap<String, String>>,
+    pub knowledge: Option<BTreeMap<String, String>>,
+}
+
+/// Keeps a list in step with the slots that feed it: entries no slot names any
+/// more leave, new ones join.
+fn follow_slots(
+    list: &mut Vec<String>,
+    old: &BTreeMap<String, String>,
+    new: &BTreeMap<String, String>,
+) {
+    list.retain(|item| !old.values().any(|v| v == item) || new.values().any(|v| v == item));
+    for item in new.values() {
+        if !list.contains(item) {
+            list.push(item.clone());
+        }
+    }
 }
 
 impl Workflow {
@@ -373,25 +420,38 @@ impl Workflow {
         Ok(node.outputs().into_iter().map(str::to_owned).collect())
     }
 
-    /// Adds a brand new inline node to the workflow and validates the graph.
-    pub fn add_node(&mut self, node: Node, body: String) -> Result<()> {
+    /// `id` can name a node: well formed and not taken by one other than `except`.
+    fn ensure_free_id(&self, id: &str, except: Option<&str>) -> Result<()> {
         ensure!(
-            valid_id(&node.id) && node.id != "run",
+            valid_id(id) && id != "run",
             "节点 ID 只能用字母、数字、- 和 _，且不能叫 run"
         );
         ensure!(
             !self
                 .nodes
                 .iter()
-                .any(|n| n.id.eq_ignore_ascii_case(&node.id)),
-            "节点 {} 已存在",
-            node.id
+                .any(|n| Some(n.id.as_str()) != except && n.id.eq_ignore_ascii_case(id)),
+            "节点 {id} 已存在"
         );
+        Ok(())
+    }
+
+    fn node_mut(&mut self, id: &str) -> Result<&mut Node> {
+        self.nodes
+            .iter_mut()
+            .find(|n| n.id == id)
+            .with_context(|| format!("找不到节点 {id}"))
+    }
+
+    /// Adds a brand new inline node. What it still needs filling in is left to
+    /// `issues` and to saving.
+    pub fn add_node(&mut self, node: Node, body: String) -> Result<()> {
+        self.ensure_free_id(&node.id, None)?;
         ensure!(!body.trim().is_empty(), "节点提示词正文不能为空");
         let id = node.id.clone();
         self.nodes.push(node);
         self.bodies.insert(id, body);
-        self.validate()
+        self.ensure_sound()
     }
 
     /// Instantiates a shared role (`<id>@<ver>`) as a new node in this workflow.
@@ -406,39 +466,14 @@ impl Workflow {
         knowledge: BTreeMap<String, String>,
         model: Option<&str>,
     ) -> Result<()> {
-        ensure!(
-            valid_id(id) && id != "run",
-            "节点 ID 只能用字母、数字、- 和 _，且不能叫 run"
-        );
-        ensure!(
-            !self.nodes.iter().any(|n| n.id.eq_ignore_ascii_case(id)),
-            "节点 {id} 已存在"
-        );
+        self.ensure_free_id(id, None)?;
         let (role_id, version) = super::role::parse_ref(role_spec)?;
         let role = super::role::Role::load_version(&project.join("roles"), role_id, version)?;
-        for (slot, def) in &role.inputs {
-            if def.required {
-                ensure!(
-                    bind.contains_key(slot),
-                    "角色 {role_spec} 缺少必填输入槽位绑定：{slot}（{}）",
-                    def.about
-                );
-            }
-        }
         for slot in bind.keys() {
             ensure!(
                 role.inputs.contains_key(slot),
                 "角色 {role_spec} 未声明输入槽位：{slot}"
             );
-        }
-        for (slot, def) in &role.knowledge {
-            if def.required {
-                ensure!(
-                    knowledge.contains_key(slot),
-                    "角色 {role_spec} 缺少必填知识槽位绑定：{slot}（{}）",
-                    def.about
-                );
-            }
         }
         for slot in knowledge.keys() {
             ensure!(
@@ -503,7 +538,7 @@ impl Workflow {
         };
         self.nodes.push(node);
         self.bodies.insert(id.to_owned(), role.body);
-        self.validate()
+        self.ensure_sound()
     }
 
     /// Removes a node and cleans up dangling references in remaining nodes.
@@ -546,8 +581,102 @@ impl Workflow {
                 affected.push(node.id.clone());
             }
         }
-        self.validate()?;
+        self.ensure_sound()?;
         Ok(affected)
+    }
+
+    /// Rewrites every output reference `map` gives a new name: reads, bindings,
+    /// feedback and command placeholders.
+    fn rewrite_refs(&mut self, map: impl Fn(&str) -> Option<String>) -> Result<()> {
+        let apply = |name: &mut String| {
+            if let Some(new) = map(name) {
+                *name = new;
+            }
+        };
+        for node in &mut self.nodes {
+            node.reads.iter_mut().for_each(apply);
+            node.bind.values_mut().for_each(apply);
+            if let Some(back) = &mut node.on_fail {
+                back.send.iter_mut().for_each(apply);
+            }
+        }
+        for arg in self.commands.values_mut().flatten() {
+            *arg = fill(arg, |name| {
+                Ok(format!("{{{}}}", map(name).as_deref().unwrap_or(name)))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Gives a node a new ID and follows it through every reference. Body text
+    /// is left as written.
+    pub fn rename_node(&mut self, old: &str, new: &str) -> Result<()> {
+        self.node(old)?;
+        self.ensure_free_id(new, Some(old))?;
+        for node in &mut self.nodes {
+            if node.id == old {
+                node.id = new.into();
+            }
+            if let Some(back) = &mut node.on_fail
+                && back.goto == old
+            {
+                back.goto = new.into();
+            }
+        }
+        if let Some(body) = self.bodies.remove(old) {
+            self.bodies.insert(new.into(), body);
+        }
+        self.rewrite_refs(|name| {
+            split_ref(name)
+                .filter(|(node, _)| *node == old)
+                .map(|(_, output)| format!("{new}.{output}"))
+        })?;
+        self.ensure_sound()
+    }
+
+    /// Renames a declared output and everything that refers to it.
+    pub fn rename_output(&mut self, id: &str, old: &str, new: &str) -> Result<()> {
+        let node = self.node_mut(id)?;
+        ensure!(node.role.is_none(), "节点 {id} 的产出来自共享角色，不能改名");
+        ensure!(node.gives.contains_key(old), "节点 {id} 没有产出 {old}");
+        if old == new {
+            return Ok(());
+        }
+        ensure!(valid_id(new) && new != CHANGES, "产出不能叫 {new}");
+        ensure!(!node.outputs().contains(&new), "节点 {id} 已有产出 {new}");
+        if let Some(give) = node.gives.remove(old) {
+            node.gives.insert(new.into(), give);
+        }
+        if let Some(value) = node.pass.remove(old) {
+            node.pass.insert(new.into(), value);
+        }
+        let (from, to) = (format!("{id}.{old}"), format!("{id}.{new}"));
+        self.rewrite_refs(|name| (name == from).then(|| to.clone()))?;
+        self.ensure_sound()
+    }
+
+    /// Adds a copy of a node, reading what the original reads. A copy that
+    /// returns to itself returns to the copy.
+    pub fn copy_node(&mut self, id: &str, new: &str) -> Result<()> {
+        let mut node = self.node(id)?.clone();
+        self.ensure_free_id(new, None)?;
+        let body = self.instructions(&node)?;
+        node.id = new.into();
+        if let Some(back) = &mut node.on_fail {
+            if back.goto == id {
+                back.goto = new.into();
+            }
+            for name in &mut back.send {
+                if let Some((from, output)) = split_ref(name)
+                    && from == id
+                {
+                    *name = format!("{new}.{output}");
+                }
+            }
+        }
+        self.nodes.push(node);
+        self.bodies.insert(new.into(), body);
+        self.ensure_sound()
     }
 
     /// Detaches a shared role reference so the node becomes an inline node whose
@@ -562,11 +691,14 @@ impl Workflow {
         node.role = None;
         node.bind.clear();
         node.knowledge.clear();
-        self.validate()
+        self.ensure_sound()
     }
 
     /// Freely edits node metadata, prompt body, model, permissions and outputs.
     pub fn edit_node_full(&mut self, id: &str, edit: NodeEdit) -> Result<()> {
+        if edit.default_agent {
+            self.node_mut(id)?.agent = None;
+        }
         if edit.model.is_some() || edit.effort.is_some() {
             self.edit_node(id, None, edit.model.as_deref(), edit.effort.as_deref())?;
         }
@@ -597,7 +729,24 @@ impl Workflow {
         if let Some(run) = edit.run {
             node.run = run;
         }
-        self.validate()
+        if let Some(reads) = edit.reads {
+            node.reads = reads;
+        }
+        if let Some(files) = edit.files {
+            node.files = files;
+        }
+        if let Some(timeout) = edit.timeout_minutes {
+            node.timeout_minutes = timeout;
+        }
+        if let Some(bind) = edit.bind {
+            let old = std::mem::replace(&mut node.bind, bind);
+            follow_slots(&mut node.reads, &old, &node.bind);
+        }
+        if let Some(knowledge) = edit.knowledge {
+            let old = std::mem::replace(&mut node.knowledge, knowledge);
+            follow_slots(&mut node.files, &old, &node.knowledge);
+        }
+        self.ensure_sound()
     }
 
     /// Connects an upstream output (`run.requirement` or `<node>.<out>`) to `to_node`.
@@ -629,7 +778,7 @@ impl Workflow {
         if !node.reads.iter().any(|r| r == from_output) {
             node.reads.push(from_output.to_owned());
         }
-        self.validate()
+        self.ensure_sound()
     }
 
     /// Disconnects either a specific `<from_node>.<item>` or all edges from `from_node` to `to_node`.
@@ -657,7 +806,7 @@ impl Workflow {
             node.reads.len() < before,
             "节点 {to_node} 没有读取来自 {from_node} 的对应产出"
         );
-        self.validate()
+        self.ensure_sound()
     }
 
     /// Sets, replaces, or clears the dashed `on_fail` return edge on `from_node`.
@@ -668,7 +817,7 @@ impl Workflow {
             .find(|n| n.id == from_node)
             .with_context(|| format!("找不到节点 {from_node}"))?;
         node.on_fail = on_fail;
-        self.validate()
+        self.ensure_sound()
     }
 
     /// Edit the source only. A new model keeps the saved effort, which
@@ -876,11 +1025,12 @@ impl Workflow {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        let problems = self.problems();
-        if !problems.is_empty() {
-            bail!("工作流定义有误：\n- {}", problems.join("\n- "));
+        let (mut found, cycle) = self.problems();
+        // A missing read breaks the order too, so a cycle is named on its own.
+        if found.is_empty() {
+            found.extend(cycle);
         }
-        Ok(())
+        refuse(found)
     }
 
     pub fn view(&self) -> WorkflowView {
@@ -918,6 +1068,7 @@ impl Workflow {
             workflow,
             bodies,
             edges,
+            layout: Layout::new(),
         }
     }
 
@@ -944,62 +1095,83 @@ impl Workflow {
         self.publish(dir, original, false)
     }
 
-    fn validate_role_bindings(&self, dir: &Path) -> Result<()> {
-        let Some(roles_dir) = super::role::find_roles_dir(dir) else {
-            return Ok(());
+    /// Everything that keeps this definition from being saved to `dir`.
+    pub fn issues(&self, dir: &Path) -> Vec<Issue> {
+        let (mut found, cycle) = self.problems();
+        found.extend(cycle);
+        found.extend(self.role_issues(dir));
+        found
+    }
+
+    /// Slots of shared roles left unfilled or unknown, for the roles found from
+    /// `from`.
+    pub fn role_issues(&self, from: &Path) -> Vec<Issue> {
+        let Some(roles_dir) = super::role::find_roles_dir(from) else {
+            return Vec::new();
         };
+        let mut found = Vec::new();
         for node in &self.nodes {
             let Some(spec) = &node.role else {
                 continue;
             };
-            let (role_id, version) = super::role::parse_ref(spec)?;
-            let role = super::role::Role::load_version(&roles_dir, role_id, version)?;
+            let mut report = |message: String| {
+                found.push(Issue {
+                    node: Some(node.id.clone()),
+                    message,
+                    structural: false,
+                });
+            };
+            let role = match super::role::parse_ref(spec).and_then(|(id, version)| {
+                super::role::Role::load_version(&roles_dir, id, version)
+            }) {
+                Ok(role) => role,
+                Err(e) => {
+                    report(format!("{e:#}"));
+                    continue;
+                }
+            };
             for (slot, def) in &role.inputs {
-                if def.required {
-                    ensure!(
-                        node.bind.contains_key(slot),
-                        "节点 {} 引用角色 {} 缺少必填输入绑定：{slot}（{}）",
-                        node.id,
-                        spec,
-                        def.about
-                    );
+                if def.required && !node.bind.contains_key(slot) {
+                    report(format!(
+                        "节点 {} 引用角色 {spec} 缺少必填输入绑定：{slot}（{}）",
+                        node.id, def.about
+                    ));
                 }
             }
             for slot in node.bind.keys() {
-                ensure!(
-                    role.inputs.contains_key(slot),
-                    "节点 {} 绑定了角色 {} 未声明的输入槽位：{slot}",
-                    node.id,
-                    spec
-                );
+                if !role.inputs.contains_key(slot) {
+                    report(format!(
+                        "节点 {} 绑定了角色 {spec} 未声明的输入槽位：{slot}",
+                        node.id
+                    ));
+                }
             }
             for (slot, def) in &role.knowledge {
-                if def.required {
-                    ensure!(
-                        node.knowledge.contains_key(slot),
-                        "节点 {} 引用角色 {} 缺少必填知识绑定：{slot}（{}）",
-                        node.id,
-                        spec,
-                        def.about
-                    );
+                if def.required && !node.knowledge.contains_key(slot) {
+                    report(format!(
+                        "节点 {} 引用角色 {spec} 缺少必填知识绑定：{slot}（{}）",
+                        node.id, def.about
+                    ));
                 }
             }
             for slot in node.knowledge.keys() {
-                ensure!(
-                    role.knowledge.contains_key(slot),
-                    "节点 {} 绑定了角色 {} 未声明的知识槽位：{slot}",
-                    node.id,
-                    spec
-                );
+                if !role.knowledge.contains_key(slot) {
+                    report(format!(
+                        "节点 {} 绑定了角色 {spec} 未声明的知识槽位：{slot}",
+                        node.id
+                    ));
+                }
             }
         }
-        Ok(())
+        found
     }
 
     fn publish(&self, dir: &Path, original: Option<&Workflow>, create: bool) -> Result<()> {
         self.validate()?;
         let dir = std::path::absolute(dir)?;
-        self.validate_role_bindings(&dir)?;
+        if let Some(issue) = self.role_issues(&dir).first() {
+            bail!("{}", issue.message);
+        }
         let parent = dir.parent().context("缺少工作流父目录")?;
         fs::create_dir_all(parent)?;
         let stage = tempfile::tempdir_in(parent)?;
@@ -1084,6 +1256,19 @@ impl Workflow {
             fs::rename(&previous, &originals)?;
             return Err(error);
         }
+        // Only the body files of nodes this save removed or renamed: anything
+        // else in the folder is the user's. The new manifest is already in
+        // place and names none of them, so one left behind does no harm.
+        for node in original.iter().flat_map(|w| &w.nodes) {
+            if !self
+                .nodes
+                .iter()
+                .any(|n| n.id.eq_ignore_ascii_case(&node.id))
+                && let Ok(file) = files::target(&dir, &format!("nodes/{}.md", node.id))
+            {
+                let _ = fs::remove_file(file);
+            }
+        }
         Ok(())
     }
 
@@ -1153,15 +1338,16 @@ impl Workflow {
     }
 
     /// Execution order: every node after the ones it reads from, otherwise in
-    /// the order written. Nodes on a cycle are left out.
+    /// the order written. Nodes on a cycle are left out; a read of a node that
+    /// is not there does not count as one.
     pub fn order(&self) -> Vec<&Node> {
         let mut order: Vec<&Node> = Vec::new();
         while let Some(next) = self.nodes.iter().find(|n| {
             !order.iter().any(|done| done.id == n.id)
-                && self
-                    .sources(n)
-                    .iter()
-                    .all(|id| order.iter().any(|done| done.id == *id))
+                && self.sources(n).iter().all(|id| {
+                    order.iter().any(|done| done.id == *id)
+                        || !self.nodes.iter().any(|other| other.id == *id)
+                })
         }) {
             order.push(next);
         }
@@ -1177,60 +1363,88 @@ impl Workflow {
             })
     }
 
-    fn problems(&self) -> Vec<String> {
+    /// Fails if the graph itself is broken, whatever is still to be filled in.
+    fn ensure_sound(&self) -> Result<()> {
+        let (mut found, cycle) = self.problems();
+        found.extend(cycle);
+        found.retain(|issue| issue.structural);
+        refuse(found)
+    }
+
+    /// The problems of the definition alone, and apart from them the dependency
+    /// cycle if it has one.
+    fn problems(&self) -> (Vec<Issue>, Option<Issue>) {
+        let issue = |node: Option<&Node>, structural, message| Issue {
+            node: node.map(|n| n.id.clone()),
+            message,
+            structural,
+        };
         let mut found = Vec::new();
         if self.format != 1 {
-            found.push(format!("不支持格式版本 {}", self.format));
+            let message = format!("不支持格式版本 {}", self.format);
+            found.push(issue(None, false, message));
         }
         if self.name.trim().is_empty() {
-            found.push("工作流名称不能为空".into());
+            found.push(issue(None, false, "工作流名称不能为空".into()));
         }
         if self.nodes.is_empty() {
-            found.push("没有节点".into());
+            found.push(issue(None, true, "没有节点".into()));
         }
         for (name, argv) in &self.commands {
             if argv.is_empty() {
-                found.push(format!("命令 {name} 为空"));
+                found.push(issue(None, false, format!("命令 {name} 为空")));
             }
         }
         for (name, value) in &self.env {
             if placeholders(value).any(|p| p != CACHE) {
-                found.push(format!("环境变量 {name} 只能引用 {{cache}}"));
+                let message = format!("环境变量 {name} 只能引用 {{cache}}");
+                found.push(issue(None, false, message));
             }
         }
         for r in &self.requires {
             if r.run.is_empty() {
-                found.push(format!("前置条件“{}”没有检查命令", r.name));
+                let message = format!("前置条件“{}”没有检查命令", r.name);
+                found.push(issue(None, false, message));
             }
         }
         let mut seen = BTreeSet::new();
         for node in &self.nodes {
             if !seen.insert(node.id.to_ascii_lowercase()) {
-                found.push(format!("节点 {} 重复", node.id));
+                let message = format!("节点 {} 重复", node.id);
+                found.push(issue(Some(node), true, message));
             }
-            self.node_problems(node, |text| {
-                found.push(format!("节点 {}：{text}", node.id));
-            });
-        }
-        // Unresolved reads are reported above and would also break the order.
-        if found.is_empty() {
-            let order = self.order();
-            let looped: Vec<_> = self
-                .nodes
-                .iter()
-                .filter(|n| !order.iter().any(|o| o.id == n.id))
-                .map(|n| n.id.as_str())
-                .collect();
-            if !looped.is_empty() {
-                found.push(format!("这些节点互相依赖：{}", looped.join("、")));
+            let (mut broken, mut missing) = (Vec::new(), Vec::new());
+            self.node_problems(node, |text| broken.push(text), |text| missing.push(text));
+            for (structural, texts) in [(true, broken), (false, missing)] {
+                for text in texts {
+                    let message = format!("节点 {}：{text}", node.id);
+                    found.push(issue(Some(node), structural, message));
+                }
             }
         }
-        found
+        let order = self.order();
+        let looped: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|n| !order.iter().any(|o| o.id == n.id))
+            .map(|n| n.id.as_str())
+            .collect();
+        let cycle = (!looped.is_empty()).then(|| {
+            let message = format!("这些节点互相依赖：{}", looped.join("、"));
+            issue(None, true, message)
+        });
+        (found, cycle)
     }
 
-    fn node_problems(&self, node: &Node, mut report: impl FnMut(String)) {
+    /// `broken` takes what is wrong with the graph, `report` what is missing.
+    fn node_problems(
+        &self,
+        node: &Node,
+        mut broken: impl FnMut(String),
+        mut report: impl FnMut(String),
+    ) {
         if !valid_id(&node.id) || node.id == "run" {
-            report("名字只能用字母、数字、- 和 _，且不能叫 run".into());
+            broken("名字只能用字母、数字、- 和 _，且不能叫 run".into());
         }
         if let Err(e) = self.instructions(node) {
             report(format!("{e:#}"));
@@ -1326,7 +1540,7 @@ impl Workflow {
         if let Some(back) = &node.on_fail {
             let upstream = self.upstream(node);
             if !upstream.contains(back.goto.as_str()) {
-                report(format!(
+                broken(format!(
                     "不通过时只能回到它自己或上游节点，不能回到 {}",
                     back.goto
                 ));
@@ -1335,10 +1549,11 @@ impl Workflow {
                 report("回边次数至少为 1".into());
             }
             for name in &back.send {
-                if !self.resolves(name)
-                    || split_ref(name).is_some_and(|(id, _)| id != "run" && !upstream.contains(id))
-                {
-                    report(format!("反馈 {name} 不是它自己或上游的产出"));
+                let message = || format!("反馈 {name} 不是它自己或上游的产出");
+                if split_ref(name).is_some_and(|(id, _)| id != "run" && !upstream.contains(id)) {
+                    broken(message());
+                } else if !self.resolves(name) {
+                    report(message());
                 }
             }
         }
