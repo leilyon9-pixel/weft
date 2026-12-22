@@ -3,37 +3,47 @@ use egui::{FontId, Sense, Ui, pos2};
 
 use super::background::Action;
 use anyhow::Context;
-use weft::flow::{Kind, NodeEdit, OnFail, RunStatus, StepStatus, Wait, Workflow};
+use weft::{
+    effort,
+    flow::{Kind, NodeEdit, OnFail, RunStatus, StepStatus, Wait, Workflow},
+};
 
 /// Unsaved edits stay with the source node while browsing other nodes or runs.
 pub(super) struct Draft {
     original_title: String,
     original_body: String,
     original_model: String,
+    original_effort: String,
     original_writes: bool,
     title: String,
     body: String,
     model: String,
+    effort: String,
     writes: bool,
 }
 
 impl Draft {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_trial(
         title: String,
         original_body: String,
         body: String,
         original_model: String,
         model: String,
+        original_effort: String,
+        effort: String,
         writes: bool,
     ) -> Self {
         Self {
             original_title: title.clone(),
             original_body,
             original_model,
+            original_effort,
             original_writes: writes,
             title,
             body,
             model,
+            effort,
             writes,
         }
     }
@@ -421,6 +431,8 @@ impl App {
         let key = (path.clone(), id.clone());
         let agent = (node.kind == Kind::Agent).then(|| view.workflow.agent(node).unwrap());
         let model = agent.map_or("", |a| a.model.as_str());
+        let level = agent.map_or("", |a| a.effort.as_str());
+        let executor = agent.map_or("auto", |a| a.executor.as_str());
         let body = &view.bodies[&id];
         let node_title = node.title.clone();
         let node_writes = node.writes;
@@ -466,7 +478,10 @@ impl App {
             }
         }
         if let Some(agent) = agent {
-            ui.weak(format!("思考强度 · {}", agent.effort));
+            ui.weak(format!("推理强度 · {}", effort::label(&agent.effort)));
+            if !effort::levels(&agent.executor, &agent.model).contains(&agent.effort.as_str()) {
+                ui.colored_label(t.fail, "此模型不支持该强度，运行前需改选");
+            }
             ui.horizontal_wrapped(|ui| {
                 if button(ui, "预览发送上下文", ButtonKind::Ghost).clicked() {
                     preview = true;
@@ -542,6 +557,8 @@ impl App {
                 body: body.clone(),
                 original_model: model.into(),
                 model: model.into(),
+                original_effort: level.into(),
+                effort: level.into(),
                 original_writes: node_writes,
                 writes: node_writes,
             });
@@ -549,7 +566,8 @@ impl App {
             ui.text_edit_singleline(&mut draft.title);
             if agent.is_some() {
                 ui.label(title(t, "订阅模型", 12.));
-                self.model_lists.editor(ui, &mut draft.model);
+                self.model_lists
+                    .editor(ui, executor, &mut draft.model, &mut draft.effort);
                 if node_role.is_none() {
                     ui.checkbox(&mut draft.writes, "允许修改产品代码（writes）");
                 }
@@ -570,10 +588,12 @@ impl App {
             let conflict = draft.original_title != node_title
                 || draft.original_body != *body
                 || draft.original_model != model
+                || draft.original_effort != level
                 || draft.original_writes != node_writes;
             let changed = draft.title != node_title
                 || draft.body != *body
                 || draft.model != model
+                || draft.effort != level
                 || draft.writes != node_writes;
             ui.horizontal_wrapped(|ui| {
                 save = ui
@@ -818,6 +838,9 @@ impl App {
                     let body_update =
                         (node_role.is_none() && draft.body != *body).then(|| draft.body.clone());
                     let model_update = (draft.model != model).then(|| draft.model.clone());
+                    let effort_update = agent
+                        .filter(|a| draft.effort != a.effort)
+                        .map(|_| draft.effort.clone());
                     let title_update = (draft.title != node_title).then(|| draft.title.clone());
                     let writes_update =
                         (node_role.is_none() && draft.writes != node_writes).then_some(draft.writes);
@@ -827,6 +850,7 @@ impl App {
                             title: title_update,
                             body: body_update,
                             model: model_update,
+                            effort: effort_update,
                             writes: writes_update,
                             ..Default::default()
                         },

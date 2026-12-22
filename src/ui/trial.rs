@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+use weft::effort;
 use weft::flow::{
     Case,
     background::{Action, Job},
@@ -31,6 +32,7 @@ pub(super) struct TrialPanel {
     pub loaded: Option<(Case, String)>,
     pub body_draft: String,
     pub model_draft: String,
+    pub effort_draft: String,
     pub running: Option<(Job, Option<tempfile::NamedTempFile>)>,
     pub report: Option<Value>,
     pub error: Option<String>,
@@ -45,6 +47,7 @@ impl Default for TrialPanel {
             loaded: None,
             body_draft: String::new(),
             model_draft: String::new(),
+            effort_draft: String::new(),
             running: None,
             report: None,
             error: None,
@@ -144,6 +147,7 @@ impl App {
             Ok((case, body)) => {
                 self.trial.body_draft = body.clone();
                 self.trial.model_draft = case.agent.model.clone();
+                self.trial.effort_draft = case.agent.effort.clone();
                 self.trial.loaded = Some((case, body));
             }
             Err(err) => {
@@ -195,7 +199,7 @@ impl App {
         let mut cancel_trial = false;
         let mut reset_draft = false;
         let mut apply_to_role: Option<(String, String)> = None;
-        let mut apply_to_node: Option<(String, String, String)> = None;
+        let mut apply_to_node: Option<(String, String, String, String)> = None;
 
         egui::Window::new("单节点固定快照试跑对比台")
             .open(&mut open)
@@ -263,6 +267,13 @@ impl App {
 
                 let body_changed = self.trial.body_draft != original_body;
                 let model_changed = self.trial.model_draft != case.agent.model;
+                let effort_changed = self.trial.effort_draft != case.agent.effort;
+                // The same choice of client as the trial itself makes.
+                let executor = if model_changed && !self.trial.model_draft.starts_with("local/") {
+                    "auto"
+                } else {
+                    case.agent.executor.as_str()
+                };
                 let busy = self.trial.running.is_some();
 
                 ui.columns(2, |cols| {
@@ -282,16 +293,28 @@ impl App {
 
                     cols[1].label(title(t, "对比变量 ②：订阅模型（可跨模型横向对比）", 12.));
                     cols[1].add_enabled_ui(!busy, |ui| {
-                        self.model_lists.editor(ui, &mut self.trial.model_draft);
+                        self.model_lists.editor(
+                            ui,
+                            executor,
+                            &mut self.trial.model_draft,
+                            &mut self.trial.effort_draft,
+                        );
                     });
                     cols[1].add_space(6.);
-                    cols[1].weak(format!("原运行模型：{}", case.agent.model));
+                    cols[1].weak(format!(
+                        "原运行模型：{} · 强度 {}",
+                        case.agent.model,
+                        effort::label(&case.agent.effort)
+                    ));
                     let mut changed_tags = Vec::new();
                     if body_changed {
                         changed_tags.push("已改提示词");
                     }
                     if model_changed {
                         changed_tags.push("已换模型");
+                    }
+                    if effort_changed {
+                        changed_tags.push("已改强度");
                     }
                     if changed_tags.is_empty() {
                         cols[1].weak("当前变量：与基准一致（可先复现基线）");
@@ -310,7 +333,7 @@ impl App {
                             if button(ui, "开始单节点试跑", ButtonKind::Primary).clicked() {
                                 start_trial = true;
                             }
-                            if (body_changed || model_changed)
+                            if (body_changed || model_changed || effort_changed)
                                 && button(ui, "恢复基准变量", ButtonKind::Ghost).clicked()
                             {
                                 reset_draft = true;
@@ -350,13 +373,14 @@ impl App {
                             {
                                 apply_to_role =
                                     Some((role_id.to_owned(), self.trial.body_draft.clone()));
-                            } else if (body_changed || model_changed)
+                            } else if (body_changed || model_changed || effort_changed)
                                 && button(ui, "带入当前工作流草稿", ButtonKind::Secondary).clicked()
                             {
                                 apply_to_node = Some((
                                     case.node.id.clone(),
                                     self.trial.body_draft.clone(),
                                     self.trial.model_draft.clone(),
+                                    self.trial.effort_draft.clone(),
                                 ));
                             }
                         });
@@ -388,6 +412,7 @@ impl App {
         {
             self.trial.body_draft = orig.clone();
             self.trial.model_draft = case.agent.model.clone();
+            self.trial.effort_draft = case.agent.effort.clone();
         }
         if cancel_trial
             && let Some((mut job, _temp)) = self.trial.running.take()
@@ -416,12 +441,15 @@ impl App {
                 };
                 let model = (self.trial.model_draft != case.agent.model)
                     .then(|| self.trial.model_draft.clone());
+                let effort = (self.trial.effort_draft != case.agent.effort)
+                    .then(|| self.trial.effort_draft.clone());
                 let job = Job::launch(
                     project,
                     Action::TryCase {
                         case_dir,
                         body_file,
                         model,
+                        effort,
                     },
                 )?;
                 self.trial.report = None;
@@ -442,7 +470,7 @@ impl App {
                 self.trial.open = false;
                 self.status = format!("已将试跑正文带入共享节点 {role_id}，可检查后发布新版本");
             }
-        } else if let Some((node_id, new_body, new_model)) = apply_to_node
+        } else if let Some((node_id, new_body, new_model, new_effort)) = apply_to_node
             && let Some(dir) = self.work.dir.clone()
         {
             let r = self
@@ -455,10 +483,10 @@ impl App {
                     && let Ok(node) = view.workflow.node(&node_id)
                 {
                     let orig_body = view.bodies.get(&node_id).cloned().unwrap_or_default();
-                    let orig_model = view
+                    let (orig_model, orig_effort) = view
                         .workflow
                         .agent(node)
-                        .map(|a| a.model.clone())
+                        .map(|a| (a.model.clone(), a.effort.clone()))
                         .unwrap_or_default();
                     self.work.edits.insert(
                         (dir, node_id.clone()),
@@ -468,6 +496,8 @@ impl App {
                             new_body,
                             orig_model,
                             new_model,
+                            orig_effort,
+                            new_effort,
                             node.writes,
                         ),
                     );

@@ -2,7 +2,10 @@ use super::*;
 use anyhow::{Context, ensure};
 use background::{Action, Job};
 use egui::Ui;
-use weft::flow::{self, Apply, Conversation, SavedMessage, Speaker};
+use weft::{
+    effort,
+    flow::{self, Apply, Conversation, SavedMessage, Speaker},
+};
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -12,6 +15,7 @@ pub(super) struct Panel {
     composer: Option<composer::Composer>,
     drafts: Vec<(Conversation, String)>,
     model: String,
+    effort: String,
     pending: Option<(Job, Conversation, String)>,
     preview: Option<i64>,
     confirm: Option<i64>,
@@ -42,7 +46,7 @@ impl Panel {
         Ok(())
     }
 
-    fn select(&mut self, scope: Conversation, default_model: String) {
+    fn select(&mut self, scope: Conversation, default_model: String, default_effort: String) {
         if self.scope.as_ref() == Some(&scope) {
             return;
         }
@@ -61,6 +65,7 @@ impl Panel {
         self.confirm = None;
         self.messages.clear();
         self.model = default_model;
+        self.effort = default_effort;
     }
 }
 
@@ -85,12 +90,14 @@ impl App {
     fn sync_chat(&mut self) -> Result<()> {
         let project = self.project.clone().context("请先选择工程")?;
         let mut model = "anthropic/claude-opus-5-5".to_owned();
+        let mut level = "medium".to_owned();
         let scope = if let (Some(dir), Some(id)) = (&self.work.dir, self.canvas.selected_id()) {
             if let Some(view) = &self.work.view
                 && let Ok(node) = view.workflow.node(id)
                 && let Ok(agent) = view.workflow.agent(node)
             {
                 model = agent.model.clone();
+                level = agent.effort.clone();
             }
             Conversation::Node {
                 project,
@@ -101,7 +108,7 @@ impl App {
         } else {
             Conversation::Architect { project }
         };
-        self.chat.select(scope.clone(), model);
+        self.chat.select(scope.clone(), model, level);
         let db = self.db.as_ref().context("运行库不可用")?;
         let version = self.work.version.unwrap_or_default();
         if self.chat.version != Some(version) {
@@ -226,12 +233,20 @@ impl App {
                 let dock = ui.push_id(("chat_editor", &scope_id), |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().combo_width = ui.available_width();
-                    self.model_lists.editor(ui, &mut self.chat.model);
+                    self.model_lists.editor(
+                        ui,
+                        "auto",
+                        &mut self.chat.model,
+                        &mut self.chat.effort,
+                    );
+                    let ready = !self.chat.model.ends_with('/')
+                        && effort::levels("auto", &self.chat.model)
+                            .contains(&self.chat.effort.as_str());
                     egui::ScrollArea::vertical()
                         .id_salt("chat_editor")
                         .max_height(136.)
                         .show(ui, |ui| {
-                            send = editor.chat(ui, !idle || self.chat.model.ends_with('/'));
+                            send = editor.chat(ui, !idle || !ready);
                         });
                 });
                 let height = dock.response.rect.height();
@@ -266,6 +281,7 @@ impl App {
             Action::Chat {
                 scope: scope.clone(),
                 model: self.chat.model.clone(),
+                effort: self.chat.effort.clone(),
                 text: text.clone(),
             },
         )?;

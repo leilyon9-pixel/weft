@@ -8,7 +8,7 @@ use super::{
 use crate::{
     runner::{Limit, Pipe, inherited_login_dirs, packaged_with_env, pi_turn},
     runtime::{
-        self,
+        self, effort,
         executor::{self, ExecutorKind},
         tools,
     },
@@ -38,6 +38,9 @@ pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
         if let Ok((ExecutorKind::Agy, _)) = executor::resolve(&agent.executor, &agent.model)
             && let Err(error) = agy_scope(node.writes, !node.commands.is_empty())
         {
+            problems.push(format!("节点 {}：{error}", node.id));
+        }
+        if let Err(error) = effort::check(&agent.executor, &agent.model, &agent.effort) {
             problems.push(format!("节点 {}：{error}", node.id));
         }
         if agent.executor == "pi" || provider == "local" {
@@ -144,6 +147,7 @@ impl Report {
 /// Runs the node once. `report` is filled in even when this returns an error,
 /// which means the node was cut short rather than that it did poor work.
 pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)) -> Result<()> {
+    effort::check(job.executor, job.model, job.effort)?;
     let (kind, model_id) = executor::resolve(job.executor, job.model)?;
     if kind == ExecutorKind::Pi {
         return run_pi(job, report, activity);
@@ -491,6 +495,7 @@ pub(super) fn schema(node: &Node) -> Value {
 pub(super) fn chat(
     product: &Path,
     model: &str,
+    effort: &str,
     system: &str,
     prompt: &str,
     proposal: &'static str,
@@ -498,7 +503,7 @@ pub(super) fn chat(
 ) -> Result<(String, Option<Value>)> {
     let (kind, model_id) = executor::resolve("auto", model)?;
     if kind == ExecutorKind::Pi {
-        return chat_pi(product, model, system, prompt, proposal, schema);
+        return chat_pi(product, model, effort, system, prompt, proposal, schema);
     }
     let provider_prefix = model.split('/').next().unwrap_or_default();
     runtime::preflight_for("auto", provider_prefix)?;
@@ -532,7 +537,7 @@ pub(super) fn chat(
     let empty_env = BTreeMap::new();
     let req = executor::Request {
         model: &model_id,
-        effort: "off",
+        effort,
         writes: false,
         commands: &BTreeMap::new(),
         protected: &[],
@@ -579,6 +584,7 @@ pub(super) fn chat(
 fn chat_pi(
     product: &Path,
     model: &str,
+    effort: &str,
     system: &str,
     prompt: &str,
     proposal: &'static str,
@@ -589,7 +595,7 @@ fn chat_pi(
     let job = Job {
         executor: "pi",
         model,
-        effort: "off",
+        effort,
         writes: false,
         schema,
         product,

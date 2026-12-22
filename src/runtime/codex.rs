@@ -233,17 +233,6 @@ fn model_catalog(req: &Request<'_>) -> Result<PathBuf> {
     Ok(file)
 }
 
-fn map_effort(effort: &str) -> &'static str {
-    match effort {
-        "off" | "minimal" => "minimal",
-        "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" | "max" => "xhigh",
-        _ => "medium",
-    }
-}
-
 pub(crate) fn run(
     req: &Request<'_>,
     outcome: &mut Outcome,
@@ -265,10 +254,11 @@ pub(crate) fn run(
         "-c",
         "project_doc_max_bytes=0",
         "-c",
-        &format!("model_reasoning_effort=\"{}\"", map_effort(req.effort)),
-        "-c",
         "web_search=\"disabled\"",
     ]);
+    if req.effort != "off" {
+        cmd.args(["-c", &format!("model_reasoning_effort=\"{}\"", req.effort)]);
+    }
     // No shell: commands run only through node-tools, which also provides the
     // read tools. Connectors, plugins and other built-ins are outside any node's
     // declared scope.

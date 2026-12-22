@@ -14,6 +14,7 @@ pub enum Action {
     Chat {
         scope: super::Conversation,
         model: String,
+        effort: String,
         text: String,
     },
     ApplyRerun(i64),
@@ -31,6 +32,7 @@ pub enum Action {
         case_dir: PathBuf,
         body_file: Option<PathBuf>,
         model: Option<String>,
+        effort: Option<String>,
     },
 }
 
@@ -58,7 +60,12 @@ impl Job {
             Ok(file)
         };
         match action {
-            Action::Chat { scope, model, text } => {
+            Action::Chat {
+                scope,
+                model,
+                effort,
+                text,
+            } => {
                 match scope {
                     super::Conversation::Architect { .. } => {
                         cmd.arg("architect");
@@ -77,6 +84,8 @@ impl Job {
                 }
                 cmd.arg("--model")
                     .arg(model)
+                    .arg("--effort")
+                    .arg(effort)
                     .args(["--message", "-"])
                     .stdin(input(text)?);
             }
@@ -125,6 +134,7 @@ impl Job {
                 case_dir,
                 body_file,
                 model,
+                effort,
             } => {
                 cmd.arg("try").arg("--case").arg(case_dir);
                 if let Some(body) = body_file {
@@ -132,6 +142,9 @@ impl Job {
                 }
                 if let Some(m) = model {
                     cmd.arg("--model").arg(m);
+                }
+                if let Some(level) = effort {
+                    cmd.arg("--effort").arg(level);
                 }
             }
         }

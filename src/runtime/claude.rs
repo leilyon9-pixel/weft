@@ -159,17 +159,6 @@ impl RuntimeAdapter for Claude {
     }
 }
 
-fn map_effort(effort: &str) -> Option<&'static str> {
-    match effort {
-        "low" => Some("low"),
-        "medium" => Some("medium"),
-        "high" => Some("high"),
-        "xhigh" => Some("xhigh"),
-        "max" => Some("max"),
-        _ => None,
-    }
-}
-
 /// An absolute path in Claude Code permission-rule form: `//c/dir/file` on
 /// Windows, `//dir/file` elsewhere. A single leading `/` would be relative.
 fn rule_path(path: &Path) -> String {
@@ -225,8 +214,8 @@ pub(crate) fn run(
         "--json-schema",
         &schema_json,
     ]);
-    if let Some(level) = map_effort(req.effort) {
-        cmd.args(["--effort", level]);
+    if req.effort != "off" {
+        cmd.args(["--effort", req.effort]);
     }
     if req.writes {
         cmd.args([

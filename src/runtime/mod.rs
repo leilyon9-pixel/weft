@@ -3,6 +3,7 @@
 
 mod claude;
 mod codex;
+pub mod effort;
 pub(crate) mod executor;
 mod gemini;
 pub(crate) mod tools;

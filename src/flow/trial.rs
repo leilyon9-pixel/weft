@@ -10,7 +10,7 @@ use super::{
     prompt,
     store::{Input, StepStatus},
 };
-use crate::runner::Limit;
+use crate::{effort, runner::Limit};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,6 +83,7 @@ pub struct TrialOptions {
     pub case_dir: PathBuf,
     pub body_file: Option<PathBuf>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub timeout_minutes: Option<u64>,
 }
 
@@ -116,6 +117,7 @@ pub struct TrialReport {
     pub case_name: String,
     pub node: String,
     pub model: String,
+    pub effort: String,
     pub changed: Vec<&'static str>,
     pub blocked_commands: Vec<String>,
     pub baseline: BaselineSummary,
@@ -318,6 +320,11 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
         }
         changed.push("model");
     }
+    if let Some(effort) = &options.effort {
+        agent_cfg.effort = effort.clone();
+        changed.push("effort");
+    }
+    effort::check(&agent_cfg.executor, &agent_cfg.model, &agent_cfg.effort)?;
 
     let mut trial_node = case.node.clone();
     // Trials never mutate repository state or run side-effecting commands.
@@ -513,6 +520,7 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
         case_name: case.name,
         node: trial_node.id,
         model: agent_cfg.model,
+        effort: agent_cfg.effort,
         changed,
         blocked_commands,
         baseline,

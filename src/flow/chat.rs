@@ -1,5 +1,6 @@
 //! Read-only model turns and separately authorized, version-checked proposals.
 use super::*;
+use crate::effort;
 use serde::Serialize;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -108,7 +109,7 @@ fn patch(original: &Workflow, id: &str, change: &Value) -> Result<Workflow> {
         .get("model")
         .map(|v| v.as_str().context("模型应为文本"))
         .transpose()?;
-    w.edit_node(id, body.map(str::to_owned), model)?;
+    w.edit_node(id, body.map(str::to_owned), model, None)?;
     w.validate()?;
     ensure!(
         w.node_text(w.node(id)?)? != original.node_text(original.node(id)?)?,
@@ -215,7 +216,15 @@ impl Flow {
         Ok((context, last.map(|s| s.id)))
     }
 
-    pub fn chat(&self, scope: &Conversation, model: &str, text: &str) -> Result<SavedMessage> {
+    /// Without `effort`, a node conversation follows its node and building a
+    /// workflow uses the model's default.
+    pub fn chat(
+        &self,
+        scope: &Conversation,
+        model: &str,
+        effort: Option<&str>,
+        text: &str,
+    ) -> Result<SavedMessage> {
         ensure!(!text.trim().is_empty(), "对话内容不能为空");
         let project = match scope {
             Conversation::Architect { project, .. } | Conversation::Node { project, .. } => project,
@@ -297,10 +306,36 @@ impl Flow {
                 ("propose_node", data)
             }
         };
+        let effort = match effort {
+            Some(effort) => effort,
+            None => {
+                let node = match &original {
+                    Some((w, id)) => Some(w.node(id)?)
+                        .filter(|node| node.kind == Kind::Agent)
+                        .map(|node| w.agent(node))
+                        .transpose()?,
+                    None => None,
+                };
+                match node {
+                    // The node's own model and level go together, as saved.
+                    Some(agent) if agent.model == model => &agent.effort,
+                    _ => {
+                        let inherited = node.map_or("medium", |agent| &agent.effort);
+                        if effort::levels("auto", model).contains(&inherited) {
+                            inherited
+                        } else {
+                            effort::default_for("auto", model)
+                        }
+                    }
+                }
+            }
+        };
+        effort::check("auto", model, effort)?;
         let prompt = json!({"context":context,"history":recent,"user":text}).to_string();
         let (content, change) = agent::chat(
             &cwd,
             model,
+            effort,
             INSTRUCTIONS,
             &prompt,
             tool,

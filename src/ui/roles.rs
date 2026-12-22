@@ -207,6 +207,7 @@ fn bump_minor(version: &str) -> String {
 pub(super) struct NewWorkflowDialog {
     pub name: String,
     pub model: String,
+    pub effort: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -666,7 +667,8 @@ impl App {
                 ui.text_edit_singleline(&mut dlg.name);
                 ui.add_space(4.);
                 ui.label("默认订阅模型（提供方/模型ID）");
-                self.model_lists.editor(ui, &mut dlg.model);
+                self.model_lists
+                    .editor(ui, "auto", &mut dlg.model, &mut dlg.effort);
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
                     if button(ui, "创建并打开", ButtonKind::Primary).clicked() {
@@ -684,7 +686,7 @@ impl App {
             let res = (|| -> Result<PathBuf> {
                 let project = self.project.as_deref().context("请先打开工程")?;
                 let dlg = self.editors.new_workflow.as_ref().unwrap();
-                Workflow::create_blank(project, dlg.name.trim(), dlg.model.trim())
+                Workflow::create_blank(project, dlg.name.trim(), dlg.model.trim(), &dlg.effort)
             })();
             match res {
                 Ok(dir) => {

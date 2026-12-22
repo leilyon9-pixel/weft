@@ -361,7 +361,7 @@ fn saving_a_stale_editor_cannot_overwrite_an_external_change() -> Result<()> {
     let dir = folder.path();
     let original = load(dir, json!([{"id":"a","title":"核对","kind":"human"}]))?;
     let mut draft = original.clone();
-    draft.edit_node("a", Some("草稿".into()), None)?;
+    draft.edit_node("a", Some("草稿".into()), None, None)?;
     fs::write(dir.join("nodes/a.md"), "外部编辑")?;
     let error = draft.save_checked(dir, Some(&original)).unwrap_err();
     assert!(error.to_string().contains("在别处修改"));

@@ -1580,6 +1580,7 @@ fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()>
         Action::Chat {
             scope: scope.clone(),
             model: "google/gemini-offline".into(),
+            effort: "medium".into(),
             text: "设计流程".into(),
         },
     )?;
@@ -2127,7 +2128,7 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
             "kind": "agent",
             "reads": ["run.requirement"],
             "gives": {"plan": "方案正文"},
-            "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "low"}
+            "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "high"}
         },
         {
             "id": "implement",
@@ -2136,7 +2137,7 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
             "reads": ["run.requirement", "plan.plan"],
             "writes": true,
             "gives": {"summary": "改动说明"},
-            "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "medium"}
+            "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "xhigh"}
         },
         {
             "id": "review",
@@ -2173,6 +2174,7 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
         assert(args.includes("--no-session-persistence"));
         assert(args.includes("--restricted"));
         assert(!args.includes("--bare"), "must never pass --bare under OAuth");
+        assert.equal(args[args.indexOf("--effort") + 1], "high");
         const prompt = readFileSync(0, "utf8");
         assert(prompt.includes("换一句问候"));
         console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
@@ -2208,6 +2210,7 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
         assert(args.includes("--ignore-user-config"));
         assert(args.includes("--ignore-rules"));
         assert(args.includes("project_doc_max_bytes=0"));
+        assert(args.includes('model_reasoning_effort="xhigh"'));
         assert.equal(args[args.indexOf("-s") + 1], "workspace-write");
         const prompt = readFileSync(0, "utf8");
         assert(prompt.includes("CLAUDE_PLAN_OK"));
@@ -2242,6 +2245,7 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
         assert(args.includes("--sandbox"));
         assert(args.includes("--no-server"));
         assert(args.includes("--disable-slash-commands"));
+        assert.equal(args[args.indexOf("--effort") + 1], "low");
         const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
         assert.equal(settings.useG1Credits, false);
         assert(settings.permissions.deny.includes("write_file(*)"));
@@ -2304,7 +2308,7 @@ fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_sto
     let lab = Lab::new(json!([{
         "id": "plan", "title": "方案", "kind": "agent",
         "reads": ["run.requirement"], "gives": {"plan": "方案"},
-        "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "off"}
+        "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "low"}
     }]))?;
     let overage_claude = lab.path("claude-overage.mjs");
     write(
@@ -2340,7 +2344,7 @@ fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_sto
     let lab2 = Lab::new(json!([{
         "id": "check_ro", "title": "只读核查", "kind": "agent",
         "reads": ["run.requirement"], "writes": false, "gives": {"report": "报告"},
-        "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "off"}
+        "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "low"}
     }]))?;
     let rogue_codex = lab2.path("codex-rogue.mjs");
     write(
@@ -2371,7 +2375,7 @@ fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_sto
         "id": "review", "title": "验收", "kind": "agent",
         "reads": ["run.requirement"],
         "gives": {"verdict": {"choices": ["pass", "fail"], "about": "结论"}},
-        "agent": {"executor": "agy", "model": "google/gemini-mock", "effort": "off"}
+        "agent": {"executor": "agy", "model": "google/gemini-mock", "effort": "low"}
     }]))?;
     let bad_agy = lab3.path("agy-bad.mjs");
     write(
@@ -2393,7 +2397,7 @@ fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_sto
     let lab4 = Lab::new(json!([{
         "id": "slow", "title": "慢节点", "kind": "agent",
         "reads": ["run.requirement"], "gives": {"out": "结果"},
-        "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "off"}
+        "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "low"}
     }]))?;
     let slow_claude = lab4.path("claude-slow.mjs");
     let pid_file = lab4.path("slow-child.pid");
@@ -2466,7 +2470,7 @@ fn official_cli_reports_a_login_that_needs_renewing() -> Result<()> {
         let lab = Lab::new(json!([{
             "id": "plan", "title": "方案", "kind": "agent",
             "reads": ["run.requirement"], "gives": {"plan": "方案"},
-            "agent": {"executor": executor, "model": model, "effort": "off"}
+            "agent": {"executor": executor, "model": model, "effort": "low"}
         }]))?;
         let cli = lab.path("expired.mjs");
         write(&cli, script)?;
@@ -2497,7 +2501,7 @@ fn official_cli_trial_blocks_workflow_controls_and_chat_proposes_via_schema() ->
                 "report": "报告"
             },
             "pass": {"verdict": "pass"},
-            "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "off"}
+            "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "low"}
         }
     ]);
     let lab = Lab::new(nodes)?;
@@ -2537,6 +2541,7 @@ fn official_cli_trial_blocks_workflow_controls_and_chat_proposes_via_schema() ->
         const outFile = args[args.indexOf("-o") + 1];
         // Trial copies are not Git repositories; real Codex refuses them without this.
         assert(args.includes("--skip-git-repo-check"));
+        if (process.env.TRIAL_EFFORT) assert(args.includes(`model_reasoning_effort="${process.env.TRIAL_EFFORT}"`));
         // The control file stays on disk; only the agent's tools are blocked.
         assert(existsSync("workflows/other/nodes/secret.md"));
         const tools = await weftTools(args);
@@ -2561,7 +2566,8 @@ fn official_cli_trial_blocks_workflow_controls_and_chat_proposes_via_schema() ->
         0,
     )?;
     let try_out = lab
-        .command(&["try", "--case", case_dir.to_str().unwrap()])
+        .command(&["try", "--case", case_dir.to_str().unwrap(), "--effort", "max"])
+        .env("TRIAL_EFFORT", "max")
         .env("WEFT_CODEX", &mock_codex)
         .output()?;
     ensure!(
@@ -2575,6 +2581,8 @@ fn official_cli_trial_blocks_workflow_controls_and_chat_proposes_via_schema() ->
     assert_eq!(report["trial"]["passed"], true);
     assert_eq!(report["trial"]["outputs"]["report"], "ISOLATED_OK");
     assert!(report["trial"]["denied"].to_string().contains("隔离限制"));
+    assert_eq!(report["effort"], "max");
+    assert_eq!(report["changed"], json!(["effort"]));
 
     // Verify `flow chat` structured proposal through official Claude CLI JSON schema envelope.
     let mock_claude = lab.path("claude-chat.mjs");
@@ -2627,6 +2635,154 @@ fn official_cli_trial_blocks_workflow_controls_and_chat_proposes_via_schema() ->
     Ok(())
 }
 
+#[test]
+fn chosen_effort_reaches_each_client_from_chat_and_an_unsupported_one_is_kept() -> Result<()> {
+    let lab = Lab::new(json!([{
+        "id": "review", "title": "验收", "kind": "agent",
+        "reads": ["run.requirement"], "gives": {"report": "报告"},
+        "agent": {"executor": "auto", "model": "openai-codex/gpt-6.2-sol", "effort": "xhigh"}
+    }]))?;
+    // Each mock records the arguments of its model turn.
+    let record = r#"
+        import { writeFileSync } from "node:fs";
+        const args = process.argv.slice(2);
+        const save = () => writeFileSync(new URL("./args.json", import.meta.url), JSON.stringify(args));
+        const reply = {action: "reply", text: "好", proposal_json: ""};
+    "#;
+    let mocks = [
+        (
+            "claude.mjs",
+            r#"
+            if (args[0] === "auth") {
+                console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
+                process.exit(0);
+            }
+            save();
+            console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
+            console.log(JSON.stringify({type:"result",is_error:false,structured_output:reply}));
+            "#,
+        ),
+        (
+            "codex.mjs",
+            r#"
+            if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
+            if (args[0] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
+            save();
+            writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify(reply));
+            console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:1,output_tokens:1}}));
+            "#,
+        ),
+        (
+            "agy.mjs",
+            r#"
+            if (args[0] === "--version") { console.log("1.6.0"); process.exit(0); }
+            if (args[0] === "login") { console.log("Signed in as fake (Google OAuth)."); process.exit(0); }
+            if (args[0] === "conversations") process.exit(0);
+            save();
+            console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:reply}}));
+            "#,
+        ),
+    ];
+    for (name, script) in mocks {
+        write(&lab.path(name), &format!("{record}{script}"))?;
+    }
+    let product = lab.path("product");
+    let workflow = lab.path("workflow");
+    let flow = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(lab
+            .command_with(
+                ["--project", product.to_str().unwrap()],
+                &[&["--json", "flow"], args].concat(),
+            )
+            .env("WEFT_CLAUDE", lab.path("claude.mjs"))
+            .env("WEFT_CODEX", lab.path("codex.mjs"))
+            .env("WEFT_AGY", lab.path("agy.mjs"))
+            .output()?)
+    };
+    let chat = |model: &str, effort: Option<&str>, node: bool| -> Result<Vec<String>> {
+        let mut args = if node {
+            vec!["chat", workflow.to_str().unwrap(), "review"]
+        } else {
+            vec!["architect"]
+        };
+        args.extend(["--model", model, "--message", "问"]);
+        if let Some(effort) = effort {
+            args.extend(["--effort", effort]);
+        }
+        let output = flow(&args)?;
+        ensure!(
+            output.status.success(),
+            "{args:?}\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        Ok(serde_json::from_slice(&fs::read(lab.path("args.json"))?)?)
+    };
+    let flag = |args: &[String]| {
+        args.iter()
+            .position(|a| a == "--effort")
+            .map(|i| args[i + 1].clone())
+    };
+    let codex = |args: &[String], level: &str| {
+        let want = format!("model_reasoning_effort=\"{level}\"");
+        assert!(args.contains(&want), "{want}: {args:?}");
+    };
+    let (claude, gpt, gemini) = (
+        "anthropic/claude-haiku-5-5",
+        "openai-codex/gpt-6.2-sol",
+        "google/gemini-mock",
+    );
+
+    // A node conversation follows its node, where the model takes that level.
+    codex(&chat(gpt, None, true)?, "xhigh");
+    assert_eq!(flag(&chat(claude, None, true)?).as_deref(), Some("xhigh"));
+    assert_eq!(flag(&chat(gemini, None, true)?).as_deref(), Some("medium"));
+    // Building a workflow starts at medium.
+    assert_eq!(flag(&chat(claude, None, false)?).as_deref(), Some("medium"));
+    for node in [true, false] {
+        codex(&chat(gpt, Some("max"), node)?, "max");
+        assert_eq!(flag(&chat(claude, Some("low"), node)?).as_deref(), Some("low"));
+        assert_eq!(flag(&chat(gemini, Some("high"), node)?).as_deref(), Some("high"));
+    }
+    // A level suffix in a Gemini ID fixes the level.
+    assert_eq!(
+        flag(&chat("google/gemini-mock-low", None, false)?).as_deref(),
+        Some("low")
+    );
+
+    let failed = |args: &[&str]| -> Result<String> {
+        let output = flow(args)?;
+        ensure!(output.status.code() == Some(1), "{args:?} 应当失败");
+        let body: Value = serde_json::from_slice(&output.stdout)?;
+        Ok(body["error"].as_str().context("没有错误说明")?.to_owned())
+    };
+    let workflow_arg = workflow.to_str().unwrap();
+    for args in [
+        vec!["architect", "--model", gpt, "--message", "问", "--effort", "off"],
+        vec![
+            "chat", workflow_arg, "review", "--model", claude, "--message", "问", "--effort", "huge",
+        ],
+        vec!["edit", workflow_arg, "review", "--effort", "minimal"],
+    ] {
+        let error = failed(&args)?;
+        assert!(error.contains("可选：低（low）"), "{args:?}: {error}");
+    }
+
+    let effort = || -> Result<Value> {
+        let manifest: Value = serde_json::from_slice(&fs::read(workflow.join("workflow.json"))?)?;
+        Ok(manifest["nodes"][0]["agent"]["effort"].clone())
+    };
+    ensure!(flow(&["edit", workflow_arg, "review", "--effort", "high"])?.status.success());
+    assert_eq!(effort()?, "high");
+    // Changing only the model keeps the saved level and `flow check` says so.
+    let model = "google/gemini-mock-low";
+    ensure!(flow(&["edit", workflow_arg, "review", "--model", model])?.status.success());
+    assert_eq!(effort()?, "high");
+    let error = failed(&["check", workflow_arg])?;
+    assert!(error.contains("节点 review") && error.contains("不支持强度 high"), "{error}");
+    assert_eq!(effort()?, "high");
+    Ok(())
+}
+
 /// Commits other nodes' and a role's bodies into the lab product.
 fn add_bodies(lab: &Lab) -> Result<()> {
     for (file, text) in [
@@ -2653,7 +2809,7 @@ fn official_cli_runs_only_declared_commands_and_cannot_read_other_bodies() -> Re
             "id": "plan", "title": "方案", "kind": "agent",
             "reads": ["run.requirement"], "files": ["workflows/demo/nodes/mine.md"],
             "commands": ["peek"], "gives": {"plan": "方案"},
-            "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "off"}
+            "agent": {"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "low"}
         },
         {
             "id": "implement", "title": "实现", "kind": "agent",
@@ -2901,7 +3057,7 @@ fn codex_tampering_with_bodies_is_unreadable_reverted_and_fails_the_step() -> Re
 fn stopping_an_official_cli_ends_the_command_node_tools_is_running() -> Result<()> {
     let mut node = implement();
     node["commands"] = json!(["slow"]);
-    node["agent"] = json!({"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "off"});
+    node["agent"] = json!({"executor": "claude", "model": "anthropic/claude-haiku-5-5", "effort": "low"});
     let lab = Lab::new(json!([node]))?;
     write(&lab.path("mcp-client.mjs"), MCP_CLIENT)?;
     let claude = lab.path("claude-slow-command.mjs");
