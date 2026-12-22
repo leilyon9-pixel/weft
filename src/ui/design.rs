@@ -116,8 +116,6 @@ pub(super) const PANEL_WIDTH: f32 = 460.;
 pub(super) const PANEL_MIN: f32 = 296.;
 /// The least the conversation, or the canvas beside a node, is given.
 pub(super) const CHAT_MIN: f32 = 360.;
-/// Below this a docked panel shows a chosen node in place of the new-run box.
-pub(super) const SHORT_PANEL: f32 = 560.;
 pub(super) const DOCK_WIDTH: f32 = 720.;
 
 fn theme_id() -> egui::Id {
@@ -514,6 +512,8 @@ pub(super) fn button(ui: &mut Ui, text: &str, kind: ButtonKind) -> Response {
 pub(super) enum Lead<'a> {
     Icon(&'a str),
     Status(&'a str),
+    /// A spinner: something is still being worked on.
+    Busy,
 }
 
 /// One-line navigation row with space reserved for a trailing label or shortcut.
@@ -550,6 +550,9 @@ pub(super) fn row(
     match lead {
         Lead::Icon(icon) => glyph(p, lead_center, icon, 16., t.fg, false),
         Lead::Status(status) => status_dot(p, lead_center, t, status, 3.5),
+        Lead::Busy => egui::Spinner::new()
+            .color(t.accent)
+            .paint_at(ui, Rect::from_center_size(lead_center, vec2(12., 12.))),
     }
     let mut right = rect.right() - 9.;
     for (i, key) in keys.iter().enumerate().rev() {

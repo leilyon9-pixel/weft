@@ -200,10 +200,7 @@ impl App {
         let name = project
             .and_then(Path::file_name)
             .map_or("打开工程".into(), |name| name.to_string_lossy());
-        let conversation = match self.chat.title.as_str() {
-            "" => "新对话",
-            title => title,
-        };
+        let conversation = self.chat.current_name();
         let label = format!("{name}  /  {conversation}");
         let path = project.map_or(String::new(), |p| format!("{}\n", p.display()));
         let response = dropdown(ui, rect, "workspace_switcher", icon::FOLDER, &label)

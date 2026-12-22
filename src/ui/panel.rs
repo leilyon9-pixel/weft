@@ -103,12 +103,11 @@ impl App {
     pub(super) fn panel_contents(&mut self, ui: &mut Ui) {
         let t = theme(ui.ctx());
         let outline = ui.max_rect();
-        let height = ui.available_height();
         ui.spacing_mut().item_spacing.y = 0.;
         self.panel_header(ui);
         ui.spacing_mut().item_spacing.y = 4.;
         match self.layout.tab {
-            PanelTab::Workflow => self.workflow_tab(ui, height),
+            PanelTab::Workflow => self.workflow_tab(ui),
             PanelTab::Runs => self.runs_tab(ui),
             PanelTab::Roles => self.roles_tab(ui),
         }
@@ -163,8 +162,7 @@ impl App {
         );
     }
 
-    /// `height` is that of the whole panel.
-    fn workflow_tab(&mut self, ui: &mut Ui, height: f32) {
+    fn workflow_tab(&mut self, ui: &mut Ui) {
         let t = theme(ui.ctx());
         let (row, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), PANEL_HEADER), Sense::hover());
@@ -173,18 +171,12 @@ impl App {
             |ui| self.workflow_picker(ui),
         );
         // A proposal not yet saved has nothing to inspect or edit.
-        let has_detail = self.work.dir.is_some()
-            && (self.canvas.selected_edge.is_some()
-                || self.canvas.selected.is_some()
-                || self.work.run_id.is_some());
-        // A docked panel cannot hold the new-run box as well as the node when
-        // it is short, or when the run waits for an answer there.
-        let confirming = self
-            .work
-            .active()
-            .is_some_and(|r| r.wait == Some(weft::flow::Wait::Confirm));
-        let composer = self.layout.max || !has_detail || height >= SHORT_PANEL && !confirming;
-        if has_detail {
+        let editable = self.work.dir.is_some();
+        let chosen =
+            editable && (self.canvas.selected_edge.is_some() || self.canvas.selected.is_some());
+        // A docked panel cannot hold a node or a wire and the new-run box both.
+        let composer = self.layout.max || !chosen;
+        if chosen || editable && self.work.run_id.is_some() {
             let area = ui.available_size();
             let groove = egui::Frame::new().inner_margin(egui::Margin::same(1));
             if self.layout.max {
@@ -491,7 +483,7 @@ mod tests {
                                 .collect();
                         }
                         let shows = |text: &str| labels.iter().any(|l| l.contains(text));
-                        assert_eq!(shows("对话建图"), !(open && max), "{labels:?}");
+                        assert_eq!(shows("发送"), !(open && max), "{labels:?}");
                         assert_eq!(shows("运行记录"), open, "{labels:?}");
                         let canvas = open && tab == PanelTab::Workflow;
                         assert_eq!(shows("就此节点对话"), canvas, "{labels:?}");

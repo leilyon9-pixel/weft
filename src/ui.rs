@@ -157,6 +157,11 @@ impl App {
     }
 
     fn open(&mut self, path: &Path) -> Result<()> {
+        self.open_at(path, None)
+    }
+
+    /// Opens a project at the given conversation, or the one it last used.
+    fn open_at(&mut self, path: &Path, conversation: Option<i64>) -> Result<()> {
         let root = sys::git_root(path)?;
         let mut workspace = workspace::Workspace::default();
         if let Some(db) = &self.db {
@@ -184,7 +189,10 @@ impl App {
             .map(|r| r.id);
         // Before the canvas: a run or saved workflow replaces the preview of a
         // pending proposal, which the conversation can bring back.
-        self.open_latest_chat();
+        match conversation {
+            Some(id) => self.open_chat(chat::Current::Saved(id))?,
+            None => self.open_latest_chat(),
+        }
         if let Some(id) = active {
             self.show_run(id)?;
         } else if let Some(w) = self.work.definitions.iter().find(|w| w.error.is_none()) {
@@ -247,6 +255,8 @@ impl eframe::App for App {
         self.report(result);
         let polled = self.poll_workspace(ctx);
         self.report(polled);
+        let listed = self.refresh_chats(ctx);
+        self.report(listed);
         let synced = self.sync_chat();
         self.chat.error = synced.err().map(|e| format!("{e:#}"));
         self.poll_trial(ctx);
@@ -341,6 +351,7 @@ impl eframe::App for App {
         }
         self.complete_view_command(view_command);
         self.editor_modals(ctx);
+        self.delete_modal(ctx);
         self.trial_window(ctx);
         if let Some((heading, body)) = &self.detail {
             let mut open = true;

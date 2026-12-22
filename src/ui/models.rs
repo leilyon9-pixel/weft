@@ -63,7 +63,8 @@ impl ModelLists {
         if let Some(provider) = provider_of(model) {
             ui.weak(auth::capabilities(provider).summary());
         }
-        effort_picker(ui, executor, model, level);
+        effort_picker(ui, executor, model, level, false);
+        effort_warning(ui, executor, model, level);
     }
 
     /// The same choices side by side, for the message box.
@@ -76,16 +77,21 @@ impl ModelLists {
     ) {
         ui.horizontal_wrapped(|ui| {
             let height = ui.spacing().interact_size.y;
-            ui.allocate_ui(vec2(250., height), |ui| {
+            // Room for the short level name, the model taking the rest.
+            let level_width = 92.;
+            let model_width = (ui.available_width() - level_width - ui.spacing().item_spacing.x)
+                .clamp(200., 250.);
+            ui.allocate_ui(vec2(model_width, height), |ui| {
                 ui.horizontal(|ui| self.model_picker(ui, model));
             })
             .response
             .on_hover_text(
                 provider_of(model).map_or(String::new(), |p| auth::capabilities(p).summary().into()),
             );
-            ui.allocate_ui(vec2(172., height), |ui| {
-                effort_picker(ui, executor, model, level);
+            ui.allocate_ui(vec2(level_width, height), |ui| {
+                effort_picker(ui, executor, model, level, true);
             });
+            effort_warning(ui, executor, model, level);
         });
     }
 
@@ -189,25 +195,36 @@ fn provider_of(model: &str) -> Option<Provider> {
 }
 
 /// A saved level the model does not take stays as it is until the user picks
-/// another one.
-fn effort_picker(ui: &mut Ui, executor: &str, model: &str, level: &mut String) {
+/// another one. `short` leaves the full name to the hover text.
+fn effort_picker(ui: &mut Ui, executor: &str, model: &str, level: &mut String, short: bool) {
     if model.ends_with('/') {
         return;
     }
     let levels = effort::levels(executor, model);
-    let supported = levels.contains(&level.as_str());
-    if supported && levels.len() == 1 {
-        ui.weak(if level == "off" {
+    let full = format!("推理强度 · {}", effort::label(level));
+    let caption = if short {
+        let name = effort::label(level);
+        format!("强度 · {}", name.split('（').next().unwrap_or_default())
+    } else {
+        full.clone()
+    };
+    if levels.contains(&level.as_str()) && levels.len() == 1 {
+        let fixed = if level == "off" {
             "推理强度 · 此模型不支持调节".to_owned()
         } else {
-            format!("推理强度 · {} · 由模型 ID 固定", effort::label(level))
-        });
+            format!("{full} · 由模型 ID 固定")
+        };
+        if short {
+            ui.weak(caption).on_hover_text(fixed);
+        } else {
+            ui.weak(fixed);
+        }
         return;
     }
-    egui::ComboBox::from_id_salt("effort")
+    let response = egui::ComboBox::from_id_salt("effort")
         .width(ui.available_width())
         .icon(caret)
-        .selected_text(format!("推理强度 · {}", effort::label(level)))
+        .selected_text(caption)
         .show_ui(ui, |ui| {
             for &option in levels {
                 if ui
@@ -217,8 +234,15 @@ fn effort_picker(ui: &mut Ui, executor: &str, model: &str, level: &mut String) {
                     *level = option.to_owned();
                 }
             }
-        });
-    if !supported {
+        })
+        .response;
+    if short {
+        response.on_hover_text(full);
+    }
+}
+
+fn effort_warning(ui: &mut Ui, executor: &str, model: &str, level: &str) {
+    if !model.ends_with('/') && !effort::levels(executor, model).contains(&level) {
         ui.colored_label(
             theme(ui.ctx()).fail,
             format!("此模型不支持强度 {level}，请改选"),
@@ -453,7 +477,8 @@ mod tests {
                             ui.set_width(230.);
                             let id = ui.make_persistent_id(egui::Id::new("effort"));
                             ui.memory_mut(|mem| mem.open_popup(id.with("popup")));
-                            effort_picker(ui, "auto", model, &mut level);
+                            effort_picker(ui, "auto", model, &mut level, false);
+                            effort_warning(ui, "auto", model, &level);
                         });
                     }));
                 }
@@ -508,26 +533,25 @@ mod tests {
                     |ctx| eframe::App::update(app, ctx, &mut frame),
                 ));
             }
-            let caption = format!("推理强度 · {expected}");
-            assert!(labels.contains(&caption), "缺少 {caption} {labels:?}");
+            assert!(labels.iter().any(|l| l == expected), "缺少 {expected} {labels:?}");
         };
         for palette in THEMES {
             apply_theme(&ctx, palette);
             app.new_chat();
-            render(&mut app, "中（medium）");
+            render(&mut app, "强度 · 中");
             app.load_workflow(workflow.clone(), None)?;
             app.choose_node("step1", false)?;
             app.page = panel::Detail::Definition;
-            render(&mut app, "高（high）");
+            render(&mut app, "推理强度 · 高（high）");
             app.editors.new_workflow = Some(roles::NewWorkflowDialog {
                 name: String::new(),
                 model: model.into(),
                 effort: "low".into(),
             });
-            render(&mut app, "低（low）");
+            render(&mut app, "推理强度 · 低（low）");
             app.editors.new_workflow = None;
             app.open_trial_panel(Some(case.clone()));
-            render(&mut app, "最高（max）");
+            render(&mut app, "推理强度 · 最高（max）");
             app.trial.open = false;
         }
         Ok(())

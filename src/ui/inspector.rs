@@ -63,6 +63,9 @@ impl App {
                     self.controls(ui);
                 });
             ui.separator();
+            if self.page == Detail::Process {
+                self.approval_bar(ui);
+            }
         }
         let live = self.page == Detail::Process
             && self
@@ -239,45 +242,44 @@ impl App {
                 .runs
                 .iter()
                 .any(|r| r.status == RunStatus::Running);
-        ui.horizontal_wrapped(|ui| {
-            if run.status == RunStatus::Running {
-                if ui
-                    .add_enabled_ui(self.stop_job.is_none(), |ui| {
-                        button(ui, "停止运行", ButtonKind::Secondary)
-                    })
-                    .inner
-                    .clicked()
+        let stop = run.status == RunStatus::Running;
+        let resume = idle
+            && current
+            && (run.status == RunStatus::Stopped
+                || (run.status == RunStatus::Waiting && run.wait != Some(Wait::Confirm)));
+        let rerun = !stop
+            && idle
+            && active
+                .is_some_and(|s| s.status != StepStatus::Waiting && Some(s.id) == inspect.step);
+        // A row with nothing to do would only leave a gap.
+        if stop || resume || rerun {
+            ui.horizontal_wrapped(|ui| {
+                if stop
+                    && ui
+                        .add_enabled_ui(self.stop_job.is_none(), |ui| {
+                            button(ui, "停止运行", ButtonKind::Secondary)
+                        })
+                        .inner
+                        .clicked()
                 {
                     action = Some(Action::Stop(id));
                 }
-            } else if idle {
-                if current
-                    && (run.status == RunStatus::Stopped
-                        || (run.status == RunStatus::Waiting && run.wait != Some(Wait::Confirm)))
-                {
+                if resume {
                     let more = run.wait == Some(Wait::Exhausted);
-                    if button(
-                        ui,
-                        if more {
-                            "追加一次回边并继续"
-                        } else {
-                            "继续运行"
-                        },
-                        ButtonKind::Primary,
-                    )
-                    .clicked()
-                    {
+                    let caption = if more {
+                        "追加一次回边并继续"
+                    } else {
+                        "继续运行"
+                    };
+                    if button(ui, caption, ButtonKind::Primary).clicked() {
                         action = Some(Action::Resume(id, more));
                     }
                 }
-                if active
-                    .is_some_and(|s| s.status != StepStatus::Waiting && Some(s.id) == inspect.step)
-                    && button(ui, "从此节点重跑", ButtonKind::Secondary).clicked()
-                {
+                if rerun && button(ui, "从此节点重跑", ButtonKind::Secondary).clicked() {
                     inspect.confirm_rerun = true;
                 }
-            }
-        });
+            });
+        }
         if inspect.confirm_rerun && idle {
             ui.label("将还原运行副本并重做后续步骤。已发生的外部操作无法撤销。");
             ui.horizontal(|ui| {
@@ -296,23 +298,85 @@ impl App {
         }
     }
 
-    fn process(&mut self, ui: &mut Ui) {
-        let Some(run) = self.work.active() else {
-            ui.weak("选择运行记录后查看这个节点的 Loop 过程。");
+    /// The run and step waiting for an answer, when that step is on show.
+    fn waiting_step(&self) -> Option<(i64, i64)> {
+        let run = self.work.active()?;
+        let step = self.work.latest()?;
+        (run.wait == Some(Wait::Confirm)
+            && step.status == StepStatus::Waiting
+            && Some(step.id) == self.work.inspect.step)
+            .then_some((run.id, step.id))
+    }
+
+    /// Passing or sending back, fixed at the foot so neither needs scrolling to.
+    fn approval_bar(&mut self, ui: &mut Ui) {
+        let Some((run, step)) = self.waiting_step() else {
             return;
         };
-        let id = run.id;
-        let waiting = run.wait == Some(Wait::Confirm)
-            && self.work.latest().is_some_and(|s| {
-                Some(s.id) == self.work.inspect.step && s.status == StepStatus::Waiting
-            });
         let idle = self.job.is_none() && !self.work.busy();
+        let note = self.work.notes.get(&step).cloned().unwrap_or_default();
+        let constraints = self.work.constraints.get(&step).cloned().unwrap_or_default();
+        let mut action = None;
+        egui::TopBottomPanel::bottom("approval")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme(ui.ctx()).shell)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show_inside(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let can_reject =
+                        idle && !note.trim().is_empty() && constraints.trim().is_empty();
+                    if ui
+                        .add_enabled_ui(idle, |ui| button(ui, "通过并继续", ButtonKind::Primary))
+                        .inner
+                        .clicked()
+                    {
+                        action = Some(Action::Decide {
+                            run,
+                            step,
+                            pass: true,
+                            note: note.clone(),
+                            constraints: constraints.clone(),
+                        });
+                    }
+                    let reject_btn = ui
+                        .add_enabled_ui(can_reject, |ui| button(ui, "打回", ButtonKind::Secondary))
+                        .inner;
+                    let reject_btn = if !constraints.trim().is_empty() {
+                        reject_btn
+                            .on_disabled_hover_text("打回时请清空「生效约束」，将要求写入意见框")
+                    } else {
+                        reject_btn.on_disabled_hover_text("打回时需填写修改意见")
+                    };
+                    if reject_btn.clicked() {
+                        action = Some(Action::Decide {
+                            run,
+                            step,
+                            pass: false,
+                            note: note.clone(),
+                            constraints: String::new(),
+                        });
+                    }
+                });
+            });
+        if let Some(action) = action {
+            let result = self.launch(action);
+            self.report(result);
+        }
+    }
+
+    fn process(&mut self, ui: &mut Ui) {
+        if self.work.active().is_none() {
+            ui.weak("选择运行记录后查看这个节点的 Loop 过程。");
+            return;
+        }
+        let waiting = self.waiting_step().is_some();
         let info = &mut self.work.inspect;
         let Some(step) = info.step else {
             ui.weak("这个节点还没有执行。");
             return;
         };
-        let mut action = None;
         if waiting {
             let note = self.work.notes.entry(step).or_default();
             let constraints = self.work.constraints.entry(step).or_default();
@@ -344,39 +408,6 @@ impl App {
                     .desired_width(f32::INFINITY)
                     .hint_text("通过时仅为普通备注（不参与验收判定）；打回时必填修改要求"),
             );
-            ui.horizontal_wrapped(|ui| {
-                let can_reject = idle && !note.trim().is_empty() && constraints.trim().is_empty();
-                if ui
-                    .add_enabled_ui(idle, |ui| button(ui, "通过并继续", ButtonKind::Primary))
-                    .inner
-                    .clicked()
-                {
-                    action = Some(Action::Decide {
-                        run: id,
-                        step,
-                        pass: true,
-                        note: note.clone(),
-                        constraints: constraints.clone(),
-                    });
-                }
-                let reject_btn = ui
-                    .add_enabled_ui(can_reject, |ui| button(ui, "打回", ButtonKind::Secondary))
-                    .inner;
-                let reject_btn = if !constraints.trim().is_empty() {
-                    reject_btn.on_disabled_hover_text("打回时请清空「生效约束」，将要求写入意见框")
-                } else {
-                    reject_btn.on_disabled_hover_text("打回时需填写修改意见")
-                };
-                if reject_btn.clicked() {
-                    action = Some(Action::Decide {
-                        run: id,
-                        step,
-                        pass: false,
-                        note: note.clone(),
-                        constraints: String::new(),
-                    });
-                }
-            });
             ui.separator();
         }
         for output in &info.outputs {
@@ -401,10 +432,6 @@ impl App {
             }
         }
         info.render(ui, &mut self.detail);
-        if let Some(action) = action {
-            let result = self.launch(action);
-            self.report(result);
-        }
     }
 
     fn definition(&mut self, ui: &mut Ui) {

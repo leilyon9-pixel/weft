@@ -2,11 +2,15 @@ use super::*;
 use anyhow::{Context, ensure};
 use background::{Action, Job};
 use egui::Ui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use weft::{
     effort,
-    flow::{self, Agent, Apply, SavedMessage, Scope, Speaker},
+    flow::{self, Agent, Apply, Conversation, SavedMessage, Scope, Speaker},
 };
+
+/// What a conversation without a title is called.
+const UNNAMED: &str = "新对话";
 
 /// The conversation on show.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,7 +25,18 @@ pub(super) struct Panel {
     pub(super) current: Option<Current>,
     scope: Option<Scope>,
     /// Empty until the conversation is stored and named.
-    pub(super) title: String,
+    title: String,
+    /// Every project's conversations, for the sidebar.
+    pub(super) listed: Vec<Conversation>,
+    /// The data version and time `listed` was read at.
+    listed_at: Option<(u64, Instant)>,
+    /// The conversation being renamed, what is typed, and whether the box has
+    /// yet to take the keyboard.
+    pub(super) renaming: Option<(i64, String, bool)>,
+    /// The conversation a deletion is waiting to be confirmed for.
+    pub(super) deleting: Option<(i64, String)>,
+    /// Project groups folded away in the sidebar.
+    pub(super) folded: HashSet<PathBuf>,
     messages: Vec<SavedMessage>,
     version: Option<u64>,
     composer: Option<composer::Composer>,
@@ -63,6 +78,7 @@ impl Panel {
                 continue;
             };
             self.version = None;
+            self.listed_at = None;
             if let Err(err) = result {
                 if self.current == Some(Current::Saved(id))
                     && let Some(c) = &mut self.composer
@@ -76,6 +92,27 @@ impl Panel {
             }
         }
         failed
+    }
+
+    /// What a stored conversation is called.
+    pub(super) fn name_of(&self, id: i64, title: &str) -> String {
+        match (title, self.pending.get(&id)) {
+            ("", Some((_, _, name))) => name.clone(),
+            ("", None) => UNNAMED.into(),
+            _ => title.into(),
+        }
+    }
+
+    pub(super) fn current_name(&self) -> String {
+        match self.current {
+            Some(Current::Saved(id)) => self.name_of(id, &self.title),
+            _ => UNNAMED.into(),
+        }
+    }
+
+    /// A reply is being written, here or by another process.
+    pub(super) fn replying(&self, id: i64) -> bool {
+        self.pending.contains_key(&id) || self.listed.iter().any(|c| c.id == id && c.busy)
     }
 
     fn select(&mut self, current: Current, scope: Scope, choice: (String, String)) {
@@ -187,6 +224,71 @@ impl App {
         self.open_chat(current)
     }
 
+    /// Shows a conversation from the sidebar, opening its project first.
+    pub(super) fn switch_chat(&mut self, project: &Path, id: i64) -> Result<()> {
+        self.layout.max = false;
+        if self.project.as_deref() == Some(project) {
+            self.open_chat(Current::Saved(id))
+        } else {
+            self.open_at(project, Some(id))
+        }
+    }
+
+    pub(super) fn rename_chat(&mut self, id: i64, title: &str) -> Result<()> {
+        let db = self.db.as_ref().context("运行库不可用")?;
+        db.rename_conversation(id, title)?;
+        if self.chat.current == Some(Current::Saved(id)) {
+            self.chat.title = title.trim().into();
+        }
+        self.chat.listed_at = None;
+        Ok(())
+    }
+
+    pub(super) fn delete_chat(&mut self, id: i64) -> Result<()> {
+        let db = self.db.as_ref().context("运行库不可用")?;
+        db.delete_conversation(id)?;
+        self.chat.listed_at = None;
+        self.chat
+            .drafts
+            .retain(|(key, _)| *key != Current::Saved(id));
+        if self.chat.current == Some(Current::Saved(id)) {
+            self.leave_chat();
+        }
+        Ok(())
+    }
+
+    /// Moves off a conversation that no longer exists.
+    fn leave_chat(&mut self) {
+        self.chat.current = None;
+        self.chat.composer = None;
+        self.open_latest_chat();
+    }
+
+    /// Keeps the sidebar's list current: on every change, and by the clock for
+    /// its ages and for replies other processes are writing.
+    pub(super) fn refresh_chats(&mut self, ctx: &egui::Context) -> Result<()> {
+        let Some(db) = self.db.as_ref() else {
+            return Ok(());
+        };
+        let version = self.work.version.unwrap_or_default();
+        let wait = if self.chat.listed.iter().any(|c| c.busy) {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(30)
+        };
+        ctx.request_repaint_after(wait);
+        if self
+            .chat
+            .listed_at
+            .is_some_and(|(seen, at)| seen == version && at.elapsed() < wait)
+        {
+            return Ok(());
+        }
+        self.chat.listed_at = Some((version, Instant::now()));
+        self.chat.listed = db.conversations(None)?;
+        Ok(())
+    }
+
     /// Reads what is new in the current conversation.
     pub(super) fn sync_chat(&mut self) -> Result<()> {
         let version = self.work.version.unwrap_or_default();
@@ -197,7 +299,12 @@ impl App {
             return Ok(());
         };
         let db = self.db.as_ref().context("运行库不可用")?;
-        self.chat.title = db.conversation(id)?.title;
+        // Deleted by another process.
+        let Ok(conversation) = db.conversation(id) else {
+            self.leave_chat();
+            return Ok(());
+        };
+        self.chat.title = conversation.title;
         self.chat.messages = db.messages(id)?;
         self.chat.version = Some(version);
 
@@ -267,15 +374,15 @@ impl App {
         else {
             return;
         };
+        let name = self.chat.current_name();
         let heading = match &scope {
             Scope::Node {
                 node_id, run_id, ..
             } => format!(
-                "节点对话 · {} · {}",
-                node_id,
+                "{name}  ·  {node_id} · {}",
                 run_id.map_or("工作流定义".into(), |r| format!("#{r}"))
             ),
-            Scope::Architect { .. } => "对话建图".into(),
+            Scope::Architect { .. } => name,
         };
         let hint = if matches!(scope, Scope::Architect { .. }) {
             "描述目标、步骤和验收条件。提案确认后才会写入 workflows 目录。"
@@ -290,17 +397,17 @@ impl App {
         let mut send = false;
         let can_replay = self.work.run_id.is_some() && self.job.is_none() && !self.work.busy();
         let previewing = self.work.preview;
+        let idle = !saved.is_some_and(|id| self.chat.replying(id));
         let Some(editor) = self.chat.composer.as_mut() else {
             return;
         };
         let editor_id = saved.map_or("draft".into(), |id| id.to_string());
-        let idle = saved.is_none_or(|id| !self.chat.pending.contains_key(&id));
         // A readable column in a wide window.
         let column = (well.width() - 18.).min(DOCK_WIDTH);
         let inner = Rect::from_center_size(well.center(), vec2(column, well.height() - 16.));
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.set_width(column);
-            ui.label(title(t, heading, 14.));
+            ui.add(egui::Label::new(title(t, heading, 14.)).truncate());
             let history = (ui.available_height() - editor.height - 8.).max(70.);
             egui::ScrollArea::vertical()
                 .id_salt(("chat_history", &editor_id))
@@ -313,13 +420,13 @@ impl App {
                         ui.weak(hint);
                     }
                     for m in &self.chat.messages {
-                        ui.add_space(6.);
-                        let name = match m.message.role {
-                            Speaker::User => "你",
-                            Speaker::Assistant => "助手",
-                        };
-                        ui.label(title(t, name, 12.));
-                        prose_block(ui, ("message", m.id), &m.message.content);
+                        ui.add_space(10.);
+                        match m.message.role {
+                            Speaker::User => user_block(ui, ("message", m.id), &m.message.content),
+                            Speaker::Assistant => {
+                                prose_block(ui, ("message", m.id), &m.message.content)
+                            }
+                        }
                         if let Some(p) = &m.message.proposal_json {
                             let response = ui.push_id(m.id, |ui| {
                                 proposal_card(
@@ -337,9 +444,17 @@ impl App {
                             }
                         }
                     }
-                    if let Some((_, text, _)) = saved.and_then(|id| self.chat.pending.get(&id)) {
-                        ui.label(title(t, "你", 12.));
-                        prose_block(ui, "pending", text);
+                    // What was asked here shows until the reply's process has
+                    // stored it.
+                    if let Some((_, text, _)) = saved.and_then(|id| self.chat.pending.get(&id))
+                        && !self.chat.messages.last().is_some_and(|m| {
+                            m.message.role == Speaker::User && m.message.content == *text
+                        })
+                    {
+                        ui.add_space(10.);
+                        user_block(ui, "pending", text);
+                    }
+                    if !idle {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.weak("正在回复…");
@@ -394,6 +509,7 @@ impl App {
                 id
             }
         };
+        self.chat.listed_at = None;
         ensure!(!self.chat.pending.contains_key(&id), "正在回复");
         // Untouched selectors stay unsaved, so the conversation keeps
         // following its node.
@@ -454,6 +570,18 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// What the user said, set off from the replies.
+fn user_block(ui: &mut Ui, id: impl std::hash::Hash, text: &str) {
+    egui::Frame::new()
+        .fill(theme(ui.ctx()).chip)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            prose_block(ui, id, text);
+        });
 }
 
 enum Choice {
@@ -599,6 +727,7 @@ mod tests {
         )?;
         // An imported history entry can be inspected, but cannot grant apply authority.
         assert!(db.apply(root.path(), id, Apply::Workflow, &|_| {}).is_err());
+        db.rename_conversation(conversation, "三步流程方案")?;
         app.open_latest_chat();
         for palette in THEMES {
             apply_theme(&ctx, palette);
@@ -627,7 +756,7 @@ mod tests {
                         })
                         .collect();
                 }
-                for caption in ["对话建图", "确认并保存工作流", "发送"] {
+                for caption in ["三步流程方案", "确认并保存工作流", "发送"] {
                     assert!(
                         labels.iter().any(|l| l.contains(caption)),
                         "缺少 {caption} {labels:?}"
