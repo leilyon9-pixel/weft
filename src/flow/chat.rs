@@ -1,6 +1,6 @@
 //! Model turns and separately authorized, version-checked proposals.
 use super::*;
-use crate::effort;
+use crate::{effort, service_tier};
 use serde::Serialize;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -41,6 +41,27 @@ const INSTRUCTIONS: &str = concat!(
     r#"","effort":"medium"},"nodes":[{"id":"plan","title":"方案","kind":"agent","reads":["run.requirement"],"gives":{"plan":"方案正文"}},{"id":"approve","title":"确认","kind":"human","reads":["plan.plan"],"on_fail":{"goto":"plan","max":2,"send":["approve.comment"]}},{"id":"check","title":"检查","kind":"command","reads":["approve.constraints"],"run":["version"]}],"commands":{"version":["git","--version"]}}。
 reads 推导依赖，节点 ID 只用英文字母数字及 - _。agent 用 gives 描述交付字段，writes 表示这一步交付代码改动并产生 changes，commands 是写进提示词的项目常用命令，只能引用工作流已定义的命令。human 输出 constraints（通过时生效的补充约束）和 comment（备注或打回意见），command 输出 log。不要猜测新命令，优先查阅工程文件。"#
 );
+
+/// The service tier of the next turn on `model`, in the order of `chat_choice`.
+/// A saved or node tier that `model` cannot take falls back to `follow`; one
+/// asked for now is returned as is, for the caller to check.
+pub fn chat_tier(
+    agent: Option<&Agent>,
+    saved: (&str, &str),
+    model: &str,
+    requested: Option<&str>,
+) -> String {
+    if let Some(tier) = requested {
+        return tier.into();
+    }
+    let saved_tier =
+        Some(saved.1).filter(|tier| !tier.is_empty() && (saved.0.is_empty() || saved.0 == model));
+    saved_tier
+        .or(agent.map(|agent| agent.service_tier.as_str()))
+        .filter(|tier| service_tier::check("auto", model, tier).is_ok())
+        .unwrap_or(service_tier::FOLLOW)
+        .into()
+}
 
 /// The model and level of the next turn: what is asked for now, else what the
 /// conversation saved, else the node's, or `DEFAULT_MODEL` at medium.
@@ -297,6 +318,7 @@ impl Flow {
         title: &str,
         model: Option<&str>,
         effort: Option<&str>,
+        tier: Option<&str>,
     ) -> Result<Conversation> {
         if let Scope::Node {
             project,
@@ -319,11 +341,18 @@ impl Flow {
                 ),
             }
         }
+        if let Some(tier) = tier {
+            match model {
+                Some(model) => service_tier::check("auto", model, tier)?,
+                None => service_tier::check_known(tier)?,
+            }
+        }
         let id = self.store.create_conversation(
             scope,
             title,
             model.unwrap_or_default(),
             effort.unwrap_or_default(),
+            tier.unwrap_or_default(),
         )?;
         self.conversation(id)
     }
@@ -404,7 +433,7 @@ impl Flow {
     pub fn latest_or_create(&self, scope: &Scope) -> Result<i64> {
         match self.latest_conversation(scope)? {
             Some(id) => Ok(id),
-            None => self.store.create_conversation(scope, "", "", ""),
+            None => self.store.create_conversation(scope, "", "", "", ""),
         }
     }
 
@@ -413,13 +442,15 @@ impl Flow {
         self.store.delete_conversation(id)
     }
 
-    /// Asks in a conversation and waits for the reply. A model or level left
-    /// out follows `chat_choice`; one given is saved with the conversation.
+    /// Asks in a conversation and waits for the reply. A model, level or tier
+    /// left out follows `chat_choice` and `chat_tier`; one given is saved with
+    /// the conversation.
     pub fn send(
         &self,
         id: i64,
         model: Option<&str>,
         effort: Option<&str>,
+        tier: Option<&str>,
         text: &str,
     ) -> Result<SavedMessage> {
         ensure!(!text.trim().is_empty(), "对话内容不能为空");
@@ -500,13 +531,17 @@ impl Flow {
         };
         let saved = (conversation.model.as_str(), conversation.effort.as_str());
         let (used_model, used_effort) = chat_choice(agent, saved, model, effort);
+        let saved = (conversation.model.as_str(), conversation.service_tier.as_str());
+        let used_tier = chat_tier(agent, saved, &used_model, tier);
         effort::check("auto", &used_model, &used_effort)?;
+        service_tier::check("auto", &used_model, &used_tier)?;
         self.store.entitle(id, text)?;
         let prompt = json!({"context":context,"history":recent,"user":text}).to_string();
         let (content, change) = agent::chat(
             &cwd,
             &used_model,
             &used_effort,
+            &used_tier,
             INSTRUCTIONS,
             &prompt,
             tool,
@@ -539,16 +574,22 @@ impl Flow {
             content,
             proposal_json,
         };
-        // Only what was picked is saved, and a new model drops the old level.
+        // Only what was picked is saved, and a new model drops the old level
+        // and tier. A saved tier the turn could not use is dropped too.
         let kept_model = model.unwrap_or(&conversation.model);
         let same_model = conversation.model.is_empty() || kept_model == conversation.model;
         let kept_effort = effort.unwrap_or(if same_model { &conversation.effort } else { "" });
+        let kept_tier = tier.unwrap_or(if same_model && used_tier == conversation.service_tier {
+            &conversation.service_tier
+        } else {
+            ""
+        });
         let reply = self.store.save_turn(
             id,
             text,
             &message,
             history.last().map(|m| m.id),
-            (kept_model, kept_effort),
+            (kept_model, kept_effort, kept_tier),
         )?;
         self.messages(id)?
             .into_iter()

@@ -1640,7 +1640,7 @@ fn conversations_reply_side_by_side_and_each_takes_one_turn() -> Result<()> {
     let scope = weft::flow::Scope::Architect {
         project: lab.path("product"),
     };
-    let new = || db.create_conversation(&scope, "", None, None);
+    let new = || db.create_conversation(&scope, "", None, None, None);
     let (a, b) = (new()?.id, new()?.id);
     let send = |id: i64, text: &str| -> Result<Child> {
         Ok(lab
@@ -1728,6 +1728,7 @@ fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()>
             conversation,
             model: Some("google/gemini-offline".into()),
             effort: Some("medium".into()),
+            service_tier: None,
             text: "设计流程".into(),
         },
     )?;
@@ -3453,5 +3454,211 @@ fn no_variable_can_move_a_cli_or_command_off_the_subscription() -> Result<()> {
         run(lab.command(&START), false, present)?;
         check(&sessions, present, &own)?;
     }
+    Ok(())
+}
+
+#[test]
+fn a_codex_service_tier_reaches_every_turn_and_a_missing_fast_tier_is_reported() -> Result<()> {
+    let gpt = "openai-codex/gpt-6.2-sol";
+    let claude = "anthropic/claude-haiku-5-5";
+    // The mock treats this one as Codex treats a model without the fast tier.
+    let slow = "openai-codex/gpt-no-fast";
+    let notice = "该模型不支持快速档，已按普通档运行";
+    let lab = Lab::new(json!([
+        {"id": "inherit", "title": "继承", "kind": "agent",
+            "reads": ["run.requirement"], "gives": {"report": "报告"}},
+        {"id": "standard", "title": "普通", "kind": "agent",
+            "reads": ["inherit.report"], "gives": {"report": "报告"},
+            "agent": {"executor": "auto", "model": gpt, "effort": "low", "service_tier": "standard"}},
+        {"id": "follow", "title": "跟随", "kind": "agent",
+            "reads": ["standard.report"], "gives": {"report": "报告"},
+            "agent": {"executor": "auto", "model": slow, "effort": "low", "service_tier": "follow"}},
+        {"id": "unsupported", "title": "无快速档", "kind": "agent",
+            "reads": ["follow.report"], "gives": {"report": "报告"},
+            "agent": {"executor": "auto", "model": slow, "effort": "low", "service_tier": "fast"}}
+    ]))?;
+    let workflow = lab.path("workflow");
+    let workflow_arg = workflow.to_str().unwrap();
+    let file = workflow.join("workflow.json");
+    let mut manifest: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+    manifest["agent"] =
+        json!({"executor": "auto", "model": gpt, "effort": "low", "service_tier": "fast"});
+    write(&file, &serde_json::to_string_pretty(&manifest)?)?;
+
+    // Each model turn appends its arguments.
+    write(
+        &lab.path("codex.mjs"),
+        r#"
+        import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+        const args = process.argv.slice(2);
+        if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
+        appendFileSync(new URL("./turns.jsonl", import.meta.url), JSON.stringify(args) + "\n");
+        const schema = JSON.parse(readFileSync(args[args.indexOf("--output-schema") + 1], "utf8"));
+        const reply = schema.properties.action
+            ? {action: "reply", text: "好", proposal_json: ""} : {report: "OK"};
+        const error = (message) =>
+            console.log(JSON.stringify({type:"item.completed",item:{id:"e",type:"error",message}}));
+        error("Another warning that is not about tiers.");
+        if (args[args.indexOf("-m") + 1] === "gpt-no-fast") {
+            error("Configured service tier `priority` is not advertised as supported for model `gpt-no-fast` and will be omitted from requests.");
+        }
+        writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify(reply));
+        console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:1,output_tokens:1}}));
+        "#,
+    )?;
+    write(
+        &lab.path("claude.mjs"),
+        r#"
+        import { readFileSync } from "node:fs";
+        const args = process.argv.slice(2);
+        if (args[0] === "auth") {
+            console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
+            process.exit(0);
+        }
+        const schema = args[args.indexOf("--json-schema") + 1];
+        const reply = schema.includes("proposal_json")
+            ? {action: "reply", text: "好", proposal_json: ""} : {report: "OK"};
+        console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
+        console.log(JSON.stringify({type:"result",is_error:false,structured_output:reply}));
+        "#,
+    )?;
+    let product = lab.path("product");
+    let flow = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(lab
+            .command_with(
+                ["--project", product.to_str().unwrap()],
+                &[&["--json", "flow"], args].concat(),
+            )
+            .env("WEFT_CODEX", lab.path("codex.mjs"))
+            .env("WEFT_CLAUDE", lab.path("claude.mjs"))
+            .output()?)
+    };
+    let ok = |args: &[&str]| -> Result<Value> {
+        let output = flow(args)?;
+        ensure!(
+            output.status.success(),
+            "{args:?}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let refused = |args: &[&str]| -> Result<()> {
+        let output = flow(args)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        ensure!(!output.status.success(), "{args:?} 应该报错\n{text}");
+        assert!(text.contains("服务档"), "{args:?}\n{text}");
+        Ok(())
+    };
+    // The tier arguments of each turn since the last look.
+    let turns = || -> Result<Vec<Vec<String>>> {
+        let log = lab.path("turns.jsonl");
+        let text = fs::read_to_string(&log)?;
+        fs::remove_file(log)?;
+        text.lines()
+            .map(|line| {
+                let args: Vec<String> = serde_json::from_str(line)?;
+                Ok(args
+                    .into_iter()
+                    .filter(|a| a.starts_with("service_tier") || a.contains("fast_mode"))
+                    .collect())
+            })
+            .collect()
+    };
+    let fast: &[&str] = &["service_tier=\"priority\"", "features.fast_mode=true"];
+    let standard: &[&str] = &["service_tier=\"default\""];
+    let follow: &[&str] = &[];
+
+    // A run: the default, a node of its own, following, and a model that lacks fast.
+    let started = flow(&START)?;
+    let progress = String::from_utf8_lossy(&started.stderr).into_owned();
+    ensure!(started.status.success(), "{progress}");
+    assert_eq!(turns()?, [fast, standard, follow, fast]);
+    assert!(progress.contains(notice), "{progress}");
+    for (node, noted) in [("inherit", false), ("follow", false), ("unsupported", true)] {
+        let shown = lab.invoke(&["show", "1", node, "--events"], 0)?;
+        assert_eq!(shown["steps"][0]["status"], "通过", "{shown}");
+        assert_eq!(shown.to_string().contains(notice), noted, "{node}: {shown}");
+    }
+
+    // Trials.
+    let case = lab.path("case");
+    let case = case.to_str().unwrap();
+    ok(&["export-case", "1", "inherit", "--out", case])?;
+    let report = ok(&["try", "--case", case])?;
+    assert_eq!(report["service_tier"], "fast");
+    assert_eq!(turns()?, [fast]);
+    let report = ok(&["try", "--case", case, "--service-tier", "standard"])?;
+    assert_eq!(report["changed"], json!(["service_tier"]));
+    assert_eq!(turns()?, [standard]);
+    let report = ok(&["try", "--case", case, "--service-tier", "follow"])?;
+    assert_eq!(report["service_tier"], Value::Null);
+    assert_eq!(turns()?, [follow]);
+    let report = ok(&["try", "--case", case, "--model", slow])?;
+    assert_eq!(report["notice"], notice);
+    assert_eq!(report["trial"]["passed"], true);
+    turns()?;
+    let report = ok(&["try", "--case", case, "--model", claude])?;
+    assert_eq!(report["service_tier"], Value::Null);
+    refused(&["try", "--case", case, "--model", claude, "--service-tier", "fast"])?;
+
+    // Conversations follow their node until they are given a tier.
+    let chat = |extra: &[&str]| {
+        ok(&[&["chat", workflow_arg, "inherit", "--message", "问"], extra].concat())
+    };
+    let saved = || -> Result<Value> {
+        Ok(ok(&["conversations"])?["conversations"][0]["service_tier"].clone())
+    };
+    chat(&["--model", gpt])?;
+    assert_eq!(saved()?, "");
+    chat(&["--service-tier", "standard"])?;
+    chat(&[])?;
+    assert_eq!(saved()?, "standard");
+    chat(&["--service-tier", "follow"])?;
+    chat(&[])?;
+    assert_eq!(turns()?, [fast, standard, standard, follow, follow]);
+    let reply = chat(&["--model", slow, "--service-tier", "fast"])?;
+    assert!(reply["content"].as_str().unwrap().contains(notice), "{reply}");
+    turns()?;
+    chat(&["--model", claude])?;
+    assert_eq!(saved()?, "");
+    refused(&["chat", workflow_arg, "inherit", "--message", "问", "--service-tier", "fast"])?;
+    let id = ok(&["conversation", "new", "--model", gpt, "--service-tier", "fast"])?["id"].to_string();
+    ok(&["conversation", "send", &id, "--message", "问"])?;
+    assert_eq!(turns()?, [fast]);
+    let listed = lab.command_with(["--project", product.to_str().unwrap()], &["flow", "conversations"]);
+    let listed = { listed }.output()?;
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.contains("服务档 快速（fast）"), "{listed}");
+    // Picked before any model, it is dropped by a model that cannot take it.
+    let early = ok(&["conversation", "new", "--service-tier", "fast"])?["id"].to_string();
+    ok(&["conversation", "send", &early, "--model", claude, "--message", "问"])?;
+    assert_eq!(saved()?, "");
+    // A saved fast tier does not stand in the way of another provider.
+    ok(&["conversation", "send", &id, "--model", claude, "--message", "问"])?;
+    refused(&["conversation", "new", "--model", claude, "--service-tier", "standard"])?;
+    refused(&["architect", "--model", claude, "--message", "问", "--service-tier", "fast"])?;
+
+    // Editing the definition.
+    let node_tier = |node: usize| -> Result<Value> {
+        let manifest: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+        Ok(manifest["nodes"][node]["agent"]["service_tier"].clone())
+    };
+    ok(&["edit", workflow_arg, "inherit", "--service-tier", "standard"])?;
+    assert_eq!(node_tier(0)?, "standard");
+    let view = ok(&["view", workflow_arg])?;
+    assert!(view.to_string().contains(r#""service_tier":"standard""#), "{view}");
+    ok(&["edit", workflow_arg, "inherit", "--service-tier", "follow"])?;
+    assert_eq!(node_tier(0)?, Value::Null);
+    ok(&["edit", workflow_arg, "standard", "--model", claude])?;
+    assert_eq!(node_tier(1)?, Value::Null);
+    refused(&["edit", workflow_arg, "standard", "--service-tier", "fast"])?;
+    refused(&["edit", workflow_arg, "follow", "--service-tier", "turbo"])?;
+
+    // Written by hand, an unsupported tier fails the check before any run.
+    let mut manifest: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+    manifest["nodes"][1]["agent"]["service_tier"] = json!("fast");
+    write(&file, &serde_json::to_string_pretty(&manifest)?)?;
+    refused(&["check", workflow_arg, "--product", product.to_str().unwrap()])?;
     Ok(())
 }

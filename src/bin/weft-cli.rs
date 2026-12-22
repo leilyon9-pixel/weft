@@ -27,17 +27,19 @@ const HELP: &str = "Weft 命令行
   flow list                        所有运行及状态、累计用量和费用
   flow show RUN [NODE] [--events]  节点状态、输入产出和按步骤排列的事件
   flow rerun RUN NODE              还原到节点开始前，从这里重跑
-  flow chat WORKFLOW NODE [--run RUN] [--model PROVIDER/MODEL] [--effort LEVEL] --message TEXT
-  flow architect [--model PROVIDER/MODEL] [--effort LEVEL] --message TEXT
+  flow chat WORKFLOW NODE [--run RUN] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT
+  flow architect [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT
                                  对话，接着最近一个，没有则新建；TEXT 为 - 时读取标准输入
                                  对话里没有存过模型时须给 --model
                                  LEVEL 为推理强度，可选值随模型而定；省略时节点对话
                                  跟随节点，建图对话用 medium；给过的值随对话保存
+                                 TIER 为 Codex 服务档 follow（默认，跟随用户设置）、standard
+                                 或 fast，只有 Codex 模型能选后两个
   flow conversations [--all]       当前工程（--all 为全部）的对话
-  flow conversation new [WORKFLOW NODE [--run RUN]] [--title T] [--model M] [--effort LEVEL]
+  flow conversation new [WORKFLOW NODE [--run RUN]] [--title T] [--model M] [--effort LEVEL] [--service-tier TIER]
   flow conversation rename ID TITLE
   flow conversation delete ID      从列表移除，内容仍留在本机运行库
-  flow conversation send ID [--model M] [--effort LEVEL] --message TEXT
+  flow conversation send ID [--model M] [--effort LEVEL] [--service-tier TIER] --message TEXT
                                  在指定对话里发消息
   flow apply MESSAGE_ID workflow|rerun|ignore
                                  保存提案、仅本次应用并重跑或忽略
@@ -49,14 +51,14 @@ const HELP: &str = "Weft 命令行
                                  在工作流中自由增删节点、拆为本地副本与自由编辑连线
   flow extract-role WORKFLOW NODE --as ROLE_ID [--version VER]
                                  从已有节点提取共享角色定义到 roles/<ROLE_ID>/
-  flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL]
-                                 修改节点正文、订阅模型或推理强度
+  flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER]
+                                 修改节点正文、订阅模型、推理强度或服务档
   flow view WORKFLOW               导出定义、正文与推导边
   flow preview WORKFLOW NODE [--run RUN] [--product PATH]
                                  预览实际送入模型的三层上下文（不调用模型）
   flow export-case RUN NODE [--attempt N] --out DIR
                                  从运行步骤导出固定快照与输入原件的试跑样例
-  flow try --case DIR [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL]
+  flow try --case DIR [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER]
                                  在隔离目录单变量独立试跑节点，不修改原运行
   flow save FILE [--dir PATH]      保存 view 的 JSON，默认写入工程 workflows/<名称>
   flow messages SCOPE [--append FILE]

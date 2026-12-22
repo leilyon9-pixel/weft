@@ -68,6 +68,12 @@ Claude 的模型列表以官方 CLI 启动时报告的账号可用模型为准�
 
 `off` 表示不传参数，沿用客户端自己的设置。省略 `--effort` 时：`edit` 和 `try` 保留原值，节点对话跟随节点（换了不支持该强度的模型时取默认值），建图对话用 `medium`。换模型不会改写已保存的强度；不受支持时 `flow check` 和界面会指出，改选后才能运行。
 
+## Codex 服务档
+
+由 Codex 运行的模型可以选服务档：`follow`（默认，跟随我的设置）、`standard`（普通）、`fast`（快速）。跟随时不给 Codex 传参数；普通和快速盖过你在 Codex 里的设置。CLI 的 `flow edit`、`flow chat`、`flow architect`、`flow conversation new|send`、`flow try` 用 `--service-tier`；节点定义和工作流默认配置写在 `workflow.json` 的 `agent.service_tier`，跟随时不写。界面暂无选择框。
+
+省略时 `edit` 和 `try` 保留原值，对话先用自己记住的值，节点对话再跟随节点。其他模型设 `standard` 或 `fast` 会报错；只换模型而新模型不由 Codex 运行时自动回到跟随。Codex 模型不支持快速档时照常按普通档运行，并在步骤事件和进度、对话回复或试跑结果里注明。旧版 Weft 读不了带 `service_tier` 的定义、运行快照和试跑样例。
+
 `ready` 表示通过凭据检查。模型可用性和剩余额度仍以实际请求为准。若出现 HTTP 429，查看「Loop 过程」中的错误，等额度恢复后再继续。模型进程和工作流命令拿不到能改走按量计费或别的服务商的环境变量（密钥、令牌、服务商开关、接口地址），Claude 报告额外用量时默认中断。用量和估算费用供排查，实际扣费以提供方为准。
 
 ## 从画布开始

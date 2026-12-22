@@ -40,6 +40,7 @@ fn send(
     conversation: i64,
     model: Option<&str>,
     effort: Option<&OsStr>,
+    tier: Option<&OsStr>,
     message: Option<&OsStr>,
 ) -> Result<Output> {
     let message = utf8(message.context("缺少 --message")?)?;
@@ -52,6 +53,7 @@ fn send(
         conversation,
         model,
         effort.map(utf8).transpose()?,
+        tier.map(utf8).transpose()?,
         &text,
     )?;
     let mut display = saved.message.content.clone();
@@ -88,12 +90,17 @@ fn describe_conversation(c: &flow::Conversation, with_project: bool) -> String {
             value.to_owned()
         }
     };
+    let service_tier = match c.service_tier.as_str() {
+        "" => String::new(),
+        tier => format!("  ·  服务档 {}", weft::service_tier::label(tier)),
+    };
     let mut line = format!(
-        "#{}  {}  ·  {about}  ·  模型 {}  ·  强度 {}  ·  {}",
+        "#{}  {}  ·  {about}  ·  模型 {}  ·  强度 {}{}  ·  {}",
         c.id,
         c.title,
         or_default(&c.model),
         or_default(&c.effort),
+        service_tier,
         c.updated
     );
     if c.busy {
@@ -116,9 +123,9 @@ fn conversation(args: &[OsString], project: &Path) -> Result<Output> {
     };
     match action.to_str() {
         Some("new") => {
-            let usage = "flow conversation new [WORKFLOW NODE [--run RUN]] [--title T] [--model PROVIDER/MODEL] [--effort LEVEL]";
-            let (positional, [run, title, model, effort]) =
-                parse_command_args(rest, ["--run", "--title", "--model", "--effort"])?;
+            let usage = "flow conversation new [WORKFLOW NODE [--run RUN]] [--title T] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER]";
+            let (positional, [run, title, model, effort, tier]) =
+                parse_command_args(rest, ["--run", "--title", "--model", "--effort", "--service-tier"])?;
             let node = match positional[..] {
                 [] => None,
                 [path, node] => Some((path, node)),
@@ -130,6 +137,7 @@ fn conversation(args: &[OsString], project: &Path) -> Result<Output> {
                 title.map(utf8).transpose()?.unwrap_or_default(),
                 model.map(utf8).transpose()?,
                 effort.map(utf8).transpose()?,
+                tier.map(utf8).transpose()?,
             )?))
         }
         Some("rename") => {
@@ -149,11 +157,11 @@ fn conversation(args: &[OsString], project: &Path) -> Result<Output> {
             ))
         }
         Some("send") => {
-            let (positional, [model, effort, message]) =
-                parse_command_args(rest, ["--model", "--effort", "--message"])?;
+            let (positional, [model, effort, tier, message]) =
+                parse_command_args(rest, ["--model", "--effort", "--service-tier", "--message"])?;
             let [id] = exact(
                 positional,
-                "flow conversation send ID [--model PROVIDER/MODEL] [--effort LEVEL] --message TEXT",
+                "flow conversation send ID [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT",
             )?;
             let id = run_id(id)?;
             send(
@@ -161,6 +169,7 @@ fn conversation(args: &[OsString], project: &Path) -> Result<Output> {
                 id,
                 model.map(utf8).transpose()?,
                 effort,
+                tier,
                 message,
             )
         }
@@ -174,19 +183,19 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
     };
     match name.to_str() {
         Some("chat" | "architect") => {
-            let (args, [run, model, effort, message]) =
-                parse_command_args(rest, ["--run", "--model", "--effort", "--message"])?;
+            let (args, [run, model, effort, tier, message]) =
+                parse_command_args(rest, ["--run", "--model", "--effort", "--service-tier", "--message"])?;
             let scope = if name == "architect" {
                 let [] = exact(
                     args,
-                    "flow architect --model MODEL [--effort LEVEL] --message TEXT",
+                    "flow architect --model MODEL [--effort LEVEL] [--service-tier TIER] --message TEXT",
                 )?;
                 anyhow::ensure!(run.is_none(), "建图不指定 --run");
                 scope(project, None, None)?
             } else {
                 let [path, node] = exact(
                     args,
-                    "flow chat WORKFLOW NODE [--run RUN] --model MODEL [--effort LEVEL] --message TEXT",
+                    "flow chat WORKFLOW NODE [--run RUN] --model MODEL [--effort LEVEL] [--service-tier TIER] --message TEXT",
                 )?;
                 scope(project, Some((path, node)), run)?
             };
@@ -206,7 +215,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 Some(id) => id,
                 None => flow.latest_or_create(&scope)?,
             };
-            send(&flow, id, model, effort, message)
+            send(&flow, id, model, effort, tier, message)
         }
         Some("conversations") => {
             let all = match rest {
@@ -325,15 +334,15 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             ))
         }
         Some("edit") => {
-            let (positional, [body, model, effort]) =
-                parse_command_args(rest, ["--body", "--model", "--effort"])?;
+            let (positional, [body, model, effort, tier]) =
+                parse_command_args(rest, ["--body", "--model", "--effort", "--service-tier"])?;
             let [path, node] = exact(
                 positional,
-                "flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL]",
+                "flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER]",
             )?;
             anyhow::ensure!(
-                body.is_some() || model.is_some() || effort.is_some(),
-                "请指定 --body、--model 或 --effort"
+                body.is_some() || model.is_some() || effort.is_some() || tier.is_some(),
+                "请指定 --body、--model、--effort 或 --service-tier"
             );
             let path = Path::new(path);
             let original = flow::Workflow::load(path)?;
@@ -344,6 +353,9 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 model.map(utf8).transpose()?,
                 effort.map(utf8).transpose()?,
             )?;
+            if let Some(tier) = tier {
+                updated.set_service_tier(utf8(node)?, utf8(tier)?)?;
+            }
             updated.save_checked(path, Some(&original))?;
             Ok(Output::new(json!(updated.view()), "工作流已保存".into()))
         }
@@ -476,9 +488,9 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
         }
         Some("try") => {
             let usage =
-                "flow try --case DIR [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL]";
-            let (positional, [case_dir, body_file, model, effort]) =
-                parse_command_args(rest, ["--case", "--body", "--model", "--effort"])?;
+                "flow try --case DIR [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER]";
+            let (positional, [case_dir, body_file, model, effort, tier]) =
+                parse_command_args(rest, ["--case", "--body", "--model", "--effort", "--service-tier"])?;
             let [] = exact(positional, usage)?;
             let case_dir = std::path::PathBuf::from(case_dir.context("缺少 --case DIR")?);
             let options = flow::TrialOptions {
@@ -486,6 +498,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 body_file: body_file.map(std::path::PathBuf::from),
                 model: model.map(|v| Ok::<_, anyhow::Error>(utf8(v)?.to_owned())).transpose()?,
                 effort: effort.map(utf8).transpose()?.map(str::to_owned),
+                service_tier: tier.map(utf8).transpose()?.map(str::to_owned),
                 timeout_minutes: None,
             };
             let report = flow::run_trial(&options, &progress)?;
@@ -513,6 +526,12 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                     &report.trial.reason
                 }
             );
+            if report.service_tier != weft::service_tier::FOLLOW {
+                let _ = write!(text, "\n服务档：{}", weft::service_tier::label(&report.service_tier));
+            }
+            if let Some(notice) = report.notice {
+                let _ = write!(text, "\n提示：{notice}");
+            }
             if let Some(layer) = report.trial.failure_layer {
                 let _ = write!(text, "\n失败层次：{layer}");
             }

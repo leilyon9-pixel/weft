@@ -390,7 +390,7 @@ mod tests {
             let scope = Scope::Architect {
                 project: project.clone(),
             };
-            db.create_conversation(&scope, title, None, None)
+            db.create_conversation(&scope, title, None, None, None)
         };
         let first = create(&here, "第一个对话")?.id;
         let second = create(&here, "第二个对话")?.id;
