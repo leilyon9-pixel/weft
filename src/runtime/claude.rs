@@ -247,7 +247,7 @@ pub(crate) fn run(
         cmd.arg("--add-dir").arg(dir);
     }
     for file in req.protected {
-        let rule = rule_path(file);
+        let rule = rule_path(&file.path);
         deny.extend(["Read", "Edit", "Write"].map(|tool| format!("{tool}({rule})")));
     }
     let settings = req.dir.join("claude-settings.json");

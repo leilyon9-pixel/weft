@@ -124,7 +124,7 @@ pub struct Output {
     pub fingerprint: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Input {
     pub name: String,
     /// The step that produced it. The requirement comes from no step.

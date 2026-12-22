@@ -38,7 +38,22 @@ pub(crate) struct Config {
     /// Files or directories outside the product that may be read.
     pub readable: Vec<PathBuf>,
     /// Files inside the product the agent must not read.
-    pub protected: Vec<PathBuf>,
+    pub protected: Vec<Protected>,
+}
+
+/// A protected file and the digest of its content when the step began.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Protected {
+    pub path: PathBuf,
+    pub digest: u64,
+}
+
+/// Content digest shared by the engine and node-tools (the same binary).
+pub(crate) fn digest(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 /// Serves MCP over stdin/stdout until the client closes stdin.
@@ -72,9 +87,21 @@ impl Server {
         Ok(Self {
             product: real(&config.product),
             readable: config.readable.iter().map(|p| real(p)).collect(),
-            protected: config.protected.iter().map(|p| real(p)).collect(),
+            protected: config.protected.iter().map(|p| real(&p.path)).collect(),
             config,
         })
+    }
+
+    /// Refuses to read anything once a protected file was changed, deleted or
+    /// moved, so its content cannot be read back from a new place.
+    fn check_protected(&self, tool: &str) -> Result<()> {
+        for file in &self.config.protected {
+            if fs::read(&file.path).map(|bytes| digest(&bytes)).ok() != Some(file.digest) {
+                let rel = self.relative(&file.path);
+                return Err(self.deny(format!("{tool} 被拒：工作流控制文件 {rel} 被改动或移走")));
+            }
+        }
+        Ok(())
     }
 
     fn handle(&self, message: &Value) -> Option<Value> {
@@ -212,6 +239,7 @@ impl Server {
 
     /// Resolves a requested path and checks it may be read.
     fn readable(&self, tool: &str, raw: Option<&str>) -> Result<PathBuf> {
+        self.check_protected(tool)?;
         let raw = raw.unwrap_or(".");
         let path = real(&self.product.join(raw));
         let allowed = path.starts_with(&self.product)
@@ -355,8 +383,39 @@ mod tests {
             denied: dir.join("denied.jsonl"),
             read,
             readable: vec![],
-            protected: vec![product.join("workflows/w/nodes/other.md")],
+            protected: vec![Protected {
+                path: product.join("workflows/w/nodes/other.md"),
+                digest: digest(b"needle secret"),
+            }],
         })
+    }
+
+    #[test]
+    fn nothing_is_readable_after_a_protected_file_was_updated_deleted_or_moved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = server(dir.path(), true)?;
+        let protected = dir.path().join("product/workflows/w/nodes/other.md");
+        let moved = dir.path().join("product/leak.md");
+        let cases: [&dyn Fn() -> std::io::Result<()>; 3] = [
+            &|| fs::write(&protected, "needle changed"),
+            &|| fs::remove_file(&protected),
+            &|| fs::rename(&protected, &moved),
+        ];
+        for tamper in cases {
+            fs::write(&protected, "needle secret")?;
+            let _ = fs::remove_file(&moved);
+            tamper()?;
+            for (tool, args) in [
+                ("read_file", json!({"path": "leak.md"})),
+                ("read_file", json!({"path": "a.txt"})),
+                ("search", json!({"text": "needle"})),
+                ("list_dir", json!({})),
+            ] {
+                let (error, text) = call(&server, tool, args);
+                assert!(error && text.contains("被改动或移走") && !text.contains("secret"), "{text}");
+            }
+        }
+        Ok(())
     }
 
     fn call(server: &Server, name: &str, args: Value) -> (bool, String) {

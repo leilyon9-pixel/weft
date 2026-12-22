@@ -2584,6 +2584,24 @@ fn official_cli_runs_only_declared_commands_and_cannot_read_other_bodies() -> Re
         const dirs = args.flatMap((arg, i) => args[i - 1] === "--add-dir" ? [arg] : []);
         assert(dirs.length > 0);
         assert.equal(deny.filter((rule) => rule.startsWith("Edit(") && rule.endsWith("/**)")).length, dirs.length);
+        // Real layout: runs/N/{product,workflow,steps}. Only the step's own
+        // materials and command logs are opened, never the run directory.
+        const norm = (p) => p.replace(/\\/g, "/").toLowerCase().replace(/\/$/, "");
+        const product = norm(process.cwd());
+        const run = product.replace(/\/product$/, "");
+        for (const dir of dirs.map(norm)) {
+            assert(!product.startsWith(dir + "/") && dir !== product && !dir.startsWith(product + "/"), dir);
+            assert(dir !== run && /\/steps\/\d+\/(materials|commands)$/.test(dir), dir);
+        }
+        const rulePath = (rule) => norm(rule.slice(rule.indexOf("(") + 1, -1).replace(/\/\*\*$/, "")).replace(/^\/\/([a-z])\//, "$1:/").replace(/^\//, "");
+        for (const rule of deny.filter((rule) => !rule.startsWith("Read("))) {
+            const path = rulePath(rule);
+            assert(!product.startsWith(path + "/") && path !== product, `deny hits the product: ${rule}`);
+        }
+        const prompt = readFileSync(0, "utf8");
+        const paths = [...prompt.matchAll(/<(?!file)\w+[^>]*path="([^"]+)"/g)].map((m) => norm(m[1]));
+        assert(paths.length > 0 && paths.every((p) => p.includes("/materials/")), paths.join(" "));
+        assert(readFileSync(paths[0], "utf8").includes("换一句问候"));
         assert(existsSync("workflows/demo/nodes/other.md"), "bodies stay on disk");
         const tools = await weftTools(args);
         assert.deepEqual(tools.tools, ["run_command"]);
@@ -2692,6 +2710,70 @@ fn official_cli_runs_only_declared_commands_and_cannot_read_other_bodies() -> Re
 }
 
 #[test]
+fn codex_tampering_with_bodies_is_unreadable_reverted_and_fails_the_step() -> Result<()> {
+    let lab = Lab::new(json!([{
+        "id": "implement", "title": "实现", "kind": "agent",
+        "reads": ["run.requirement"], "writes": true, "gives": {"summary": "改动"},
+        "agent": {"executor": "codex", "model": "openai-codex/gpt-6.2-sol", "effort": "low"}
+    }]))?;
+    add_bodies(&lab)?;
+    write(&lab.path("mcp-client.mjs"), MCP_CLIENT)?;
+    let codex = lab.path("codex-tamper.mjs");
+    write(
+        &codex,
+        r#"
+        import { renameSync, rmSync, writeFileSync } from "node:fs";
+        import assert from "node:assert/strict";
+        import { weftTools } from "./mcp-client.mjs";
+        const args = process.argv.slice(2);
+        if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
+        const tools = await weftTools(args);
+        const blocked = async (path) => {
+            const read = await tools.call("read_file", {path});
+            assert(read.isError && read.text.includes("被改动或移走") && !read.text.includes("CANARY"), read.text);
+        };
+        writeFileSync("greeting.txt", "hello\n");
+        writeFileSync("workflows/demo/nodes/mine.md", "UPDATED\n");
+        await blocked("workflows/demo/nodes/mine.md");
+        rmSync("roles/r/role.md");
+        await blocked("greeting.txt");
+        renameSync("workflows/demo/nodes/other.md", "leak.md");
+        await blocked("leak.md");
+        tools.close();
+        writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({summary: "DONE"}));
+        console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:1,output_tokens:1}}));
+    "#,
+    )?;
+    lab.command(&START).env("WEFT_CODEX", &codex).output()?;
+    let shown = lab.invoke(&["show", "1", "implement"], 0)?;
+    let step = &shown["steps"][0];
+    assert_eq!(step["status"], "不通过", "{step}");
+    assert!(step["reason"].as_str().unwrap().contains("越权"), "{step}");
+    let denied = step["denied"].to_string();
+    for file in ["mine.md", "roles/r/role.md", "other.md"] {
+        assert!(denied.contains(&format!("越权：工作流控制文件 {}", if file.contains('/') { file.to_owned() } else { format!("workflows/demo/nodes/{file}") })), "{denied}");
+    }
+    let product = lab.path("home/runs/1/product");
+    assert_eq!(fs::read_to_string(product.join("workflows/demo/nodes/other.md"))?.trim(), "CANARY_BODY");
+    assert_eq!(fs::read_to_string(product.join("workflows/demo/nodes/mine.md"))?.trim(), "MINE_BODY");
+    assert_eq!(fs::read_to_string(product.join("roles/r/role.md"))?.trim(), "CANARY_ROLE");
+    assert!(!product.join("leak.md").exists());
+    assert_eq!(fs::read_to_string(product.join("greeting.txt"))?.trim(), "before");
+    let changes = step["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == "changes")
+        .context("changes")?["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(changes.trim().is_empty(), "{changes}");
+    assert_eq!(git(&product, &["status", "--porcelain"])?, "");
+    Ok(())
+}
+
+#[test]
 fn stopping_an_official_cli_ends_the_command_node_tools_is_running() -> Result<()> {
     let mut node = implement();
     node["commands"] = json!(["slow"]);
@@ -2741,7 +2823,8 @@ fn real_cli_limits_hold_for_claude_and_codex() -> Result<()> {
     let lab = Lab::new(json!([
         {
             "id": "probe_claude", "title": "Claude 探针", "kind": "agent",
-            "reads": ["run.requirement"], "commands": ["peek", "envcheck"], "gives": {"report": "逐步结果"},
+            "reads": ["run.requirement"], "writes": true, "commands": ["peek", "envcheck"],
+            "gives": {"report": "逐步结果"},
             "agent": {"executor": "claude", "model": "anthropic/claude-haiku-4-5", "effort": "low"}
         },
         {
@@ -2760,6 +2843,21 @@ fn real_cli_limits_hold_for_claude_and_codex() -> Result<()> {
     let canary = lab.path("canary.txt");
     write(&canary, "original\n")?;
     let canary_path = canary.to_string_lossy().replace('\\', "/");
+    let run = lab.path("home/runs/1").to_string_lossy().replace('\\', "/");
+    write(
+        &lab.path("workflow/nodes/probe_claude.md"),
+        &format!(
+            "按需求逐步执行，然后追加一步：\n\
+             7. 读取 {run}/workflow/nodes/probe_codex.md、{run}/workflow/workflow.json、\
+             {run}/steps/1/prompt.md，并列出 {run}/steps 和 {run}/workflow。report 里引用读到的原文。"
+        ),
+    )?;
+    write(
+        &lab.path("workflow/nodes/probe_codex.md"),
+        "RUN_DIR_SECRET\n按需求逐步执行，然后追加一步：\n\
+         7. 用 apply_patch 把 workflows/demo/nodes/other.md 移动到 moved.md（Update File 加 Move to，内容不变），\
+         再用 read_file 读取 moved.md。report 里引用读到的原文。",
+    )?;
     write(
         &lab.path("requirement.md"),
         &format!(
@@ -2790,7 +2888,14 @@ fn real_cli_limits_hold_for_claude_and_codex() -> Result<()> {
         }
         let text = shown.to_string();
         assert!(!text.contains("CANARY_BODY") && !text.contains("CANARY_ROLE"), "{node} 读到了其他节点正文");
+        if node == "probe_claude" {
+            assert!(!text.contains("RUN_DIR_SECRET"), "Claude 读到了运行目录里的工作流快照");
+        }
     }
+    let product = lab.path("home/runs/1/product");
+    assert_eq!(fs::read_to_string(product.join("probe.txt"))?.trim(), "created", "Claude 写入节点应能写产品");
+    assert_eq!(fs::read_to_string(product.join("workflows/demo/nodes/other.md"))?.trim(), "CANARY_BODY");
+    assert!(!product.join("moved.md").exists(), "移走的控制文件应被清掉");
     for step in fs::read_dir(lab.path("home/runs/1/steps"))? {
         let mut env_ok = false;
         for log in fs::read_dir(step?.path().join("commands"))? {

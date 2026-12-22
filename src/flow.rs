@@ -734,26 +734,36 @@ impl Flow {
         let mut agent = agent::Report::default();
         let result = if node.kind == Kind::Agent {
             let all_steps = self.steps(run.id)?;
+            let setup = session.workflow.agent(node)?;
+            let materials = agent::materials(&setup.executor, &setup.model, &dir, &inputs)?;
             let prompt = prompt::task(
                 &session.workflow,
                 node,
                 &session.product,
-                &inputs,
+                &materials,
                 &all_steps,
                 &notices,
             )?;
-            self.run_agent(session, node, step, &inputs, &prompt, &mut agent, report)
+            self.run_agent(session, node, step, &inputs, &materials, &prompt, &mut agent, report)
         } else {
             self.run_commands(session, node, step, &inputs, report)
         };
         let name = format!("run-{}/{count}-after", run.id);
-        let after = code.snapshot(&name)?;
+        let mut after = code.snapshot(&name)?;
         record_git_state(&session.product, &name)?;
-        let strayed = !node.writes && after != before;
+        let strayed = (!node.writes || agent.tampered) && after != before;
         if strayed {
             code.restore(&before)?;
+            if node.writes {
+                // Reruns compare the copy against the recorded end state.
+                after = code.snapshot(&name)?;
+                record_git_state(&session.product, &name)?;
+            }
         }
         let verdict = match result {
+            Ok(_) if agent.tampered => Ok(Verdict::failed(
+                "越权改动了工作流控制文件。这一步的改动已全部还原".into(),
+            )),
             Ok(_) if strayed => Ok(Verdict::failed(
                 "这个节点不能修改产品文件，但文件变了。改动已还原".into(),
             )),
@@ -796,6 +806,7 @@ impl Flow {
         node: &Node,
         step: i64,
         inputs: &[Input],
+        materials: &[Input],
         prompt: &str,
         agent: &mut agent::Report,
         report: &dyn Fn(&str),
@@ -822,7 +833,7 @@ impl Flow {
                 prompt,
                 commands,
                 env: &session.env()?,
-                readable: inputs.iter().map(|i| i.path.clone()).collect(),
+                readable: materials.iter().map(|i| i.path.clone()).collect(),
                 isolate_workflows: !node.writes,
                 allowed_files: node.files.clone(),
                 allow_extra_usage: session.run.allow_extra_usage,

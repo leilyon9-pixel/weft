@@ -441,6 +441,15 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
             denied: agent_report.denied,
             usage,
         },
+        Ok(()) if agent_report.tampered => TrialOutcome {
+            status: StepStatus::Failed,
+            passed: false,
+            reason: "越权改动了工作流控制文件，已还原".into(),
+            failure_layer: Some("verdict"),
+            outputs: BTreeMap::new(),
+            denied: agent_report.denied,
+            usage,
+        },
         Ok(()) => match &agent_report.outputs {
             None => TrialOutcome {
                 status: StepStatus::Failed,

@@ -1,12 +1,16 @@
 //! Dispatches agent nodes and read-only chats to the resolved executor
 //! (official stateless CLIs by default, with transitional Pi 1.6.1 compatibility).
 
-use super::definition::{Give, Kind, Node, Workflow};
+use super::{
+    Input,
+    definition::{Give, Kind, Node, Workflow},
+};
 use crate::{
     runner::{Limit, Pipe, packaged_with_env, pi_turn},
     runtime::{
         self,
         executor::{self, ExecutorKind},
+        tools,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -126,6 +130,8 @@ pub(super) struct Report {
     pub denied: Vec<String>,
     pub usage: Usage,
     pub extra_usage: bool,
+    /// The agent changed files it may not touch; they were put back.
+    pub tampered: bool,
 }
 
 impl Report {
@@ -144,7 +150,17 @@ pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)
     }
     // Official CLIs have no hook into their tools, so every node is isolated
     // through permission rules (Claude) or node-tools (Codex).
-    let protected = protected_files(job.product, &job.allowed_files)?;
+    let originals = protected_files(job.product, &job.allowed_files)?
+        .into_iter()
+        .map(|path| Ok((fs::read(&path)?, path)))
+        .collect::<Result<Vec<_>>>()?;
+    let protected: Vec<_> = originals
+        .iter()
+        .map(|(bytes, path)| tools::Protected {
+            path: path.clone(),
+            digest: tools::digest(bytes),
+        })
+        .collect();
     if kind == ExecutorKind::Agy {
         agy_scope(job.writes, !job.commands.is_empty())?;
         ensure!(
@@ -182,6 +198,7 @@ pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)
     report.extra_usage |= outcome.extra_usage;
     report.denied.extend(outcome.denied);
     report.denied.extend(executor::tool_denials(job.dir));
+    restore_protected(job.product, &originals, report)?;
     result?;
     if let Some(raw) = outcome.structured {
         report.outputs = Some(executor::validate_delivery(raw, &job.schema)?);
@@ -229,6 +246,59 @@ fn protected_files(product: &Path, allowed_files: &[String]) -> Result<Vec<PathB
             !allowed.contains(&normalize(&rel.to_string_lossy()))
         })
         .collect())
+}
+
+/// Puts back protected files the agent changed, deleted or moved, and marks
+/// the step as overreaching. The caller reverts the rest of the step's changes,
+/// such as a moved copy.
+fn restore_protected(
+    product: &Path,
+    originals: &[(Vec<u8>, PathBuf)],
+    report: &mut Report,
+) -> Result<()> {
+    for (bytes, path) in originals {
+        if fs::read(path).ok().as_ref() == Some(bytes) {
+            continue;
+        }
+        fs::write(path, bytes)?;
+        let rel = path.strip_prefix(product).unwrap_or(path);
+        report.denied.push(format!(
+            "越权：工作流控制文件 {} 被改动、删除或移走，已还原",
+            rel.to_string_lossy().replace('\\', "/")
+        ));
+        report.tampered = true;
+    }
+    Ok(())
+}
+
+/// Copies of this step's materials in a directory that holds nothing else.
+/// Official CLIs can only be given whole directories to read, and the
+/// materials' own directories also hold other nodes' files. Pi reads the
+/// originals as before.
+pub(super) fn materials(
+    executor: &str,
+    model: &str,
+    dir: &Path,
+    inputs: &[Input],
+) -> Result<Vec<Input>> {
+    if executor::resolve(executor, model)?.0 == ExecutorKind::Pi {
+        return Ok(inputs.to_vec());
+    }
+    let materials = dir.join("materials");
+    fs::create_dir_all(&materials)?;
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(index, input)| {
+            let name = input.path.file_name().context("材料没有文件名")?;
+            let copy = materials.join(format!("{}-{}", index + 1, name.to_string_lossy()));
+            fs::copy(&input.path, &copy)?;
+            Ok(Input {
+                path: copy,
+                ..input.clone()
+            })
+        })
+        .collect()
 }
 
 fn collect_files(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {

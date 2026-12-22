@@ -102,7 +102,7 @@ pub(crate) struct Request<'a> {
     /// Declared commands by name, fully expanded. Run only through node-tools.
     pub commands: &'a BTreeMap<&'a str, Vec<String>>,
     /// Files inside the product the agent's own tools must not read.
-    pub protected: &'a [PathBuf],
+    pub protected: &'a [tools::Protected],
     pub schema: &'a Value,
     pub product: &'a Path,
     pub dir: &'a Path,
@@ -196,7 +196,8 @@ pub(crate) fn extra_readable_dirs(product: &Path, readable: &[PathBuf]) -> Vec<P
             continue;
         }
         let canon = tools::real(&dir);
-        if canon.starts_with(&prod) {
+        // Never open the product's own directory or anything above it.
+        if canon.starts_with(&prod) || prod.starts_with(&canon) {
             continue;
         }
         if !dirs.contains(&canon) {
