@@ -176,10 +176,18 @@ const SAME_SCOPE: &str =
     "scope=?1 AND project=?2 AND workflow IS ?3 AND run_id IS ?4 AND node_id IS ?5";
 
 const LIVE: &str =
-    "SELECT *, max(0, unixepoch('now','localtime') - unixepoch(updated)) AS age_seconds
+    "SELECT *, max(0, unixepoch('now','localtime') - unixepoch(updated)) AS age_seconds,
+    (SELECT content FROM messages WHERE scope='node' AND conversation=conversations.id
+     AND role='user' ORDER BY id LIMIT 1) AS opening
     FROM conversations WHERE deleted IS NULL";
 
 const TITLE_CHARS: usize = 40;
+
+/// The title a conversation takes from its first message.
+fn title_from(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or_default();
+    line.chars().take(TITLE_CHARS).collect()
+}
 
 impl Store {
     pub(super) fn open_conversations(&self) -> Result<()> {
@@ -304,10 +312,18 @@ impl Store {
 
     fn conversation_row(&self, r: &Row) -> rusqlite::Result<Conversation> {
         let id = r.get("id")?;
+        let mut title: String = r.get("title")?;
+        // A node conversation goes by its node unless the user named it. Older
+        // versions saved its first message as the title.
+        if r.get::<_, Option<String>>("opening")?
+            .is_some_and(|text| title_from(&text) == title)
+        {
+            title.clear();
+        }
         Ok(Conversation {
             id,
             scope: Key::from_row(r)?.into_scope(),
-            title: r.get("title")?,
+            title,
             model: r.get("model")?,
             effort: r.get("effort")?,
             updated: r.get("updated")?,
@@ -375,13 +391,12 @@ impl Store {
         )
     }
 
-    /// Names an untitled conversation after its first message.
+    /// Names an untitled conversation after its first message. One about a
+    /// node stays untitled, which means the node's title.
     pub fn entitle(&self, id: i64, text: &str) -> Result<()> {
-        let line = text.trim().lines().next().unwrap_or_default();
-        let title: String = line.chars().take(TITLE_CHARS).collect();
         self.db.execute(
-            "UPDATE conversations SET title=? WHERE id=? AND title=''",
-            params![title, id],
+            "UPDATE conversations SET title=? WHERE id=? AND title='' AND scope<>'node'",
+            params![title_from(text), id],
         )?;
         Ok(())
     }

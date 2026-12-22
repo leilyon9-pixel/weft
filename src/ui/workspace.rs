@@ -112,6 +112,7 @@ impl App {
             panel::Detail::Definition
         };
         self.update_status();
+        self.refresh_subject();
         self.sync_inspector()?;
         Ok(())
     }

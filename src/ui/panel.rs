@@ -281,8 +281,8 @@ impl App {
         {
             self.editors.new_workflow = Some(roles::NewWorkflowDialog {
                 name: String::new(),
-                model: "anthropic/claude-sonnet-5-5".into(),
-                effort: weft::effort::default_for("auto", "anthropic/claude-sonnet-5-5").into(),
+                model: weft::flow::DEFAULT_MODEL.into(),
+                effort: weft::effort::default_for("auto", weft::flow::DEFAULT_MODEL).into(),
             });
             return true;
         }

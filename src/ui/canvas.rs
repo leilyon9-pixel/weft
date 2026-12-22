@@ -59,6 +59,8 @@ pub(super) struct Canvas {
     pub(super) connect_from: Option<usize>,
     pub(super) pending_connect: Option<(String, String)>,
     viewport: Option<Rect>,
+    /// The node the conversation on show is about.
+    pub(super) talking: Option<String>,
     pan: Vec2,
     zoom: f32,
     target: Option<usize>,
@@ -81,6 +83,7 @@ impl Default for Canvas {
             connect_from: None,
             pending_connect: None,
             viewport: None,
+            talking: None,
             pan: Vec2::ZERO,
             zoom: 1.,
             target: None,
@@ -567,16 +570,18 @@ impl Canvas {
                 ui.id().with(("graph_node", &node.id)),
                 Sense::click(),
             );
+            let talking = self.talking.as_deref() == Some(node.id.as_str());
             card.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::SelectableLabel,
                     true,
                     selected == Some(i),
                     format!(
-                        "{} · {} · {}",
+                        "{} · {} · {}{}",
                         kind_name(node.kind),
                         node.title,
-                        node.status
+                        node.status,
+                        if talking { " · 正在讨论" } else { "" }
                     ),
                 )
             });
@@ -588,6 +593,7 @@ impl Canvas {
                 self.zoom,
                 selected == Some(i) || self.connect_from == Some(i),
                 card.hovered(),
+                talking,
             );
             focus_ring(ui, &card);
             if card.clicked() {
@@ -730,6 +736,7 @@ fn draw_card(
     zoom: f32,
     selected: bool,
     hovered: bool,
+    talking: bool,
 ) {
     let fill = if selected {
         t.sel
@@ -746,12 +753,22 @@ fn draw_card(
         egui::StrokeKind::Inside,
     );
     let clipped = paint.with_clip_rect(paint.clip_rect().intersect(r.shrink(1.)));
+    // Room the mark of the node under discussion takes from the title.
+    let mark = |center: Pos2, size: f32| {
+        if talking {
+            glyph(&clipped, center, icon::CHAT_CIRCLE, size, t.accent, false);
+            size + 4.
+        } else {
+            0.
+        }
+    };
     // Overview cards are a different composition, not tiny versions of the
     // reading card. Keep one legible line, then hide text at map scale.
     if zoom < 0.90 {
         let center = r.center().y;
         let dot = pos2(r.left() + 10., center);
         status_dot(&clipped, dot, t, &node.status, 3.);
+        let taken = mark(pos2(r.right() - 10., center), 11.);
         if r.width() >= 76. {
             line(
                 &clipped,
@@ -759,7 +776,7 @@ fn draw_card(
                 &node.title,
                 FontId::proportional(12.),
                 t.strong,
-                r.width() - 30.,
+                r.width() - 30. - taken,
             );
         } else if r.width() >= 46. && r.height() >= 17. {
             line(
@@ -781,13 +798,14 @@ fn draw_card(
     };
     glyph(&clipped, at(16., 17.), symbol, 16. * zoom, t.fg2, false);
     let size = 13. * zoom;
+    let taken = mark(pos2(r.right() - 14. * zoom, at(0., 17.).y), 14. * zoom);
     line(
         &clipped,
         at(30., 17.),
         &node.title,
         title_font(size),
         t.strong,
-        r.width() - 42. * zoom,
+        r.width() - 42. * zoom - taken,
     );
     status_dot(&clipped, at(16., 35.), t, &node.status, 3.5 * zoom);
     let info = if node.activity.is_empty() {
@@ -860,6 +878,7 @@ impl App {
         );
         let previous = self.canvas.selected;
         let prev_edge = self.canvas.selected_edge.clone();
+        self.canvas.talking = self.talking_node();
         ui.scope_builder(egui::UiBuilder::new().max_rect(graph), |ui| {
             self.canvas.draw(ui);
         });

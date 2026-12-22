@@ -6,6 +6,8 @@ pub(super) struct Composer {
     prompt: String,
     context: String,
     busy: bool,
+    /// Takes the keyboard when next drawn.
+    focus: bool,
 }
 
 impl Composer {
@@ -15,7 +17,11 @@ impl Composer {
             prompt: String::new(),
             context: format!("{}  ·  新运行", name),
             busy: false,
+            focus: false,
         }
+    }
+    pub(super) fn focus(&mut self) {
+        self.focus = true;
     }
     pub(super) fn clear(&mut self) {
         self.prompt.clear();
@@ -40,7 +46,7 @@ impl Composer {
                 egui::ScrollArea::vertical()
                     .max_height(canvas.height() * 0.60)
                     .show(ui, |ui| {
-                        send = self.composer_body(ui, None);
+                        send = self.composer_body(ui, None, None);
                     });
             });
         let height = response.response.rect.height();
@@ -51,16 +57,18 @@ impl Composer {
         send
     }
 
-    /// The message box of a conversation. `choices` draws the model pickers
-    /// inside it and returns whether they can be sent with.
+    /// The message box of a conversation, `about` a node when it has one.
+    /// `choices` draws the model pickers inside it and returns whether they can
+    /// be sent with.
     pub(super) fn chat(
         &mut self,
         ui: &mut Ui,
         busy: bool,
+        about: Option<&str>,
         choices: &mut dyn FnMut(&mut Ui) -> bool,
     ) -> bool {
         self.busy = busy;
-        self.composer_body(ui, Some(choices))
+        self.composer_body(ui, Some(choices), about)
     }
     pub(super) fn draft(&mut self, text: String) {
         self.prompt = text;
@@ -70,6 +78,7 @@ impl Composer {
         &mut self,
         ui: &mut Ui,
         mut choices: Option<&mut dyn FnMut(&mut Ui) -> bool>,
+        about: Option<&str>,
     ) -> bool {
         let chat = choices.is_some();
         let id = ui.id().with(if chat { "message" } else { "requirement" });
@@ -84,7 +93,7 @@ impl Composer {
         let mut send = false;
         egui::Frame::new()
             .fill(t.input)
-            .stroke(Stroke::new(1.0f32, t.groove))
+            .stroke(Stroke::new(1.0f32, about.map_or(t.groove, |_| t.accent)))
             .corner_radius(6)
             .inner_margin(egui::Margin {
                 left: 10,
@@ -108,21 +117,22 @@ impl Composer {
                 {
                     send = true;
                 }
-                ui.add(
+                let hint = match about {
+                    Some(node) => format!("就「{node}」提问或描述想改的地方…"),
+                    None if chat => "提问或描述想改的地方…".into(),
+                    None => "想改什么？怎样算完成？".into(),
+                };
+                let input = ui.add(
                     egui::TextEdit::multiline(&mut self.prompt)
                         .id(id)
                         .frame(false)
                         .desired_rows(2)
                         .desired_width(f32::INFINITY)
-                        .hint_text(
-                            RichText::new(if chat {
-                                "提问或描述想改的地方…"
-                            } else {
-                                "想改什么？怎样算完成？"
-                            })
-                            .color(t.ph),
-                        ),
+                        .hint_text(RichText::new(hint).color(t.ph)),
                 );
+                if std::mem::take(&mut self.focus) {
+                    input.request_focus();
+                }
                 if let Some(choices) = &mut choices
                     && !choices(ui)
                 {

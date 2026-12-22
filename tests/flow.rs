@@ -827,6 +827,83 @@ fn gpt_models_merge_visible_codex_ids_without_changing_the_oauth_route() -> Resu
 }
 
 #[test]
+fn claude_models_follow_the_cli_and_fall_back_when_it_hangs_or_fails() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    let client = lab.path("claude-models.mjs");
+    let pid_file = lab.path("claude-models.pid");
+    write(
+        &client,
+        &format!(
+            r#"
+        import assert from "node:assert/strict";
+        import {{ writeFileSync }} from "node:fs";
+        import {{ createInterface }} from "node:readline";
+        for (const key of ["ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","CLAUDE_CODE_SIMPLE"]) {{
+            assert.equal(process.env[key], undefined);
+        }}
+        switch (process.env.TEST_MODELS) {{
+            case "fail": process.exit(1);
+            case "hang":
+                writeFileSync({pid_file:?}, String(process.pid));
+                setInterval(() => {{}}, 1000);
+                break;
+            default: createInterface({{ input: process.stdin }}).on("line", line => {{
+                const request = JSON.parse(line);
+                assert.equal(request.request.subtype, "initialize");
+                const models = ["claude-opus-5-5", "claude-opus-5-5", "claude-fable-5-2",
+                    "claude-sonnet-4-6", "claude-haiku-4-5-20251001", "claude-sonnet-5-5",
+                    "claude-opus-4-6"].map(id => ({{ value: id, resolvedModel: id }}));
+                console.log(JSON.stringify({{ type: "control_response", response: {{
+                    subtype: "success", request_id: request.request_id, response: {{ models }} }} }}));
+            }});
+        }}
+    "#
+        ),
+    )?;
+    let list = |mode: &str| -> Result<Vec<String>> {
+        let out = lab
+            .command_with(["--json", "auth"], &["models", "claude"])
+            .env("WEFT_CLAUDE", &client)
+            .env("TEST_MODELS", mode)
+            .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
+            .env("CLAUDE_CODE_SIMPLE", "1")
+            .output()?;
+        ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        let response: Value = serde_json::from_slice(&out.stdout)?;
+        Ok(serde_json::from_value(response["models"].clone())?)
+    };
+    assert_eq!(
+        list("answer")?,
+        [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+        ]
+    );
+    for mode in ["fail", "hang"] {
+        let ids = list(mode)?;
+        assert_eq!(ids[..2], ["claude-opus-5-6", "claude-sonnet-5-6"], "{mode}");
+        for id in ["claude-opus-4-6", "claude-sonnet-4-6"] {
+            assert!(ids.iter().any(|i| i == id), "{mode} {ids:?}");
+        }
+        let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "{mode} {ids:?}");
+    }
+    // The CLI that never answered is gone.
+    let pid = fs::read_to_string(&pid_file)?;
+    let alive = Command::new("node")
+        .args(["-e", &format!("process.kill({pid}, 0)")])
+        .output()?;
+    assert!(!alive.status.success(), "模型查询进程 {pid} 仍在运行");
+    Ok(())
+}
+
+#[test]
 fn gemini_model_choices_require_oauth_and_filter_the_cli_output() -> Result<()> {
     let lab = Lab::new(json!([implement()]))?;
     let client = lab.path("models.mjs");
