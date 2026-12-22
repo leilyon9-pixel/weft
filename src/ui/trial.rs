@@ -389,6 +389,9 @@ impl App {
                     if let Some(reason) = report["trial"]["reason"].as_str().filter(|s| !s.is_empty()) {
                         ui.colored_label(t.fail, format!("试跑说明：{reason}"));
                     }
+                    if let Some(notice) = report["notice"].as_str() {
+                        ui.weak(notice);
+                    }
 
                     ui.add_space(4.);
                     egui::ScrollArea::vertical()
@@ -450,6 +453,7 @@ impl App {
                         body_file,
                         model,
                         effort,
+                        service_tier: None,
                     },
                 )?;
                 self.trial.report = None;

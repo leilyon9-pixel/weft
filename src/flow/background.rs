@@ -16,6 +16,7 @@ pub enum Action {
         /// Left out, both follow what the conversation or its node has.
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
         text: String,
     },
     ApplyRerun(i64),
@@ -34,6 +35,7 @@ pub enum Action {
         body_file: Option<PathBuf>,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
     },
 }
 
@@ -65,6 +67,7 @@ impl Job {
                 conversation,
                 model,
                 effort,
+                service_tier,
                 text,
             } => {
                 cmd.args(["conversation", "send"])
@@ -74,6 +77,9 @@ impl Job {
                 }
                 if let Some(level) = effort {
                     cmd.arg("--effort").arg(level);
+                }
+                if let Some(tier) = service_tier {
+                    cmd.arg("--service-tier").arg(tier);
                 }
                 cmd.args(["--message", "-"]).stdin(input(text)?);
             }
@@ -123,6 +129,7 @@ impl Job {
                 body_file,
                 model,
                 effort,
+                service_tier,
             } => {
                 cmd.arg("try").arg("--case").arg(case_dir);
                 if let Some(body) = body_file {
@@ -133,6 +140,9 @@ impl Job {
                 }
                 if let Some(level) = effort {
                     cmd.arg("--effort").arg(level);
+                }
+                if let Some(tier) = service_tier {
+                    cmd.arg("--service-tier").arg(tier);
                 }
             }
         }

@@ -3,6 +3,7 @@
 use super::{
     AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
     executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
+    service_tier,
 };
 use crate::{
     runner::{Pipe, client_env, probe_combined},
@@ -197,6 +198,18 @@ pub(crate) fn run(
     if req.effort != "off" {
         cmd.args(["-c", &format!("model_reasoning_effort=\"{}\"", req.effort)]);
     }
+    match req.service_tier {
+        // Codex sends no tier for `default`, whatever the config or the model
+        // catalog would pick.
+        service_tier::STANDARD => {
+            cmd.args(["-c", r#"service_tier="default""#]);
+        }
+        // With the feature off in the user's config the tier is dropped silently.
+        service_tier::FAST => {
+            cmd.args(["-c", r#"service_tier="priority""#, "-c", "features.fast_mode=true"]);
+        }
+        _ => {}
+    }
     cmd.arg("-C")
         .arg(req.product)
         .args(["-m", req.model, "--json", "--output-schema"])
@@ -285,6 +298,17 @@ pub(crate) fn run(
                                 "result": item["changes"],
                             }),
                         )?;
+                    }
+                    Some("error")
+                        if req.service_tier == service_tier::FAST
+                            && item["message"].as_str().is_some_and(|m| {
+                                m.contains("service tier") && m.contains("will be omitted")
+                            }) =>
+                    {
+                        let notice = service_tier::FAST_UNAVAILABLE;
+                        outcome.notice = Some(notice);
+                        activity(notice);
+                        (req.emit)("notice", json!({"message": notice}))?;
                     }
                     _ => {}
                 }

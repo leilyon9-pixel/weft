@@ -138,6 +138,7 @@ impl Inspection {
                 format!("模型 · {}", field("stopReason")),
                 field("error").into(),
             ),
+            "notice" => ("提示".into(), field("message").into()),
             "error" => ("中断".into(), field("message").into()),
             _ => (e.kind.clone(), p.to_string()),
         };

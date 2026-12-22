@@ -95,6 +95,7 @@ impl Usage {
 pub(crate) struct Request<'a> {
     pub model: &'a str,
     pub effort: &'a str,
+    pub service_tier: &'a str,
     pub schema: &'a Value,
     pub product: &'a Path,
     pub dir: &'a Path,
@@ -111,6 +112,8 @@ pub(crate) struct Outcome {
     pub structured: Option<Value>,
     pub usage: Usage,
     pub extra_usage: bool,
+    /// Something the run did differently from what was asked.
+    pub notice: Option<&'static str>,
     /// Tool calls the CLI itself refused.
     pub denied: Vec<String>,
 }

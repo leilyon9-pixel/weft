@@ -9,6 +9,7 @@ use crate::{
     runtime::{
         self, effort,
         executor::{self, ExecutorKind},
+        service_tier,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -35,6 +36,11 @@ pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
             continue;
         };
         if let Err(error) = effort::check(&agent.executor, &agent.model, &agent.effort) {
+            problems.push(format!("节点 {}：{error}", node.id));
+        }
+        if let Err(error) =
+            service_tier::check(&agent.executor, &agent.model, &agent.service_tier)
+        {
             problems.push(format!("节点 {}：{error}", node.id));
         }
         if agent.executor == "pi" || provider == "local" {
@@ -69,6 +75,7 @@ pub(super) struct Job<'a> {
     pub executor: &'a str,
     pub model: &'a str,
     pub effort: &'a str,
+    pub service_tier: &'a str,
     /// Pi only: offer the edit tools.
     pub writes: bool,
     /// What structured delivery takes.
@@ -129,6 +136,7 @@ pub(super) struct Report {
     pub denied: Vec<String>,
     pub usage: Usage,
     pub extra_usage: bool,
+    pub notice: Option<&'static str>,
 }
 
 impl Report {
@@ -142,6 +150,7 @@ impl Report {
 /// which means the node was cut short rather than that it did poor work.
 pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)) -> Result<()> {
     effort::check(job.executor, job.model, job.effort)?;
+    service_tier::check(job.executor, job.model, job.service_tier)?;
     let (kind, model_id) = executor::resolve(job.executor, job.model)?;
     if kind == ExecutorKind::Pi {
         return run_pi(job, report, activity);
@@ -153,6 +162,7 @@ pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)
     let req = executor::Request {
         model: &model_id,
         effort: job.effort,
+        service_tier: job.service_tier,
         schema: &job.schema,
         product: job.product,
         dir: job.dir,
@@ -167,6 +177,7 @@ pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)
     report.usage.add(&Usage::from_exec(&outcome.usage));
     report.extra_usage |= outcome.extra_usage;
     report.denied.extend(outcome.denied);
+    report.notice = outcome.notice;
     result?;
     if let Some(raw) = outcome.structured {
         report.outputs = Some(executor::validate_delivery(raw, &job.schema)?);
@@ -350,6 +361,7 @@ pub(super) fn chat(
     product: &Path,
     model: &str,
     effort: &str,
+    service_tier: &str,
     system: &str,
     prompt: &str,
     proposal: &'static str,
@@ -392,6 +404,7 @@ pub(super) fn chat(
     let req = executor::Request {
         model: &model_id,
         effort,
+        service_tier,
         schema: &envelope_schema,
         product,
         dir: dir.path(),
@@ -411,6 +424,11 @@ pub(super) fn chat(
     let fields = executor::validate_delivery(raw, &envelope_schema)?;
     let action = fields["action"].as_str().unwrap_or("reply");
     let text = fields["text"].as_str().unwrap_or_default().to_owned();
+    // The reply is where a conversation shows what the run did differently.
+    let noted = |reply: String| match outcome.notice {
+        Some(notice) => format!("{reply}\n\n（{notice}）"),
+        None => reply,
+    };
     if action == proposal {
         let raw_proposal = fields["proposal_json"].as_str().unwrap_or_default();
         let parsed: Value =
@@ -425,10 +443,10 @@ pub(super) fn chat(
             text
         };
         ensure!(!summary.trim().is_empty(), "模型没有返回提案摘要");
-        return Ok((summary, Some(parsed)));
+        return Ok((noted(summary), Some(parsed)));
     }
     ensure!(!text.trim().is_empty(), "模型没有返回对话内容");
-    Ok((text, None))
+    Ok((noted(text), None))
 }
 
 fn chat_pi(
@@ -446,6 +464,7 @@ fn chat_pi(
         executor: "pi",
         model,
         effort,
+        service_tier: service_tier::FOLLOW,
         writes: false,
         schema,
         product,

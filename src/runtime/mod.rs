@@ -6,6 +6,7 @@ mod codex;
 pub mod effort;
 pub(crate) mod executor;
 mod gemini;
+pub mod service_tier;
 
 use crate::{
     auth::{self, AccountSummary, AuthStatus, Provider},

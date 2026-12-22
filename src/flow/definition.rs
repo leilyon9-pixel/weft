@@ -1,4 +1,4 @@
-use crate::{effort, files};
+use crate::{effort, files, service_tier};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -42,9 +42,21 @@ pub struct Agent {
     pub executor: String,
     pub model: String,
     pub effort: String,
+    #[serde(
+        default = "service_tier::follow",
+        skip_serializing_if = "service_tier::is_follow"
+    )]
+    pub service_tier: String,
 }
 
 impl Agent {
+    /// A tier goes back to `follow` once the model cannot take one.
+    pub(super) fn drop_unsupported_tier(&mut self) {
+        if !service_tier::supports(&self.executor, &self.model) {
+            self.service_tier = service_tier::follow();
+        }
+    }
+
     /// The executor to run `model` with: this one if it can, else whichever
     /// the model's provider calls for.
     pub fn executor_for(&self, model: &str) -> &str {
@@ -57,6 +69,7 @@ impl Agent {
     fn set_model(&mut self, model: &str) {
         self.executor = self.executor_for(model).to_owned();
         self.model = model.to_owned();
+        self.drop_unsupported_tier();
     }
 }
 
@@ -343,6 +356,7 @@ impl Workflow {
                 executor: "auto".into(),
                 model: model.to_owned(),
                 effort: effort.to_owned(),
+                service_tier: service_tier::follow(),
             }),
             env: BTreeMap::new(),
             commands: BTreeMap::new(),
@@ -471,6 +485,7 @@ impl Workflow {
                         executor: "auto".into(),
                         model: m.to_owned(),
                         effort: effort::default_for("auto", m).into(),
+                        service_tier: service_tier::follow(),
                     });
                 a.set_model(m);
                 if !m.starts_with("local/") && a.executor == "pi" {
@@ -668,6 +683,17 @@ impl Workflow {
             .find(|n| n.id == from_node)
             .with_context(|| format!("找不到节点 {from_node}"))?;
         node.on_fail = on_fail;
+        self.validate()
+    }
+
+    /// Edit the source only: the Codex service tier of one node.
+    pub fn set_service_tier(&mut self, id: &str, tier: &str) -> Result<()> {
+        let node = self.node(id)?;
+        ensure!(node.kind == Kind::Agent, "只有 agent 节点可以设置服务档");
+        let mut agent = self.agent(node)?.clone();
+        service_tier::check(&agent.executor, &agent.model, tier)?;
+        agent.service_tier = tier.into();
+        self.nodes.iter_mut().find(|n| n.id == id).unwrap().agent = Some(agent);
         self.validate()
     }
 
@@ -1273,6 +1299,9 @@ impl Workflow {
                         }
                         for problem in model_problems(&agent.model, &agent.effort) {
                             report(problem);
+                        }
+                        if let Err(err) = service_tier::check_known(&agent.service_tier) {
+                            report(format!("{err:#}"));
                         }
                     }
                     Err(e) => report(format!("{e:#}")),

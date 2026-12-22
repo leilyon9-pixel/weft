@@ -123,10 +123,11 @@ impl Real {
                 r#"
                 import {{ spawn }} from "node:child_process";
                 import {{ appendFileSync }} from "node:fs";
-                const cli = {cli}, log = {log};
+                const cli = {cli}, log = {log}, sessions = {sessions};
                 const args = process.argv.slice(2);
                 // Only sessions: `auth status` prints the account.
                 const session = args.includes("--print") || args[0] === "exec";
+                if (session) appendFileSync(sessions, JSON.stringify(args) + "\n");
                 const script = /\.m?js$/i.test(cli);
                 const child = spawn(script ? process.execPath : cli, script ? [cli, ...args] : args,
                     {{ stdio: ["inherit", session ? "pipe" : "inherit", session ? "pipe" : "inherit"],
@@ -142,6 +143,7 @@ impl Real {
                 "#,
                 cli = json!(self.cli),
                 log = json!(self.log()),
+                sessions = json!(self.lab.path("cli-args.jsonl")),
             ),
         )?;
         let variable = match self.provider {
@@ -461,10 +463,12 @@ fn ensure_unmanaged() -> Result<()> {
 }
 
 /// Runs a node with the real CLI pointed at a server on this machine, with an
-/// empty login directory: no real credential reaches the server and the server,
-/// not a model, answers.
+/// empty login directory but for `config`: no real credential reaches the
+/// server, and the server, not a model, answers.
 fn simulate(
     provider: Provider,
+    agent: Value,
+    config: &str,
     replies: impl IntoIterator<Item = Reply>,
 ) -> Result<(Lab, std::process::Output)> {
     let claude = provider == Provider::Claude;
@@ -474,13 +478,16 @@ fn simulate(
     let cli = cli_path(provider)?;
     let lab = Lab::new(json!([{
         "id": "probe", "title": "模拟", "kind": "agent",
-        "reads": ["run.requirement"], "gives": {"report": "结果"}, "agent": agent(provider),
+        "reads": ["run.requirement"], "gives": {"report": "结果"}, "agent": agent,
     }]))?;
     lab.script(replies);
     let models: Value = serde_json::from_slice(&fs::read(lab.path("profile/models.json"))?)?;
     let server = &models["providers"]["local"]["baseUrl"];
     let home = lab.path("login");
     fs::create_dir_all(&home)?;
+    if !config.is_empty() {
+        write(&home.join("config.toml"), config)?;
+    }
     let wrapper = lab.path("simulate.mjs");
     write(
         &wrapper,
@@ -680,7 +687,7 @@ fn hostile_config(provider: Provider) -> Result<()> {
 /// stopped.
 fn simulated_failure(provider: Provider, status: &'static str, error: Value) -> Result<String> {
     let replies = std::iter::repeat_with(|| Reply::Status(status, error.clone())).take(20);
-    let (lab, out) = simulate(provider, replies)?;
+    let (lab, out) = simulate(provider, agent(provider), "", replies)?;
     ensure!(out.status.code() == Some(3), "{}", out.status);
     let step = lab.invoke(&["show", "1", "probe"], 0)?["steps"][0].clone();
     assert_eq!(step["status"], "中断", "{step}");
@@ -747,6 +754,95 @@ fn not_logged_in(provider: Provider) -> Result<()> {
     Ok(())
 }
 
+/// The requests of the real CLI carry the tier the node picked, over whatever
+/// the user's config says, and Weft reports a model without the fast tier.
+fn simulated_service_tier(provider: Provider) -> Result<()> {
+    let priority = "service_tier = \"priority\"\n";
+    let switched_off = "service_tier = \"priority\"\n[features]\nfast_mode = false\n";
+    let (luna, sol, unknown) = ("gpt-6-luna", "gpt-6-sol", "gpt-without-fast");
+    for (model, config, tier, sent) in [
+        (luna, "", "follow", None),
+        (luna, priority, "follow", Some("priority")),
+        (luna, priority, "standard", None),
+        // The catalog makes `priority` the default of this one.
+        (sol, "", "standard", None),
+        (luna, "", "fast", Some("priority")),
+        (luna, switched_off, "fast", Some("priority")),
+        (unknown, "", "fast", None),
+    ] {
+        let mut agent = agent(provider);
+        agent["model"] = json!(format!("openai-codex/{model}"));
+        agent["service_tier"] = json!(tier);
+        let (lab, _) = simulate(provider, agent, config, [Reply::Refuse])?;
+        let requests = lab.requests.lock().unwrap().clone();
+        let request = requests
+            .iter()
+            .find(|body| body["model"] == model)
+            .context("没试：假服务没有读到请求内容")?;
+        println!("{model} {tier} {config:?}: {}", request["service_tier"]);
+        assert_eq!(request["service_tier"].as_str(), sent, "{model} {tier} {config:?}");
+        let events = lab.invoke(&["show", "1", "probe", "--events"], 0)?.to_string();
+        assert_eq!(
+            events.contains(weft::service_tier::FAST_UNAVAILABLE),
+            model == unknown,
+            "{events}"
+        );
+    }
+    Ok(())
+}
+
+/// One small node at each explicit tier on the real account. The requests
+/// cannot be read here; `simulated_service_tier` covers what is sent.
+fn service_tier(provider: Provider) -> Result<()> {
+    let node = |id: &str, reads: &str, tier: &str| {
+        let mut agent = agent(provider);
+        agent["service_tier"] = json!(tier);
+        json!({"id": id, "title": id, "kind": "agent", "reads": [reads],
+            "gives": {"report": "结果"}, "agent": agent})
+    };
+    let mut real = Real::new(
+        provider,
+        json!([
+            node("standard", "run.requirement", "standard"),
+            node("fast", "standard.report", "fast"),
+        ]),
+    )?;
+    write(
+        &real.lab.path("requirement.md"),
+        "不要运行任何命令，直接在 report 里写 OK。\n",
+    )?;
+    let run = real.start()?;
+    assert_eq!(run["run"]["status"], "完成", "{run}");
+    let sessions = fs::read_to_string(real.lab.path("cli-args.jsonl"))?;
+    let sessions = sessions
+        .lines()
+        .map(serde_json::from_str::<Vec<String>>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let tiers: Vec<Vec<&str>> = sessions
+        .iter()
+        .map(|args| {
+            args.iter()
+                .map(String::as_str)
+                .filter(|a| a.starts_with("service_tier") || a.contains("fast_mode"))
+                .collect()
+        })
+        .collect();
+    println!("tiers: {tiers:?}");
+    assert_eq!(
+        tiers,
+        [
+            vec!["service_tier=\"default\""],
+            vec!["service_tier=\"priority\"", "features.fast_mode=true"],
+        ]
+    );
+    for id in ["standard", "fast"] {
+        let shown = real.shown(id)?;
+        assert_eq!(shown["steps"][0]["status"], "通过", "{shown}");
+        assert!(!shown.to_string().contains(weft::service_tier::FAST_UNAVAILABLE));
+    }
+    Ok(())
+}
+
 macro_rules! real_tests {
     ($($name:ident => $body:ident($provider:ident);)*) => {$(
         #[test]
@@ -764,6 +860,8 @@ real_tests! {
     codex_full_access => full_access(Gpt);
     codex_chat => chat(Gpt);
     codex_workflow => workflow(Gpt);
+    codex_service_tier => service_tier(Gpt);
+    codex_simulated_service_tier => simulated_service_tier(Gpt);
     claude_simulated_rate_limit => simulated_rate_limit(Claude);
     claude_simulated_login_expired => simulated_login_expired(Claude);
     claude_simulated_hostile_config => hostile_config(Claude);

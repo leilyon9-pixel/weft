@@ -39,6 +39,8 @@ flowchart LR
 
 [推理强度](../src/runtime/effort.rs) 是强度档位和各模型可选值的唯一定义，界面、CLI、校验和 `flow check` 共用；三个官方 CLI 按原值接收（Claude、Antigravity 用 `--effort`，Codex 用 `model_reasoning_effort`），`off` 不传。不受支持的值在启动节点和对话前报错，不做降级。
 
+[Codex 服务档](../src/runtime/service_tier.rs) 的取值、中文名、可用模型和校验也只定义在一处。`follow` 不写进定义、不传参数；`standard` 传 `service_tier="default"`，`fast` 传 `service_tier="priority"` 并打开 `features.fast_mode`。模型不支持快速档时 Codex 丢掉该字段照常执行，Weft 记一条 `notice` 事件。
+
 [执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 每次新起无会话的官方 CLI，节点、对话和试跑都以完整权限启动，不按节点声明收紧：
 
 - Claude 用 `--dangerously-skip-permissions`；Codex 用 `--dangerously-bypass-approvals-and-sandbox` 并加载用户配置和规则；Antigravity 用 `--dangerously-skip-permissions`。终端、联网、任意路径、子代理、MCP、技能、插件和用户的 CLI 设置都可用。终端命令的时限放宽到节点超时（Claude 的 `BASH_*_TIMEOUT_MS`，Codex 的 `background_terminal_max_timeout`），对话超时 60 分钟。

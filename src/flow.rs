@@ -25,7 +25,7 @@ use std::{
 mod agent;
 pub mod background;
 mod chat;
-pub use chat::{Applied, Apply, DEFAULT_MODEL, NodeSubject, chat_choice, preview};
+pub use chat::{Applied, Apply, DEFAULT_MODEL, NodeSubject, chat_choice, chat_tier, preview};
 mod code;
 mod conversation;
 pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
@@ -792,6 +792,7 @@ impl Flow {
                 executor: &setup.executor,
                 model: &setup.model,
                 effort: &setup.effort,
+                service_tier: &setup.service_tier,
                 writes: node.writes,
                 schema: agent::schema(node),
                 product: &session.product,
