@@ -8,6 +8,8 @@ mod design;
 mod inspector;
 mod models;
 mod panel;
+#[cfg(test)]
+mod probe;
 mod roles;
 mod sidebar;
 mod timeline;

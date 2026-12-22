@@ -70,12 +70,16 @@ cargo test --release --test flow -- --ignored real_cli::codex
 
 ## 从画布开始
 
-1. **选图或建图。** 左栏列出待办、工作流和运行记录。仓库无工作流时直接进入「对话建图」，也可以点「+ 对话新建工作流」或打开外部共享目录。描述需求后核对预览拓扑、节点正文、命令和写入权限。确认后保存到 `workflows/<name>/`，不会覆盖同名目录或自动提交。
-2. **微调节点。** 单击节点打开「对话」，可以切换本轮对话的模型和强度。模型只读浏览项目，参考上游产出、运行结果和日志。核对提案差异和下游影响后，可写回源工作流、仅应用到当前运行并重跑，或忽略。选择对话模型本身不会修改节点。也可在「定义与产出」编辑正文、模型和强度。
-3. **运行与审批。** 在画布底部填写需求，按 Ctrl+Enter 执行。「Loop 过程」显示事件、工具调用、日志和代码差异。点「等我处理」中的待办查看材料，人工节点由你通过或打回。关闭桌面窗口不会停止后台运行。
+窗口分三栏。左栏按最近工程列出对话，可新建、切换、改名和删除（行尾「…」或右键），下面是「等我处理」。中间是当前对话。右侧面板有「工作流」「运行记录」「共享节点」三个页签，可以停靠在对话右侧、占满主区或收起，状态和宽度重启后保留。
+
+一个工程可以有多个对话，也可以同时回复。删除只是从列表移除，内容仍留在本机运行库；回复中的对话不能删。
+
+1. **建图。** 点「新对话」描述需求。回复带提案时，面板里预览拓扑，核对节点正文、命令和写入权限。确认后保存到 `workflows/<name>/`，不会覆盖同名目录或自动提交。面板顶部的选择器用于切换工作流和运行、新建空白工作流或打开外部共享目录。
+2. **微调节点。** 单击画布节点查看和编辑它，中间的对话不变；点「就此节点对话」打开该节点的对话。对话可以选模型和强度，模型只读浏览项目，参考上游产出、运行结果和日志。核对提案差异和下游影响后，可写回源工作流、仅应用到当前运行并重跑，或忽略。选择对话模型本身不会修改节点。也可在「定义与产出」编辑正文、模型和强度。
+3. **运行与审批。** 在面板的画布底部填写需求，按 Ctrl+Enter 执行（面板停靠且选中节点或连线时不显示输入框，按 Esc 取消选中）。「Loop 过程」显示事件、工具调用、日志和代码差异。点「等我处理」中的待办查看材料，人工节点由你在详情区底部通过或打回。关闭桌面窗口不会停止后台运行和回复。
 4. **审阅结果。** 运行从产品仓库 HEAD 开始，未提交的产品改动不会带入。产物留在独立工作副本中。含提交步骤的工作流将成果提交到 `weft/run-<编号>`，审阅后再合并。运行前确保你信任工作流中的命令。
 
-拖动画布空白处平移，滚轮围绕指针缩放，双击节点或按 Ctrl+0 聚焦。Ctrl+B 和 Ctrl+J 切换两侧面板。顶栏中间可以切换工程、工作流和运行。
+拖动画布空白处平移，滚轮围绕指针缩放，双击节点或按 Ctrl+0 聚焦。Ctrl+B 切换左栏，Ctrl+J 打开或收起右侧面板。顶栏中间切换工程。
 
 ## 用 Weft 开发自身
 
@@ -108,7 +112,19 @@ cargo test --release --test flow -- --ignored real_cli::codex
 & $cli --project . --json flow chat workflows/weft-dev implement --run 1 --model openai-codex/gpt-6.2-sol --message '解释上次失败原因，提出节点修改建议'
 ```
 
-对话返回的 `id` 是助手消息号。只有待处理提案可以应用。同一提案的三种处理方式互斥。
+`architect` 和 `chat` 接着该范围最近的对话，没有则新建。对话里存过模型后可省略 `--model`。要指定对话时用下面的命令：
+
+```powershell
+& $cli --project . --json flow conversations
+& $cli --project . --json flow conversation new --title '登录页验证码' --model anthropic/claude-opus-5-5
+& $cli --project . --json flow conversation send 1 --message '继续'
+& $cli --project . --json flow conversation rename 1 '验证码'
+& $cli --project . --json flow conversation delete 1
+```
+
+`conversations --all` 列出所有工程的对话；`conversation new WORKFLOW NODE [--run RUN]` 建节点对话。`conversation send` 省略 `--model` 时依次用对话里存的、节点的、默认的 `anthropic/claude-opus-5-5`。
+
+对话返回的 `id` 是助手消息号，`conversation` 是对话号。只有待处理提案可以应用。同一提案的三种处理方式互斥。
 
 | 命令 | 作用 |
 | --- | --- |
@@ -118,7 +134,7 @@ cargo test --release --test flow -- --ignored real_cli::codex
 
 `flow workflows` 列出工程工作流；`flow roles` 列出 `roles/` 下的共享角色、版本及引用它的工作流；`flow extract-role DIR NODE --as ROLE_ID` 可从已有内嵌节点提取共享角色。`flow view DIR` 导出 `workflow`、`bodies` 和推导的 `edges`。`flow preview DIR NODE [--run RUN]` 展开预览实际送入模型的三层上下文（引擎约束、角色正文、输入绑定）且不调用模型。`flow export-case RUN NODE --out DIR` 从指定步骤导出含步骤前代码快照、输入原件指纹与基准产出的可复验样例目录；`flow try --case DIR [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL]` 在临时隔离目录单变量独立试跑并输出基准对比报告，强制禁写与禁用提交类副作用命令，不触碰原运行。`flow save FILE` 校验后保存至项目工作流目录，用 `--dir PATH` 指定原目录或共享目录。`flow edit DIR NODE` 支持 `--body FILE`、`--model PROVIDER/MODEL` 和 `--effort LEVEL`。
 
-`flow messages SCOPE [--append FILE]` 读写本地历史，文件为 UTF-8 JSON。建图范围示例为 `{"scope":"architect","project":"."}`，节点范围示例为 `{"scope":"node","project":".","workflow":"workflows/weft-dev","node_id":"implement","run_id":1}`。省略 `run_id` 时单独保存。手动追加的记录不能用作可执行提案。
+`flow messages SCOPE [--append FILE]` 读写该范围最近对话的历史（`flow messages --conversation ID` 指定对话），文件为 UTF-8 JSON。建图范围示例为 `{"scope":"architect","project":"."}`，节点范围示例为 `{"scope":"node","project":".","workflow":"workflows/weft-dev","node_id":"implement","run_id":1}`。省略 `run_id` 时单独保存。手动追加的记录不能用作可执行提案。
 
 ## 本地数据与诊断
 

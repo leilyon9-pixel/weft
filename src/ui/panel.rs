@@ -435,25 +435,33 @@ fn list(ui: &mut Ui, id: &str, contents: impl FnOnce(&mut Ui)) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::chat::Current;
+    use super::super::probe::Probe;
     use super::*;
-    use eframe::App as _;
-    use weft::flow;
+    use weft::flow::{self, Scope};
 
-    #[test]
-    fn layout_is_kept_and_the_panel_docks_fills_and_closes() -> Result<()> {
+    /// A window on a project holding the repository's development workflow.
+    fn fixture() -> Result<(tempfile::TempDir, egui::Context, App)> {
         let repo = tempfile::tempdir()?;
         sys::git(repo.path(), &["init"])?;
         flow::Workflow::load(Path::new("workflows/weft-dev"))?
             .save(&repo.path().join("workflows/weft-dev"))?;
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = App::new(&cc, Some(repo.path().into()));
+        let app = App::new(&cc, Some(repo.path().into()));
+        Ok((repo, ctx, app))
+    }
+
+    #[test]
+    fn layout_is_kept_and_the_panel_docks_fills_and_closes() -> Result<()> {
+        let (_repo, ctx, mut app) = fixture()?;
         assert_eq!(app.layout, Layout::default());
-        let mut frame = eframe::Frame::_new_kittest();
+        let mut ui = Probe::new(&ctx);
         let conversation = app.chat.current.clone();
         for palette in THEMES {
             apply_theme(&ctx, palette);
             for size in [vec2(1180., 760.), vec2(820., 520.)] {
+                ui.size = size;
                 for (open, max) in [(true, false), (true, true), (false, false)] {
                     for tab in [PanelTab::Workflow, PanelTab::Runs, PanelTab::Roles] {
                         app.layout = Layout {
@@ -464,35 +472,63 @@ mod tests {
                         };
                         app.canvas.selected = None;
                         app.choose_node("approve", false)?;
-                        let mut labels = Vec::new();
-                        for _ in 0..3 {
-                            let out = ctx.run(
-                                egui::RawInput {
-                                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                                    ..Default::default()
-                                },
-                                |ctx| app.update(ctx, &mut frame),
-                            );
-                            labels = out
-                                .shapes
-                                .into_iter()
-                                .filter_map(|s| match s.shape {
-                                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                                    _ => None,
-                                })
-                                .collect();
-                        }
-                        let shows = |text: &str| labels.iter().any(|l| l.contains(text));
-                        assert_eq!(shows("发送"), !(open && max), "{labels:?}");
-                        assert_eq!(shows("运行记录"), open, "{labels:?}");
+                        ui.settle(&mut app);
+                        let labels = ui.labels();
+                        assert_eq!(ui.shows("发送"), !(open && max), "{labels:?}");
+                        assert_eq!(ui.shows("运行记录"), open, "{labels:?}");
                         let canvas = open && tab == PanelTab::Workflow;
-                        assert_eq!(shows("就此节点对话"), canvas, "{labels:?}");
+                        assert_eq!(ui.shows("就此节点对话"), canvas, "{labels:?}");
                         assert_eq!(app.chat.current, conversation);
                         assert_eq!(Layout::load(&app.layout_dir()?), app.layout);
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn clicks_choose_a_node_talk_about_it_and_arrange_the_panel() -> Result<()> {
+        let (_repo, ctx, mut app) = fixture()?;
+        let mut ui = Probe::new(&ctx);
+        ui.settle(&mut app);
+        let conversation = app.chat.current.clone();
+        assert!(app.canvas.selected.is_none());
+
+        // Choosing a node on the canvas leaves the conversation alone.
+        let nodes = &app.work.view.as_ref().unwrap().workflow.nodes;
+        let titles: Vec<(String, String)> = nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.title.clone()))
+            .collect();
+        let at = ui.find(|text, _| titles.iter().any(|(_, title)| text == title));
+        ui.click(&mut app, at);
+        let node = titles[app.canvas.selected.expect("点中节点")].0.clone();
+        assert_eq!(app.chat.current, conversation);
+
+        let at = ui.find(|text, _| text.contains("就此节点对话"));
+        ui.click(&mut app, at);
+        assert!(
+            matches!(&app.chat.current, Some(Current::Draft(Scope::Node { node_id, .. })) if *node_id == node),
+            "{:?}",
+            app.chat.current
+        );
+
+        // The panel's own buttons, told apart from the window's by their row.
+        let header = ui.find(|text, _| text == "运行记录").y;
+        let button = |ui: &Probe, glyph: &str| {
+            ui.find(|text, at| text == glyph && (at.y - header).abs() < 6.)
+        };
+        let at = button(&ui, icon::ARROWS_OUT_SIMPLE);
+        ui.click(&mut app, at);
+        let chat = |ui: &Probe| ui.shows("提问或描述");
+        assert!(app.layout.max && !chat(&ui));
+        let at = button(&ui, icon::ARROWS_IN_SIMPLE);
+        ui.click(&mut app, at);
+        assert!(!app.layout.max && chat(&ui));
+        let at = button(&ui, icon::X);
+        ui.click(&mut app, at);
+        assert!(!app.layout.open && !ui.shows("运行记录"));
         Ok(())
     }
 }

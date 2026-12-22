@@ -92,8 +92,8 @@ impl App {
         for project in self.recent.clone() {
             let name = project.file_name().unwrap_or_default().to_string_lossy();
             let open = !self.chat.folded.contains(&project);
-            let header = group_header(ui, &name, Some(open))
-                .on_hover_text(project.display().to_string());
+            let header =
+                group_header(ui, &name, Some(open)).on_hover_text(project.display().to_string());
             if header.clicked() && !self.chat.folded.remove(&project) {
                 self.chat.folded.insert(project.clone());
             }
@@ -180,9 +180,8 @@ impl App {
         let next = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 26.));
         // The row under the pointer and the one on show trade their age for
         // the menu button.
-        let active = selected
-            || ui.rect_contains_pointer(next)
-            || ui.memory(|m| m.is_popup_open(menu));
+        let active =
+            selected || ui.rect_contains_pointer(next) || ui.memory(|m| m.is_popup_open(menu));
         let lead = if entry.replying {
             Lead::Busy
         } else if entry.node.is_some() {
@@ -200,9 +199,7 @@ impl App {
         }
         let response = row(ui, selected, lead, &entry.name, Some(trailing), &[]);
         let response = response.on_hover_text(tip);
-        let mut act = response
-            .clicked()
-            .then(|| Act::Open(project.into(), id));
+        let mut act = response.clicked().then(|| Act::Open(project.into(), id));
         if !active {
             return act;
         }
@@ -225,7 +222,16 @@ impl App {
             egui::PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
                 ui.set_width(132.);
-                if row(ui, false, Lead::Icon(icon::PENCIL_SIMPLE), "改名", None, &[]).clicked() {
+                if row(
+                    ui,
+                    false,
+                    Lead::Icon(icon::PENCIL_SIMPLE),
+                    "改名",
+                    None,
+                    &[],
+                )
+                .clicked()
+                {
                     act = Some(Act::Rename(id, entry.name.clone()));
                     ui.memory_mut(|m| m.close_popup());
                 }
@@ -348,35 +354,25 @@ pub(super) fn group_header(ui: &mut Ui, text: &str, open: Option<bool>) -> egui:
 
 #[cfg(test)]
 mod tests {
+    use super::super::probe::Probe;
     use super::*;
-    use eframe::App as _;
+    use egui::{Key, Modifiers};
     use fs2::FileExt;
 
-    fn labels(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<String> {
-        let mut frame = eframe::Frame::_new_kittest();
-        let mut labels = Vec::new();
-        for _ in 0..3 {
-            let out = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                    ..Default::default()
-                },
-                |ctx| app.update(ctx, &mut frame),
-            );
-            labels = out
-                .shapes
-                .into_iter()
-                .filter_map(|s| match s.shape {
-                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                    _ => None,
-                })
-                .collect();
-        }
-        labels
+    /// A window on the first of two projects, with two conversations there and
+    /// one in the other.
+    struct Fixture {
+        _repos: [tempfile::TempDir; 2],
+        here: PathBuf,
+        there: PathBuf,
+        ctx: egui::Context,
+        app: App,
+        first: i64,
+        second: i64,
+        other: i64,
     }
 
-    #[test]
-    fn conversations_of_each_project_are_listed_switched_renamed_and_deleted() -> Result<()> {
+    fn fixture() -> Result<Fixture> {
         let repos = [tempfile::tempdir()?, tempfile::tempdir()?];
         for repo in &repos {
             sys::git(repo.path(), &["init"])?;
@@ -400,16 +396,42 @@ mod tests {
         let second = create(&here, "第二个对话")?.id;
         let other = create(&there, "别处的对话")?.id;
         app.open_latest_chat();
+        Ok(Fixture {
+            _repos: repos,
+            here,
+            there,
+            ctx,
+            app,
+            first,
+            second,
+            other,
+        })
+    }
+
+    #[test]
+    fn conversations_of_each_project_are_listed_switched_renamed_and_deleted() -> Result<()> {
+        let Fixture {
+            _repos,
+            here,
+            there,
+            ctx,
+            mut app,
+            first,
+            second,
+            other,
+        } = fixture()?;
+        let mut ui = Probe::new(&ctx);
         for palette in THEMES {
             apply_theme(&ctx, palette);
             for size in [vec2(1180., 760.), vec2(820., 520.)] {
-                let shown = labels(&mut app, &ctx, size);
+                ui.size = size;
+                ui.settle(&mut app);
                 for name in ["第一个对话", "第二个对话", "别处的对话"] {
-                    assert!(shown.iter().any(|l| l == name), "缺少 {name} {shown:?}");
+                    assert!(ui.labels().contains(&name), "缺少 {name} {:?}", ui.labels());
                 }
             }
         }
-        let size = vec2(1180., 760.);
+        ui.size = vec2(1180., 760.);
 
         app.switch_chat(&here, first)?;
         assert_eq!(app.chat.current, Some(Current::Saved(first)));
@@ -422,7 +444,8 @@ mod tests {
         app.switch_chat(&here, second)?;
         app.rename_chat(second, "改过的名字")?;
         assert_eq!(app.chat.current_name(), "改过的名字");
-        assert!(labels(&mut app, &ctx, size).iter().any(|l| l == "改过的名字"));
+        ui.settle(&mut app);
+        assert!(ui.labels().contains(&"改过的名字"));
 
         // Another process holds the turn: it shows, and blocks deletion.
         let lock = app._isolated.path().join(format!("chats/{second}.lock"));
@@ -431,24 +454,124 @@ mod tests {
         held.lock_exclusive()?;
         app.chat.listed.clear();
         app.work.version = None;
-        app.db.as_ref().unwrap().rename_conversation(first, "第一个")?;
+        app.db
+            .as_ref()
+            .unwrap()
+            .rename_conversation(first, "第一个")?;
         app.rename_chat(second, "改过的名字")?;
-        assert!(labels(&mut app, &ctx, size).iter().any(|l| l == "正在回复…"));
+        ui.settle(&mut app);
+        assert!(ui.labels().contains(&"正在回复…"));
         assert!(app.delete_chat(second).is_err());
         drop(held);
 
         app.chat.deleting = Some((second, "改过的名字".into()));
-        let shown = labels(&mut app, &ctx, size);
-        assert!(
-            shown
-                .iter()
-                .any(|l| l.contains("从列表移除，内容仍留在本机运行库")),
-            "{shown:?}"
-        );
+        ui.settle(&mut app);
+        assert!(ui.shows("从列表移除，内容仍留在本机运行库"));
         app.chat.deleting = None;
         app.delete_chat(second)?;
         assert_eq!(app.chat.current, Some(Current::Saved(first)));
-        assert!(!labels(&mut app, &ctx, size).iter().any(|l| l == "改过的名字"));
+        ui.settle(&mut app);
+        assert!(!ui.labels().contains(&"改过的名字"));
+        Ok(())
+    }
+
+    /// The conversation's row, not the same name in a heading.
+    #[track_caller]
+    fn entry(ui: &Probe, name: &str) -> Pos2 {
+        ui.find(|text, at| text == name && at.x < LEFT_WIDTH)
+    }
+
+    /// The button at the end of the row under the pointer.
+    #[track_caller]
+    fn more(ui: &mut Probe, app: &mut App, name: &str) -> Pos2 {
+        let row = entry(ui, name);
+        ui.hover(app, row);
+        ui.find(|text, at| {
+            text == icon::DOTS_THREE && at.x < LEFT_WIDTH && (at.y - row.y).abs() < 6.
+        })
+    }
+
+    #[track_caller]
+    fn labelled(ui: &Probe, name: &str) -> Pos2 {
+        ui.find(|text, _| text == name)
+    }
+
+    #[test]
+    fn the_list_answers_the_pointer_and_the_keyboard() -> Result<()> {
+        let Fixture {
+            _repos,
+            here,
+            there,
+            ctx,
+            mut app,
+            first,
+            second,
+            other,
+        } = fixture()?;
+        let mut ui = Probe::new(&ctx);
+        ui.settle(&mut app);
+        let name = |app: &App, id| app.db.as_ref().unwrap().conversation(id).unwrap().title;
+
+        // A click on a row switches, into the other project too.
+        let at = entry(&ui, "第一个对话");
+        ui.click(&mut app, at);
+        assert_eq!(app.chat.current, Some(Current::Saved(first)));
+        let at = entry(&ui, "别处的对话");
+        ui.click(&mut app, at);
+        assert_eq!(app.chat.current, Some(Current::Saved(other)));
+        assert_eq!(app.project.as_ref(), Some(&there));
+        let at = entry(&ui, "第一个对话");
+        ui.click(&mut app, at);
+        assert_eq!(app.project.as_ref(), Some(&here));
+
+        // The menu button opens the menu and leaves the conversation on show.
+        let at = more(&mut ui, &mut app, "第二个对话");
+        ui.click(&mut app, at);
+        assert_eq!(app.chat.current, Some(Current::Saved(first)));
+        let at = labelled(&ui, "改名");
+        ui.click(&mut app, at);
+        assert!(app.chat.renaming.is_some());
+        ui.key(&mut app, Key::A, Modifiers::COMMAND);
+        ui.type_text(&mut app, "回车定下");
+        ui.key(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(name(&app, second), "回车定下");
+        assert!(app.chat.renaming.is_none());
+        assert_eq!(app.chat.current, Some(Current::Saved(first)));
+
+        for leave_by_escape in [true, false] {
+            let at = more(&mut ui, &mut app, "回车定下");
+            ui.click(&mut app, at);
+            let at = labelled(&ui, "改名");
+            ui.click(&mut app, at);
+            ui.key(&mut app, Key::A, Modifiers::COMMAND);
+            ui.type_text(&mut app, "不要这个");
+            if leave_by_escape {
+                ui.key(&mut app, Key::Escape, Modifiers::NONE);
+            } else {
+                ui.click(&mut app, pos2(ui.size.x * 0.4, ui.size.y * 0.5));
+            }
+            assert!(app.chat.renaming.is_none(), "esc: {leave_by_escape}");
+            assert_eq!(name(&app, second), "回车定下", "esc: {leave_by_escape}");
+        }
+
+        // A right click opens the same menu; cancelling keeps the conversation.
+        for confirm in [false, true] {
+            let at = entry(&ui, "回车定下");
+            ui.right_click(&mut app, at);
+            assert_eq!(app.chat.current, Some(Current::Saved(first)));
+            let at = labelled(&ui, "删除");
+            ui.click(&mut app, at);
+            assert!(ui.shows("从列表移除，内容仍留在本机运行库"));
+            let at = labelled(&ui, if confirm { "删除" } else { "取消" });
+            ui.click(&mut app, at);
+            assert!(app.chat.deleting.is_none());
+            assert_eq!(
+                app.db.as_ref().unwrap().conversation(second).is_err(),
+                confirm
+            );
+        }
+        assert!(!ui.labels().contains(&"回车定下"));
+        assert_eq!(app.chat.current, Some(Current::Saved(first)));
         Ok(())
     }
 }

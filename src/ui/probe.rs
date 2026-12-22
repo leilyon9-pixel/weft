@@ -1,0 +1,122 @@
+//! Drives the whole window in tests, with pointer and keyboard events injected
+//! into egui rather than the real mouse.
+
+use super::*;
+use eframe::App as _;
+use egui::{Event, Key, Modifiers, PointerButton};
+
+pub(super) struct Probe {
+    ctx: egui::Context,
+    frame: eframe::Frame,
+    pub(super) size: egui::Vec2,
+    /// What the last frame wrote, and where.
+    texts: Vec<(String, Rect)>,
+}
+
+impl Probe {
+    pub(super) fn new(ctx: &egui::Context) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            frame: eframe::Frame::_new_kittest(),
+            size: vec2(1180., 760.),
+            texts: Vec::new(),
+        }
+    }
+
+    fn run(&mut self, app: &mut App, events: Vec<Event>) {
+        let out = self.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.update(ctx, &mut self.frame),
+        );
+        self.texts = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect();
+    }
+
+    /// Frames enough for a change to reach the screen.
+    pub(super) fn settle(&mut self, app: &mut App) {
+        for _ in 0..3 {
+            self.run(app, Vec::new());
+        }
+    }
+
+    pub(super) fn labels(&self) -> Vec<&str> {
+        self.texts.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    pub(super) fn shows(&self, part: &str) -> bool {
+        self.texts.iter().any(|(text, _)| text.contains(part))
+    }
+
+    /// The middle of the first text that `wanted` accepts.
+    #[track_caller]
+    pub(super) fn find(&self, wanted: impl Fn(&str, Pos2) -> bool) -> Pos2 {
+        self.texts
+            .iter()
+            .find(|(text, rect)| wanted(text, rect.center()))
+            .map(|(_, rect)| rect.center())
+            .unwrap_or_else(|| panic!("找不到要点的文字 {:?}", self.labels()))
+    }
+
+    pub(super) fn hover(&mut self, app: &mut App, pos: Pos2) {
+        self.run(app, vec![Event::PointerMoved(pos)]);
+        self.settle(app);
+    }
+
+    pub(super) fn click(&mut self, app: &mut App, pos: Pos2) {
+        self.press(app, pos, PointerButton::Primary);
+    }
+
+    pub(super) fn right_click(&mut self, app: &mut App, pos: Pos2) {
+        self.press(app, pos, PointerButton::Secondary);
+    }
+
+    fn press(&mut self, app: &mut App, pos: Pos2, button: PointerButton) {
+        self.hover(app, pos);
+        for pressed in [true, false] {
+            self.run(
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        self.settle(app);
+    }
+
+    pub(super) fn key(&mut self, app: &mut App, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.run(
+                app,
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+        }
+        self.settle(app);
+    }
+
+    pub(super) fn type_text(&mut self, app: &mut App, text: &str) {
+        self.run(app, vec![Event::Text(text.into())]);
+        self.settle(app);
+    }
+}
