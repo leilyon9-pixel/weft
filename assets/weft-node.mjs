@@ -101,14 +101,13 @@ export default async function (pi) {
   if (chat) {
     // A proposal terminates the turn but has no side effects. Rust validates
     // the full graph and records it for a separate user decision.
-    for (const name of ["reply", "propose_node", "propose_workflow"]) {
+    for (const name of ["reply", "propose_workflow"]) {
       if (!config.tools.includes(name)) continue;
       const reply = name === "reply";
       pi.registerTool({
         name, label: name,
         description: reply ? "回答或追问，不修改工作流。" :
-          name === "propose_node" ? "提出当前节点的修改，只提供要改的字段，等待用户确认。" :
-            "提出完整的工作流及各节点 Markdown 正文，等待用户确认。",
+          "提出新建或修改后的工作流，等待用户确认。",
         parameters: reply ? {
           type: "object", properties: { text: { type: "string" } },
           required: ["text"], additionalProperties: false,

@@ -41,6 +41,7 @@ fn send(
     model: Option<&str>,
     effort: Option<&OsStr>,
     tier: Option<&OsStr>,
+    workflow: Option<&OsStr>,
     message: Option<&OsStr>,
 ) -> Result<Output> {
     let message = utf8(message.context("缺少 --message")?)?;
@@ -54,6 +55,7 @@ fn send(
         model,
         effort.map(utf8).transpose()?,
         tier.map(utf8).transpose()?,
+        workflow.map(Path::new),
         &text,
         &progress,
     )?;
@@ -73,15 +75,11 @@ fn send(
         out["process"] = json!(asked.process);
     }
     if let Some(p) = &saved.message.proposal_json {
-        let _ = write!(
-            display,
-            "\n提案 #{}\n{}",
-            saved.id,
-            p["diff"].as_str().unwrap_or("")
-        );
-        if p["kind"] == "propose_workflow" {
-            out["preview"] = json!(flow::preview(p)?);
+        let _ = write!(display, "\n提案 #{}", saved.id);
+        for change in p["changes"].as_array().into_iter().flatten() {
+            let _ = write!(display, "\n- {}", change.as_str().unwrap_or_default());
         }
+        out["preview"] = json!(flow::preview(p)?);
     }
     Ok(Output::new(out, display))
 }
@@ -179,11 +177,13 @@ fn conversation(args: &[OsString], project: &Path) -> Result<Output> {
             ))
         }
         Some("send") => {
-            let (positional, [model, effort, tier, message]) =
-                parse_command_args(rest, ["--model", "--effort", "--service-tier", "--message"])?;
+            let (positional, [model, effort, tier, workflow, message]) = parse_command_args(
+                rest,
+                ["--model", "--effort", "--service-tier", "--workflow", "--message"],
+            )?;
             let [id] = exact(
                 positional,
-                "flow conversation send ID [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT",
+                "flow conversation send ID [--workflow DIR] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT",
             )?;
             let id = run_id(id)?;
             send(
@@ -192,6 +192,7 @@ fn conversation(args: &[OsString], project: &Path) -> Result<Output> {
                 model.map(utf8).transpose()?,
                 effort,
                 tier,
+                workflow,
                 message,
             )
         }
@@ -205,12 +206,14 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
     };
     match name.to_str() {
         Some("chat" | "architect") => {
-            let (args, [run, model, effort, tier, message]) =
-                parse_command_args(rest, ["--run", "--model", "--effort", "--service-tier", "--message"])?;
+            let (args, [run, model, effort, tier, workflow, message]) = parse_command_args(
+                rest,
+                ["--run", "--model", "--effort", "--service-tier", "--workflow", "--message"],
+            )?;
             let scope = if name == "architect" {
                 let [] = exact(
                     args,
-                    "flow architect --model MODEL [--effort LEVEL] [--service-tier TIER] --message TEXT",
+                    "flow architect [--workflow DIR] --model MODEL [--effort LEVEL] [--service-tier TIER] --message TEXT",
                 )?;
                 anyhow::ensure!(run.is_none(), "建图不指定 --run");
                 scope(project, None, None)?
@@ -237,7 +240,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 Some(id) => id,
                 None => flow.latest_or_create(&scope)?,
             };
-            send(&flow, id, model, effort, tier, message)
+            send(&flow, id, model, effort, tier, workflow, message)
         }
         Some("conversations") => {
             let all = match rest {

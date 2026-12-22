@@ -17,6 +17,8 @@ pub enum Action {
         model: Option<String>,
         effort: Option<String>,
         service_tier: Option<String>,
+        /// The workflow on the canvas, for a conversation about no node.
+        workflow: Option<PathBuf>,
         text: String,
     },
     ApplyRerun(i64),
@@ -68,6 +70,7 @@ impl Job {
                 model,
                 effort,
                 service_tier,
+                workflow,
                 text,
             } => {
                 cmd.args(["conversation", "send"])
@@ -80,6 +83,9 @@ impl Job {
                 }
                 if let Some(tier) = service_tier {
                     cmd.arg("--service-tier").arg(tier);
+                }
+                if let Some(dir) = workflow {
+                    cmd.arg("--workflow").arg(dir);
                 }
                 cmd.args(["--message", "-"]).stdin(input(text)?);
             }

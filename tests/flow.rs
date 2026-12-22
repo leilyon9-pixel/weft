@@ -130,6 +130,14 @@ impl Lab {
         self.root.path().join(name)
     }
 
+    /// A proposal made from the workflow as it now stands.
+    fn proposal(&self, edit: impl FnOnce(&mut Value), bodies: Value) -> Result<Value> {
+        let text = fs::read_to_string(self.path("workflow/workflow.json"))?;
+        let mut workflow: Value = serde_json::from_str(&text)?;
+        edit(&mut workflow);
+        Ok(json!({"summary":"改动","workflow":workflow,"bodies":bodies}))
+    }
+
     fn script(&self, replies: impl IntoIterator<Item = Reply>) {
         self.replies.lock().unwrap().extend(replies);
     }
@@ -1338,6 +1346,8 @@ fn architect_aligns_previews_and_creates_a_runnable_bundle() -> Result<()> {
         ),
         Reply::Call("reply", json!({"text":"需要几步？"})),
         Reply::Call("propose_workflow", proposal.clone()),
+        // A second workflow of that name is turned down, twice.
+        Reply::Call("propose_workflow", proposal.clone()),
         Reply::Call("propose_workflow", proposal),
     ]);
     let ask = |text| {
@@ -1365,7 +1375,8 @@ fn architect_aligns_previews_and_creates_a_runnable_bundle() -> Result<()> {
         "查版本"
     );
     let duplicate = ask("再建同名流程")?;
-    lab.project_flow(&["apply", &duplicate["id"].to_string(), "workflow"], 1)?;
+    assert!(duplicate["proposal_json"].is_null());
+    assert!(duplicate["content"].as_str().unwrap().contains("同名工作流"));
     let done = lab.project_flow(
         &[
             "start",
@@ -1421,10 +1432,16 @@ fn node_chat_switches_to_oauth_and_replays_only_the_selected_run() -> Result<()>
         }
     "#,
     )?;
+    let agent = |model: &str| json!({"executor":"pi","model":model,"effort":"medium"});
     lab.script([deliver(),Reply::Call("reply",json!({"text":"可修改实现节点"})),
-        Reply::Call("propose_node",json!({"summary":"改用 Gemini","body":"本次新说明","model":"google/gemini-offline","writes":false})),
-        Reply::Call("propose_node",json!({"summary":"改动源文件","body":"正式说明","model":"openai-codex/gpt-6.2-sol"})),
-        Reply::Call("propose_node",json!({"summary":"忽略","body":"丢弃"}))
+        Reply::Call("propose_workflow", lab.proposal(|w| {
+            w["nodes"][1]["agent"] = agent("google/gemini-offline");
+            w["nodes"][1]["writes"] = json!(false);
+        }, json!({"implement":"本次新说明"}))?),
+        Reply::Call("propose_workflow", lab.proposal(
+            |w| w["nodes"][1]["agent"] = agent("openai-codex/gpt-6.2-sol"),
+            json!({"implement":"正式说明"}))?),
+        Reply::Call("propose_workflow", lab.proposal(|_| {}, json!({"implement":"丢弃"}))?),
     ]);
     let initial = lab.start(0)?;
     let chat = |text| {
@@ -1445,7 +1462,10 @@ fn node_chat_switches_to_oauth_and_replays_only_the_selected_run() -> Result<()>
     };
     chat("分析本次实现")?;
     let draft = chat("切换模型后重跑")?;
-    assert_eq!(draft["proposal_json"]["downstream"], json!(["check"]));
+    let changes = draft["proposal_json"]["changes"].to_string();
+    for value in ["「实现」", "google/gemini-offline", "不再改代码", "改了说明正文"] {
+        assert!(changes.contains(value), "{changes}");
+    }
     let diff = draft["proposal_json"]["diff"].as_str().unwrap();
     for value in ["按需求做", "本次新说明", "google/gemini-offline", "writes"] {
         assert!(diff.contains(value), "{diff}");
@@ -1497,31 +1517,132 @@ fn node_chat_switches_to_oauth_and_replays_only_the_selected_run() -> Result<()>
     assert_eq!(lab.invoke(&["view", "workflow"], 0)?, view);
     let requests = lab.requests.lock().unwrap();
     let prompt = requests[2].to_string();
-    for value in ["可修改实现节点", "git version", "改好了", "按需求做"] {
+    for value in ["可修改实现节点", "git", "改好了", "按需求做"] {
         assert!(prompt.contains(value), "缺少 {value}");
     }
     assert!(
         tool_names(&requests[2])
             .iter()
-            .all(|n| matches!(*n, "ls" | "read" | "reply" | "propose_node"))
+            .all(|n| matches!(*n, "ls" | "read" | "reply" | "propose_workflow"))
     );
+    Ok(())
+}
+
+#[test]
+fn the_main_chat_edits_the_open_workflow_and_keeps_what_it_did_not_touch() -> Result<()> {
+    let lab = Lab::new(json!([
+        implement(),
+        {"id":"check","title":"检查","kind":"command","run":["version"],"reads":["implement.summary"],
+            "on_fail":{"goto":"implement","max":2,"send":["check.log"]}},
+        {"id":"extra","title":"归档","kind":"command","run":["version"],"reads":["check.log"]}
+    ]))?;
+    // Body text that a model retyping it would not get back exactly.
+    let kept = "按需求做  \r\n\r\n- 尾部空格  \r\n";
+    write(&lab.path("workflow/nodes/implement.md"), kept)?;
+    let added = lab.proposal(
+        |w| {
+            w["nodes"][1]["on_fail"]["max"] = json!(3);
+            w["nodes"][0]["id"] = json!("research");
+            w["nodes"][0]["title"] = json!("调研");
+            w["nodes"][1]["reads"] = json!(["research.summary"]);
+            w["nodes"][1]["on_fail"]["goto"] = json!("research");
+            w["nodes"][2] = json!({"id":"confirm","title":"人工确认","kind":"human","reads":["check.log"]});
+        },
+        json!({"confirm":"看一眼结果"}),
+    )?;
+    let mut added = added;
+    added["renames"] = json!({"implement":"research"});
+    let mut fresh = lab.proposal(|w| w["name"] = json!("周报"), json!({}))?;
+    fresh["target"] = json!("new");
+    fresh["bodies"] = json!({"implement":"写周报","check":"检查","extra":"归档"});
+    lab.script([
+        Reply::Call("propose_workflow", added.clone()),
+        Reply::Call("propose_workflow", added),
+        Reply::Call("propose_workflow", fresh),
+    ]);
+    let ask = |text| {
+        lab.project_flow(
+            &[
+                "architect",
+                "--workflow",
+                "workflow",
+                "--model",
+                "local/scripted",
+                "--message",
+                text,
+            ],
+            0,
+        )
+    };
+    lab.invoke(&["node", "move", "workflow", "implement", "40", "50"], 0)?;
+    let node_chat = lab.project_flow(&["conversation", "new", "workflow", "implement"], 0)?;
+
+    let draft = ask("验收不过最多打回 3 次")?;
+    assert!(lab.requests.lock().unwrap()[0].to_string().contains("尾部空格"));
+    let changes: Vec<&str> = draft["proposal_json"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for line in [
+        "「调研」的内部名称 implement → research",
+        "「实现」改名为「调研」",
+        "「检查」：最多打回 2 次 → 3 次",
+        "新增人工确认步骤「人工确认」（在「检查」之后）",
+        "删除步骤「归档」",
+    ] {
+        assert!(changes.contains(&line), "缺少 {line} {changes:?}");
+    }
+    // A file changed since the proposal was made refuses it.
+    write(&lab.path("workflow/nodes/check.md"), "别处改的")?;
+    let refused = lab.project_flow(&["apply", &draft["id"].to_string(), "workflow"], 1)?;
+    assert!(refused["error"].as_str().unwrap().contains("已变化"), "{refused}");
+
+    let draft = ask("再提一次")?;
+    let applied = lab.project_flow(&["apply", &draft["id"].to_string(), "workflow"], 0)?;
+    assert_eq!(applied["renames"], json!({"implement":"research"}));
+    lab.invoke(&["check", "workflow"], 0)?;
+    let read = |name: &str| fs::read_to_string(lab.path(name));
+    assert_eq!(read("workflow/nodes/research.md")?, kept);
+    assert_eq!(read("workflow/nodes/check.md")?, "别处改的");
+    assert!(!lab.path("workflow/nodes/implement.md").exists());
+    assert!(!lab.path("workflow/nodes/extra.md").exists());
+    let view = lab.invoke(&["view", "workflow"], 0)?;
+    assert_eq!(view["layout"]["research"], json!([40, 50]));
+    let moved = lab.project_flow(&["conversations"], 0)?;
+    let moved = moved["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == node_chat["id"])
+        .context("节点对话")?;
+    assert_eq!(moved["node_id"], "research");
+
+    let new = ask("帮我做一个写周报的流程")?;
+    assert_eq!(new["proposal_json"]["changes"][0], "新建工作流「周报」");
+    lab.project_flow(&["apply", &new["id"].to_string(), "workflow"], 0)?;
+    assert_eq!(read("product/workflows/周报/nodes/implement.md")?, "写周报");
     Ok(())
 }
 
 #[test]
 fn invalid_stale_and_unconfirmed_changes_cannot_modify_sources() -> Result<()> {
     let lab = Lab::new(json!([implement()]))?;
+    let broken = lab.proposal(
+        |w| w["nodes"][0]["reads"] = json!(["missing.text"]),
+        json!({}),
+    )?;
+    let draft = |body| lab.proposal(|_| {}, json!({"implement": body}));
     lab.script([
-        Reply::Call(
-            "propose_node",
-            json!({"summary":"错误连线","reads":["missing.text"]}),
-        ),
-        Reply::Call("propose_node", json!({"summary":"旧提案","body":"草稿一"})),
-        Reply::Call("propose_node", json!({"summary":"新提案","body":"草稿二"})),
-        Reply::Extra(
-            "propose_node",
-            json!({"summary":"额度不够","body":"禁止应用"}),
-        ),
+        // Refused, sent back once, refused again.
+        Reply::Call("propose_workflow", broken.clone()),
+        Reply::Call("propose_workflow", broken.clone()),
+        // Refused, then put right.
+        Reply::Call("propose_workflow", broken),
+        Reply::Call("propose_workflow", draft("草稿一")?),
+        Reply::Call("propose_workflow", draft("草稿二")?),
+        Reply::Extra("propose_workflow", draft("禁止应用")?),
     ]);
     let ask = |code| {
         lab.project_flow(
@@ -1537,8 +1658,26 @@ fn invalid_stale_and_unconfirmed_changes_cannot_modify_sources() -> Result<()> {
             code,
         )
     };
-    assert!(ask(1)?["error"].as_str().unwrap().contains("missing.text"));
+    let refused = ask(0)?;
+    assert!(refused["proposal_json"].is_null());
+    let said = refused["content"].as_str().unwrap();
+    assert!(
+        said.contains("原定义没有动") && said.contains("「实现」这一步") && said.contains("missing.text"),
+        "{said}"
+    );
     let old = ask(0)?;
+    assert_eq!(old["proposal_json"]["status"], "pending");
+    {
+        let requests = lab.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        // Only a retry's message carries what was turned down.
+        let turned_down = r#"\"rejected\":"#;
+        assert!(!requests[0].to_string().contains(turned_down));
+        for retry in [&requests[1], &requests[3]] {
+            let retry = retry.to_string();
+            assert!(retry.contains(turned_down) && retry.contains("missing.text"));
+        }
+    }
     let current = ask(0)?;
     let apply =
         |message: &Value| lab.project_flow(&["apply", &message["id"].to_string(), "workflow"], 1);
@@ -1565,7 +1704,7 @@ fn conversations_are_managed_apart_and_old_commands_continue_the_latest() -> Res
         reply("一"),
         reply("二"),
         reply("三"),
-        Reply::Call("propose_node", json!({"summary":"改说明","body":"新说明"})),
+        Reply::Call("propose_workflow", lab.proposal(|_| {}, json!({"implement":"新说明"}))?),
     ]);
     let run = |args: &[&str]| lab.project_flow(args, 0);
     let list = || -> Result<Vec<Value>> {
@@ -1729,6 +1868,7 @@ fn google_chat_runs_through_the_background_cli_without_paid_keys() -> Result<()>
             model: Some("google/gemini-offline".into()),
             effort: Some("medium".into()),
             service_tier: None,
+            workflow: None,
             text: "设计流程".into(),
         },
     )?;
@@ -2798,12 +2938,14 @@ fn official_cli_trial_writes_its_own_copy_and_chat_proposes_via_schema() -> Resu
         const system = args[args.indexOf("--system-prompt") + 1];
         assert(system.includes("完整权限") && !system.includes("只读"), system);
         console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
+        const workflow = JSON.parse(readFileSync(process.env.LAB_WORKFLOW, "utf8"));
         console.log(JSON.stringify({
             type:"result",is_error:false,
             structured_output:{
-                action:"propose_node",
+                action:"propose_workflow",
                 text:"收紧验收说明",
-                proposal_json: JSON.stringify({summary:"收紧验收说明", body:"新的严格验收提示词"})
+                proposal_json: JSON.stringify({summary:"收紧验收说明", workflow,
+                    bodies:{review:"新的严格验收提示词"}})
             }
         }));
     "#,
@@ -2824,6 +2966,7 @@ fn official_cli_trial_writes_its_own_copy_and_chat_proposes_via_schema() -> Resu
             ],
         )
         .env("WEFT_CLAUDE", &mock_claude)
+        .env("LAB_WORKFLOW", lab.path("workflow/workflow.json"))
         .output()?;
     ensure!(
         chat_out.status.success(),
@@ -2833,7 +2976,7 @@ fn official_cli_trial_writes_its_own_copy_and_chat_proposes_via_schema() -> Resu
     );
     let msg: Value = serde_json::from_slice(&chat_out.stdout)?;
     assert_eq!(msg["content"], "收紧验收说明");
-    assert_eq!(msg["proposal_json"]["kind"], "propose_node");
+    assert_eq!(msg["proposal_json"]["kind"], "propose_workflow");
     assert_eq!(msg["proposal_json"]["status"], "pending");
     Ok(())
 }
@@ -3248,12 +3391,14 @@ fn node_positions_live_beside_the_definition_and_follow_the_node() -> Result<()>
     write(
         &lab.path("agy.mjs"),
         r#"
+        import {readFileSync} from "node:fs";
         const args=process.argv.slice(2);
         if(args[0]==="--version") console.log("1.5.32");
         else if(args[0]==="login") console.log("Signed in as fake (Google OAuth).");
         else {
-            const proposal=JSON.stringify({summary:"改正文",body:"新的说明"});
-            const reply={action:"propose_node",text:"",proposal_json:proposal};
+            const workflow=JSON.parse(readFileSync(new URL("workflow/workflow.json", import.meta.url), "utf8"));
+            const proposal=JSON.stringify({summary:"改正文",workflow,bodies:{plan:"新的说明"}});
+            const reply={action:"propose_workflow",text:"改正文",proposal_json:proposal};
             console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",structured_output:reply}}));
         }
     "#,

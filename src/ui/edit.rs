@@ -111,6 +111,30 @@ impl Session {
         Ok(())
     }
 
+    /// Takes in a change that was just saved on the user's say, so that it can
+    /// be taken back like one made here. `before` and `placed` are the
+    /// definition and positions it replaced.
+    pub(super) fn record(&mut self, label: &str, before: Workflow, placed: &Layout) -> Result<()> {
+        self.sync(before.clone());
+        self.doc = Workflow::load(&self.dir)?;
+        let now = layout::load(&self.dir).unwrap_or_default();
+        let moves: Moves = placed
+            .keys()
+            .chain(now.keys())
+            .map(|id| {
+                let ends = (placed.get(id).copied(), now.get(id).copied());
+                (id.clone(), ends)
+            })
+            .filter(|(_, (a, b))| a != b)
+            .collect();
+        self.remember(Change {
+            label: label.into(),
+            definition: Some((before, self.doc.clone())),
+            moves,
+        });
+        Ok(())
+    }
+
     fn remember(&mut self, change: Change) {
         self.redo.clear();
         self.undo.push(change);

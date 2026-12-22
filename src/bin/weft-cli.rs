@@ -28,7 +28,7 @@ const HELP: &str = "Weft 命令行
   flow show RUN [NODE] [--events]  节点状态、输入产出和按步骤排列的事件
   flow rerun RUN NODE              还原到节点开始前，从这里重跑
   flow chat WORKFLOW NODE [--run RUN] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT
-  flow architect [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT
+  flow architect [--workflow DIR] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT
                                  对话，接着最近一个，没有则新建；TEXT 为 - 时读取标准输入
                                  对话里没有存过模型时须给 --model
                                  LEVEL 为推理强度，可选值随模型而定；省略时节点对话
@@ -39,8 +39,9 @@ const HELP: &str = "Weft 命令行
   flow conversation new [WORKFLOW NODE [--run RUN]] [--title T] [--model M] [--effort LEVEL] [--service-tier TIER]
   flow conversation rename ID TITLE
   flow conversation delete ID      从列表移除，内容仍留在本机运行库
-  flow conversation send ID [--model M] [--effort LEVEL] [--service-tier TIER] --message TEXT
+  flow conversation send ID [--workflow DIR] [--model M] [--effort LEVEL] [--service-tier TIER] --message TEXT
                                  在指定对话里发消息
+                                 --workflow 指定建图对话正在看的工作流，可以直接提议修改它
   flow conversation stop ID        停止正在写的回复，保留已有过程
   flow apply MESSAGE_ID workflow|rerun|ignore
                                  保存提案、仅本次应用并重跑或忽略
