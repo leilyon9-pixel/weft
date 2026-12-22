@@ -358,6 +358,12 @@ impl App {
         };
         let t = theme(ui.ctx());
         let info = &self.work.inspect;
+        let body = view.bodies.get(&node.id);
+        // What a person is asked comes before what they were given.
+        if node.kind == Kind::Human {
+            question(ui, node, body);
+            ui.add_space(6.);
+        }
         match self.work.steps.iter().find(|s| Some(s.id) == info.step) {
             None => {
                 ui.weak("这个节点还没有执行。");
@@ -421,11 +427,14 @@ impl App {
                 info.render(ui, &mut self.detail);
             }
         }
+        if node.kind == Kind::Human {
+            return;
+        }
         ui.add_space(6.);
         egui::CollapsingHeader::new(title(t, "正文", 12.))
             .id_salt("node_body")
             .show_unindented(ui, |ui| {
-                contents(ui, &view.workflow, node, view.bodies.get(&node.id));
+                contents(ui, &view.workflow, node, body);
             });
     }
 
@@ -556,12 +565,12 @@ fn contents(ui: &mut Ui, workflow: &Workflow, node: &Node, body: Option<&String>
         }
         return;
     }
-    if node.kind == Kind::Human {
-        ui.label(title(t, "要你确认", 12.));
+    if node.kind == Kind::Agent {
+        prose(ui, node, body);
+        return;
     }
-    let body = body.map_or("", |b| b.trim_end());
-    prose_block(ui, ("body", &node.id), body);
-    if node.kind == Kind::Human && !node.reads.is_empty() {
+    question(ui, node, body);
+    if !node.reads.is_empty() {
         ui.add_space(6.);
         ui.label(title(t, "要看的材料", 12.));
         for name in &node.reads {
@@ -573,6 +582,16 @@ fn contents(ui: &mut Ui, workflow: &Workflow, node: &Node, body: Option<&String>
             };
         }
     }
+}
+
+/// What a person is asked to confirm.
+fn question(ui: &mut Ui, node: &Node, body: Option<&String>) {
+    ui.label(title(theme(ui.ctx()), "要你确认", 12.));
+    prose(ui, node, body);
+}
+
+fn prose(ui: &mut Ui, node: &Node, body: Option<&String>) {
+    prose_block(ui, ("body", &node.id), body.map_or("", |b| b.trim_end()));
 }
 
 /// One timeline row: an 18 px marker column and its body. Returns the
@@ -723,7 +742,7 @@ mod tests {
     #[test]
     fn a_node_reads_as_what_it_does_and_how_it_went() -> Result<()> {
         let (_temp, dir, _engine, mut app, mut ui) = waiting()?;
-        for shown in ["核对版本", "收到的材料", "命令日志", "正文"] {
+        for shown in ["核对版本", "要你确认", "版本号对不对", "收到的材料", "命令日志"] {
             assert!(ui.shows(shown), "{shown} {:?}", ui.labels());
         }
         app.choose_node("check", false)?;
