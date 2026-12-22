@@ -41,6 +41,13 @@ impl Card {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SelectedEdge {
+    pub from: String,
+    pub to: String,
+    pub back: bool,
+}
+
 pub(super) struct Canvas {
     cards: Vec<Card>,
     links: Vec<Link>,
@@ -48,6 +55,9 @@ pub(super) struct Canvas {
     glide: Option<(usize, f64, Vec2, f32)>,
     clicked: bool,
     pub(super) selected: Option<usize>,
+    pub(super) selected_edge: Option<SelectedEdge>,
+    pub(super) connect_from: Option<usize>,
+    pub(super) pending_connect: Option<(String, String)>,
     viewport: Option<Rect>,
     pan: Vec2,
     zoom: f32,
@@ -67,6 +77,9 @@ impl Default for Canvas {
             glide: None,
             clicked: false,
             selected: None,
+            selected_edge: None,
+            connect_from: None,
+            pending_connect: None,
             viewport: None,
             pan: Vec2::ZERO,
             zoom: 1.,
@@ -388,6 +401,7 @@ impl Canvas {
         };
 
         let mut ports = Vec::new();
+        let mut hit_edges: Vec<(SelectedEdge, Vec<Pos2>)> = Vec::new();
         let mut lane = 0;
         let z = self.zoom;
         let world = screen.iter().fold(Rect::NOTHING, |r, c| r.union(*c));
@@ -395,24 +409,36 @@ impl Canvas {
             let (src, dst) = (link.from, link.to);
             let from = screen[src].center_bottom();
             let to = screen[dst].center_top();
-            let dimmed = dim(src) || dim(dst);
-            let direct = selected.is_some_and(|i| i == src || i == dst);
-            let color = if selected.is_some() && !dimmed {
+            let edge_key = SelectedEdge {
+                from: self.cards[src].id.clone(),
+                to: self.cards[dst].id.clone(),
+                back: false,
+            };
+            let is_selected_edge = self.selected_edge.as_ref() == Some(&edge_key);
+            let dimmed = !is_selected_edge && (dim(src) || dim(dst));
+            let direct = is_selected_edge || selected.is_some_and(|i| i == src || i == dst);
+            let color = if is_selected_edge || (selected.is_some() && !dimmed) {
                 t.accent
             } else {
                 t.branch
             };
             let p = faded(dimmed);
-            let label_at = if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
+            let width_scale = if is_selected_edge { z * 1.7 } else { z };
+            let (label_at, pts) = if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
                 let x = world.left() - (22. + 13. * lane as f32) * z;
                 let pad = (10. + (lane % 4) as f32 * 4.) * z;
                 lane += 1;
-                routed(&p, from, to, x, pad, color, z, false);
-                pos2(x - 4. * z, (from.y + to.y) * 0.5)
+                let pts = routed_points(from, to, x, pad);
+                routed(&p, from, to, x, pad, color, width_scale, false);
+                (pos2(x - 4. * z, (from.y + to.y) * 0.5), pts)
             } else {
-                wire(&p, from, to, false, color, z, false);
-                pos2((from.x + to.x) * 0.5 + 6. * z, (from.y + to.y) * 0.5)
+                wire(&p, from, to, false, color, width_scale, false);
+                (
+                    pos2((from.x + to.x) * 0.5 + 6. * z, (from.y + to.y) * 0.5),
+                    vec![from, to],
+                )
             };
+            hit_edges.push((edge_key, pts));
             if direct && z >= 0.65 && !link.items.is_empty() {
                 let align = if self.cards[dst].origin.y - self.cards[src].origin.y > ROW {
                     Align2::RIGHT_CENTER
@@ -424,7 +450,7 @@ impl Canvas {
                     align,
                     link.items.join(" · "),
                     FontId::proportional((10.5 * z).clamp(9.5, 13.)),
-                    t.fg2,
+                    if is_selected_edge { t.accent } else { t.fg2 },
                 );
             }
             ports.push((from, to, dimmed, color));
@@ -432,9 +458,15 @@ impl Canvas {
         for (i, edge) in self.returns.iter().enumerate() {
             let a = screen[edge.from];
             let b = screen[edge.to];
-            let dimmed = dim(edge.from) || dim(edge.to);
+            let edge_key = SelectedEdge {
+                from: self.cards[edge.from].id.clone(),
+                to: self.cards[edge.to].id.clone(),
+                back: true,
+            };
+            let is_selected_edge = self.selected_edge.as_ref() == Some(&edge_key);
+            let dimmed = !is_selected_edge && (dim(edge.from) || dim(edge.to));
             let p = faded(dimmed);
-            let color = if selected.is_some() && !dimmed {
+            let color = if is_selected_edge || (selected.is_some() && !dimmed) {
                 t.accent
             } else {
                 t.wire
@@ -443,14 +475,16 @@ impl Canvas {
             let offset = vec2(CARD.x * 0.27 * z, 0.);
             let from = a.center_bottom() + offset;
             let to = b.center_top() + offset;
+            let pad = (12. + 4. * (i % 3) as f32) * z;
+            hit_edges.push((edge_key, routed_points(from, to, x, pad)));
             routed(
                 &p,
                 from,
                 to,
                 x,
-                (12. + 4. * (i % 3) as f32) * z,
+                pad,
                 color,
-                z,
+                if is_selected_edge { z * 1.7 } else { z },
                 true,
             );
             let base = to - vec2(0., 8.) * z;
@@ -465,7 +499,8 @@ impl Canvas {
                     world.right() + (22. + 14. * self.returns.len() as f32) * z,
                     a.center().y,
                 );
-                let detail = if selected.is_some_and(|s| s == edge.from || s == edge.to)
+                let detail = if (is_selected_edge
+                    || selected.is_some_and(|s| s == edge.from || s == edge.to))
                     && !edge.items.is_empty()
                 {
                     format!("已用 {}/{} · {}", edge.used, edge.max, edge.items.join("、"))
@@ -477,12 +512,43 @@ impl Canvas {
                     Align2::LEFT_CENTER,
                     detail,
                     FontId::proportional((11. * z).clamp(10., 14.)),
-                    if edge.used > 0 { t.run } else { t.fg2 },
+                    if is_selected_edge {
+                        t.accent
+                    } else if edge.used > 0 {
+                        t.run
+                    } else {
+                        t.fg2
+                    },
                 );
             }
         }
+        if let Some(src_idx) = self.connect_from
+            && let Some(src_rect) = screen.get(src_idx)
+            && let Some(cursor) = ui.input(|i| i.pointer.hover_pos())
+        {
+            let start = src_rect.center_bottom();
+            paint.extend(egui::Shape::dashed_line(
+                &[start, cursor],
+                Stroke::new((1.8 * z).max(1.5), t.accent),
+                5. * z,
+                4. * z,
+            ));
+        }
         if bg.clicked() {
+            self.connect_from = None;
+            let mut picked_edge = None;
+            if let Some(pos) = bg.interact_pointer_pos() {
+                let mut best = 10.0_f32;
+                for (edge, pts) in &hit_edges {
+                    let d = dist_to_polyline(pos, pts);
+                    if d < best {
+                        best = d;
+                        picked_edge = Some(edge.clone());
+                    }
+                }
+            }
             self.selected = None;
+            self.selected_edge = picked_edge;
         }
         let mut focus = None;
         for (i, node) in self.cards.iter().enumerate() {
@@ -514,13 +580,21 @@ impl Canvas {
                 node,
                 t,
                 self.zoom,
-                selected == Some(i),
+                selected == Some(i) || self.connect_from == Some(i),
                 card.hovered(),
             );
             focus_ring(ui, &card);
             if card.clicked() {
-                self.clicked = true;
-                self.selected = Some(i);
+                if let Some(src_idx) = self.connect_from.take() {
+                    if src_idx != i {
+                        self.pending_connect =
+                            Some((self.cards[src_idx].id.clone(), node.id.clone()));
+                    }
+                } else {
+                    self.clicked = true;
+                    self.selected = Some(i);
+                    self.selected_edge = None;
+                }
             }
             if card.double_clicked()
                 || (card.has_focus()
@@ -582,6 +656,35 @@ impl Canvas {
         self.zoom = scale.clamp(MIN_ZOOM, 1.);
         self.pan = viewport.size() * 0.5 - bounds.center().to_vec2() * self.zoom;
     }
+}
+
+fn routed_points(from: Pos2, to: Pos2, x: f32, pad: f32) -> Vec<Pos2> {
+    let y1 = from.y + pad;
+    let y2 = to.y - pad;
+    vec![
+        from,
+        pos2(from.x, y1),
+        pos2(x, y1),
+        pos2(x, y2),
+        pos2(to.x, y2),
+        to,
+    ]
+}
+
+fn dist_to_polyline(p: Pos2, pts: &[Pos2]) -> f32 {
+    pts.windows(2)
+        .map(|seg| dist_to_segment(p, seg[0], seg[1]))
+        .fold(f32::INFINITY, f32::min)
+}
+
+fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq <= 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -748,11 +851,38 @@ impl App {
             ),
         );
         let previous = self.canvas.selected;
+        let prev_edge = self.canvas.selected_edge.clone();
         ui.scope_builder(egui::UiBuilder::new().max_rect(graph), |ui| {
             self.canvas.draw(ui);
         });
+        if let Some((from, to)) = self.canvas.pending_connect.take() {
+            let default_out = self
+                .work
+                .view
+                .as_ref()
+                .and_then(|v| v.workflow.node_outputs(&from).ok())
+                .and_then(|outs| outs.into_iter().next())
+                .unwrap_or_default();
+            self.editors.connect = Some(roles::ConnectDialog {
+                from,
+                to,
+                mode: roles::ConnectMode::Data,
+                output: default_out,
+                slot: String::new(),
+                max: 2,
+                send: Vec::new(),
+            });
+            ui.ctx().request_repaint();
+        }
+        if self.canvas.selected_edge != prev_edge && self.canvas.selected_edge.is_some() {
+            self.work.follow = false;
+            self.editors.role_draft = None;
+            self.show_right = true;
+            ui.ctx().request_repaint();
+        }
         if self.canvas.selected != previous || self.canvas.clicked {
             self.work.follow = false;
+            self.editors.role_draft = None;
             if self.canvas.selected.is_some() {
                 self.show_right = true;
             }
@@ -814,6 +944,54 @@ impl App {
             .clicked()
         {
             self.canvas.focus_selected();
+        }
+        if self.work.dir.is_some() && self.work.run_id.is_none() {
+            ui.add_space(6.);
+            let connecting = self.canvas.connect_from.is_some();
+            if ui
+                .add_enabled_ui(self.canvas.selected.is_some() || connecting, |ui| {
+                    button(
+                        ui,
+                        if connecting { "取消连线" } else { "连线" },
+                        if connecting {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Ghost
+                        },
+                    )
+                })
+                .inner
+                .on_hover_text("从当前选中节点发起连线，点击目标节点选择传递产出或失败回边")
+                .clicked()
+            {
+                if connecting {
+                    self.canvas.connect_from = None;
+                } else {
+                    self.canvas.connect_from = self.canvas.selected;
+                    self.status = "连线模式：点击画布中的目标节点建立连线，按 Esc 取消".into();
+                }
+            }
+            if button(ui, "+ 节点", ButtonKind::Ghost)
+                .on_hover_text("自由新建节点或从共享节点库组合加入当前工作流")
+                .clicked()
+            {
+                let default_read = self
+                    .canvas
+                    .selected_id()
+                    .and_then(|id| {
+                        self.work
+                            .view
+                            .as_ref()?
+                            .workflow
+                            .node_outputs(id)
+                            .ok()?
+                            .into_iter()
+                            .next()
+                            .map(|out| format!("{id}.{out}"))
+                    })
+                    .or_else(|| Some("run.requirement".into()));
+                self.editors.new_node = Some(roles::NewNodeDialog::inline(default_read));
+            }
         }
         ui.menu_button(RichText::new(icon::DOTS_THREE).size(16.), |ui| {
             ui.label(
@@ -1088,6 +1266,70 @@ mod tests {
         render(&mut canvas, 680.);
         assert_eq!(canvas.zoom, 1.);
         render(&mut canvas, 320.);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_role_library_edge_editor_and_new_node_modal_render_in_both_themes() -> Result<()> {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = App::new(&cc, Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))));
+        assert!(
+            app.work
+                .roles
+                .iter()
+                .any(|r| r.id == "independent-review" && r.version == "1.0.0"),
+            "shared role library should be loaded on project open"
+        );
+        let mut run_frame = |app: &mut App, palette: &'static Theme| {
+            apply_theme(&ctx, palette);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 760.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        };
+        for palette in THEMES {
+            // 1. Shared role editor view
+            app.open_role_editor("independent-review")?;
+            run_frame(&mut app, palette);
+            assert!(app.editors.role_draft.is_some());
+            app.editors.role_draft = None;
+
+            // 2. Canvas selected edge editor view (both solid and dashed back edge)
+            app.canvas.selected = None;
+            app.canvas.selected_edge = Some(SelectedEdge {
+                from: "plan".into(),
+                to: "approve".into(),
+                back: false,
+            });
+            run_frame(&mut app, palette);
+            app.canvas.selected_edge = Some(SelectedEdge {
+                from: "review".into(),
+                to: "implement".into(),
+                back: true,
+            });
+            run_frame(&mut app, palette);
+            app.canvas.selected_edge = None;
+
+            // 3. New node modal (inline + shared role composition)
+            app.editors.new_node = Some(roles::NewNodeDialog::inline(Some("plan.plan".into())));
+            run_frame(&mut app, palette);
+            app.editors.new_node = None;
+
+            // 4. Single-node trial comparison workbench window
+            app.trial.open = true;
+            app.trial.report = Some(serde_json::json!({
+                "baseline": {"passed": false, "outputs": {"verdict": "fail", "report": "旧版漏检"}},
+                "trial": {"passed": true, "failure_layer": null, "reason": "", "outputs": {"verdict": "pass", "report": "新版通过"}},
+                "comparison": {"same_verdict": false}
+            }));
+            run_frame(&mut app, palette);
+            app.trial.open = false;
+            app.trial.report = None;
+        }
         Ok(())
     }
 }

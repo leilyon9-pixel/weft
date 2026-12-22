@@ -7,9 +7,11 @@ mod composer;
 mod design;
 mod inspector;
 mod models;
+mod roles;
 mod sidebar;
 mod timeline;
 mod title_bar;
+mod trial;
 mod view_control;
 mod welcome;
 mod workspace;
@@ -66,6 +68,8 @@ pub struct App {
     model_lists: models::ModelLists,
     canvas: Canvas,
     composer: Option<composer::Composer>,
+    editors: roles::EditorModals,
+    trial: trial::TrialPanel,
     show_left: bool,
     show_right: bool,
     tab: Tab,
@@ -116,6 +120,8 @@ impl App {
             model_lists: Default::default(),
             canvas: Canvas::default(),
             composer: None,
+            editors: Default::default(),
+            trial: Default::default(),
             show_left: true,
             show_right: true,
             tab: Tab::Definition,
@@ -149,12 +155,14 @@ impl App {
             workspace.reload_runs(db, &root)?;
         }
         workspace.definitions = weft::flow::discover(&root)?;
+        workspace.roles = weft::flow::discover_roles(&root)?;
         if self.project.as_ref() != Some(&root) {
             self.view_control = None;
             self.view_control = Server::start(&root).ok();
         }
         self.canvas = Canvas::default();
         self.composer = None;
+        self.editors = Default::default();
         self.work = workspace;
         self.detail = None;
         self.path = root.display().to_string();
@@ -232,6 +240,7 @@ impl eframe::App for App {
         self.report(result);
         let polled = self.poll_workspace(ctx);
         self.report(polled);
+        self.poll_trial(ctx);
         self.title_bar(ctx, !self.opening);
         if let Some(message) = self.last_error.clone() {
             egui::TopBottomPanel::top("error_notice")
@@ -281,6 +290,8 @@ impl eframe::App for App {
         if !ctx.wants_keyboard_input() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.canvas.selected = None;
+                self.canvas.selected_edge = None;
+                self.canvas.connect_from = None;
                 self.work.follow = false;
                 self.tab = Tab::Chat;
                 self.work.inspect = Default::default();
@@ -308,6 +319,8 @@ impl eframe::App for App {
                 self.graph_workspace(ui);
             });
         self.complete_view_command(view_command);
+        self.editor_modals(ctx);
+        self.trial_window(ctx);
         if let Some((heading, body)) = &self.detail {
             let mut open = true;
             egui::Window::new(heading)

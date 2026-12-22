@@ -1,12 +1,15 @@
 use super::background::{Action, Job};
 use super::*;
 use anyhow::{Context, ensure};
-use weft::flow::{self, Flow, Run, RunStatus, Step, Workflow, WorkflowEntry, WorkflowView};
+use weft::flow::{
+    self, Flow, RoleEntry, Run, RunStatus, Step, Workflow, WorkflowEntry, WorkflowView,
+};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Workspace {
     pub definitions: Vec<WorkflowEntry>,
+    pub roles: Vec<RoleEntry>,
     pub runs: Vec<Run>,
     pub dir: Option<PathBuf>,
     pub view: Option<WorkflowView>,
@@ -16,7 +19,7 @@ pub(super) struct Workspace {
     pub notes: std::collections::HashMap<i64, String>,
     pub constraints: std::collections::HashMap<i64, String>,
     pub edits: std::collections::HashMap<(PathBuf, String), inspector::Draft>,
-    pub collapsed: [bool; 3],
+    pub collapsed: [bool; 4],
     pub version: Option<u64>,
     pub poll_at: Option<Instant>,
     last_tick: Option<Instant>,
@@ -59,6 +62,7 @@ impl App {
     pub(super) fn rescan(&mut self) -> Result<()> {
         let project = self.project.as_deref().context("请先打开工程")?;
         self.work.definitions = flow::discover(project)?;
+        self.work.roles = flow::discover_roles(project)?;
         if self.work.run_id.is_none()
             && let Some(dir) = self.work.dir.clone()
         {
@@ -124,6 +128,8 @@ impl App {
 
     pub(super) fn choose_node(&mut self, id: &str, focus: bool) -> Result<()> {
         self.work.follow = false;
+        self.editors.role_draft = None;
+        self.canvas.selected_edge = None;
         if focus {
             self.canvas.focus_id(id)?;
         } else {

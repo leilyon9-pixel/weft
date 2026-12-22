@@ -45,13 +45,22 @@ impl App {
 
     pub(super) fn navigation(&mut self, ui: &mut Ui, menu: bool) {
         let count = self.work.runs.iter().filter(|r| r.wait.is_some()).count();
+        let role_count = self.work.roles.len();
         let mut workflow = None;
         let mut run = None;
-        for (i, name) in ["等我处理", "工作流", "运行记录"].iter().enumerate() {
+        let mut role_pick: Option<String> = None;
+        let mut new_role = false;
+        let mut new_blank_wf = false;
+        for (i, name) in ["等我处理", "工作流", "共享节点", "运行记录"]
+            .iter()
+            .enumerate()
+        {
             ui.add_space(8.);
             let open = !self.work.collapsed[i];
             let label = if i == 0 {
                 format!("{name}  {count}")
+            } else if i == 2 {
+                format!("{name}  {role_count}")
             } else {
                 name.to_string()
             };
@@ -75,12 +84,26 @@ impl App {
                     if menu {
                         ui.memory_mut(|m| m.close_popup());
                     }
+                    self.editors.role_draft = None;
                     self.begin_architect();
                     return;
                 }
+                if row(
+                    ui,
+                    false,
+                    Lead::Icon(icon::FILE_PLUS),
+                    "新建空白工作流",
+                    None,
+                    &[],
+                )
+                .clicked()
+                {
+                    new_blank_wf = true;
+                }
                 for entry in &self.work.definitions {
-                    let active =
-                        self.work.dir.as_ref() == Some(&entry.path) && self.work.run_id.is_none();
+                    let active = self.work.dir.as_ref() == Some(&entry.path)
+                        && self.work.run_id.is_none()
+                        && self.editors.role_draft.is_none();
                     let lead = if entry.error.is_some() {
                         Lead::Status("中断")
                     } else {
@@ -115,8 +138,67 @@ impl App {
                 }
                 continue;
             }
+            if i == 2 {
+                if row(
+                    ui,
+                    self.editors.role_draft.as_ref().is_some_and(|d| d.is_new),
+                    Lead::Icon(icon::PLUS),
+                    "新建共享节点",
+                    None,
+                    &[],
+                )
+                .clicked()
+                {
+                    new_role = true;
+                }
+                for entry in &self.work.roles {
+                    let active = self
+                        .editors
+                        .role_draft
+                        .as_ref()
+                        .is_some_and(|d| !d.is_new && d.id == entry.id);
+                    let trailing = format!("v{}", entry.version);
+                    let used = if entry.used_by.is_empty() {
+                        "暂未被工作流引用".to_owned()
+                    } else {
+                        format!(
+                            "引用：{}",
+                            entry
+                                .used_by
+                                .iter()
+                                .map(|u| format!("{}#{}", u.workflow, u.node))
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        )
+                    };
+                    let tip = format!(
+                        "{}@{} · {}\n{}\n{}",
+                        entry.id, entry.version, entry.title, entry.summary, used
+                    );
+                    if row(
+                        ui,
+                        active,
+                        Lead::Icon(icon::CUBE),
+                        &entry.title,
+                        Some(&trailing),
+                        &[],
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                    {
+                        role_pick = Some(entry.id.clone());
+                    }
+                }
+                if self.work.roles.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(9.);
+                        ui.weak("暂无共享节点");
+                    });
+                }
+                continue;
+            }
             let mut empty = true;
-            for item in self.work.runs.iter().filter(|r| i == 2 || r.wait.is_some()) {
+            for item in self.work.runs.iter().filter(|r| i == 3 || r.wait.is_some()) {
                 empty = false;
                 let label = format!("#{}  {}", item.id, item.requirement);
                 let secs = item.elapsed_seconds;
@@ -169,14 +251,26 @@ impl App {
                 });
             }
         }
-        if menu && (run.is_some() || workflow.is_some()) {
+        if menu && (run.is_some() || workflow.is_some() || role_pick.is_some() || new_role || new_blank_wf) {
             ui.memory_mut(|m| m.close_popup());
         }
-        if let Some(id) = run {
+        if new_blank_wf {
+            self.editors.new_workflow = Some(roles::NewWorkflowDialog {
+                name: String::new(),
+                model: "anthropic/claude-sonnet-5-5".into(),
+            });
+        } else if new_role {
+            self.open_new_role_editor();
+        } else if let Some(id) = role_pick {
+            let result = self.open_role_editor(&id);
+            self.report(result);
+        } else if let Some(id) = run {
+            self.editors.role_draft = None;
             self.show_right = true;
             let result = self.show_run(id);
             self.report(result);
         } else if let Some(path) = workflow {
+            self.editors.role_draft = None;
             let result = self.load_workflow(path, None);
             self.report(result);
         }
