@@ -476,11 +476,9 @@ impl App {
         );
         if layout.open {
             state.tab = Some(
-                match layout.tab {
-                    PanelTab::Workflow if self.page == Detail::Process => "loop",
-                    PanelTab::Workflow => "definition",
-                    PanelTab::Runs => "runs",
-                    PanelTab::Roles => "roles",
+                match self.page {
+                    Detail::Process => "loop",
+                    Detail::Definition => "definition",
                 }
                 .into(),
             );
@@ -576,10 +574,11 @@ mod tests {
         let state = send(app, ui, Command::Snapshot)?;
         element(&state, "button", "检查");
         element(&state, "button", "+ 节点");
-        let tab = element(&state, "button", "运行记录").id;
-        let state = send(app, ui, click(&tab.to_string()))?;
-        assert_eq!(state.tab.as_deref(), Some("runs"));
-        send(app, ui, click("工作流"))?;
+        assert_eq!(state.tab.as_deref(), Some("definition"));
+        let wide = element(&state, "button", "占满主区").id;
+        let state = send(app, ui, click(&wide.to_string()))?;
+        assert_eq!(state.panel.as_deref(), Some("max"));
+        send(app, ui, click("停靠到对话右侧"))?;
 
         let error = send(app, ui, click("没有这个")).unwrap_err().to_string();
         assert!(error.contains("找不到"), "{error}");
@@ -587,19 +586,12 @@ mod tests {
         assert!(error.contains("没有输入框"), "{error}");
 
         send(app, ui, click("甲"))?;
-        send(app, ui, click("新建空白工作流"))?;
-        let state = send(app, ui, Command::Snapshot)?;
-        let field = element(&state, "textbox", "").id;
-        send(app, ui, click(&field.to_string()))?;
+        // Choosing to make one leaves the keyboard in the message box.
+        send(app, ui, click("新建工作流"))?;
         send(app, ui, Command::Type("乙x".into()))?;
         send(app, ui, Command::Key("Backspace".into()))?;
         send_while(app, ui, project, Command::Type("丙".into()), "丁")?;
-        assert_eq!(
-            app.editors.new_workflow.as_ref().unwrap().name,
-            "乙丙丁"
-        );
-        send(app, ui, click("取消"))?;
-        assert!(app.editors.new_workflow.is_none());
+        assert_eq!(app.chat.composer.as_ref().unwrap().text(), "乙丙丁");
 
         let before = send(app, ui, Command::Inspect)?;
         let state = send(app, ui, Command::Snapshot)?;

@@ -188,8 +188,6 @@ pub(super) fn apply_theme(ctx: &egui::Context, t: &'static Theme) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
-pub(super) const CODE_FONTS: [&str; 2] = ["JetBrains Mono", "Maple Mono NF CN"];
-
 fn strong_family() -> FontFamily {
     FontFamily::Name("strong".into())
 }
@@ -207,14 +205,13 @@ pub(super) fn title_font(size: f32) -> FontId {
 }
 
 /// Bundle both interface weights so the metrics are consistent across platforms.
-pub(super) fn install_fonts(ctx: &egui::Context, code_font: &str) {
+pub(super) fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let code: &'static [u8] = match code_font {
-        "Maple Mono NF CN" => include_bytes!("../../assets/fonts/MapleMono-NF-CN-Regular.ttf"),
-        _ => include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
-    };
     for (key, data) in [
-        ("code", code),
+        (
+            "code",
+            include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf").as_slice(),
+        ),
         (
             "source-han",
             include_bytes!("../../assets/fonts/SourceHanSansCN-Regular.otf").as_slice(),
@@ -248,6 +245,14 @@ pub(super) fn install_fonts(ctx: &egui::Context, code_font: &str) {
 }
 
 // ---- Shared widgets -------------------------------------------------------
+
+/// Why a run waits, in words a user knows.
+pub(super) fn wait_name(wait: weft::flow::Wait) -> &'static str {
+    match wait {
+        weft::flow::Wait::Exhausted => "打回次数用完",
+        other => other.as_str(),
+    }
+}
 
 pub(super) fn status_color(t: &Theme, status: &str) -> Color32 {
     match status {
@@ -613,7 +618,7 @@ pub(super) fn port(p: &Painter, center: Pos2, t: &Theme, color: Color32, zoom: f
 pub(super) fn kind_name(kind: weft::flow::Kind) -> &'static str {
     use weft::flow::Kind;
     match kind {
-        Kind::Agent => "Agent",
+        Kind::Agent => "AI 步骤",
         Kind::Command => "命令",
         Kind::Human => "人工确认",
     }
@@ -646,48 +651,4 @@ pub(super) fn dropdown(ui: &mut Ui, rect: Rect, id: &str, lead: &str, label: &st
     glyph(p, end, icon::CARET_DOWN, 12., t.fg2, false);
     focus_ring(ui, &response);
     response
-}
-
-/// An underlined page switch with an optional count. Returns whether clicked.
-pub(super) fn tab_button(ui: &mut Ui, on: bool, name: &str, count: Option<usize>) -> bool {
-    let t = theme(ui.ctx());
-    let color = if on { t.strong } else { t.fg };
-    let p = ui.painter();
-    let label = p.layout_no_wrap(name.to_owned(), FontId::proportional(13.), color);
-    let badge = count
-        .filter(|&n| n > 0)
-        .map(|n| p.layout_no_wrap(n.to_string(), FontId::proportional(11.), t.fg));
-    let badge_width = badge.as_ref().map_or(0., |b| b.size().x + 12. + 6.);
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(label.size().x + badge_width + 12., PANEL_HEADER),
-        Sense::click(),
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, name)
-    });
-    focus_ring(ui, &response);
-    let p = ui.painter();
-    let text_left = rect.left() + 6.;
-    let width = label.size().x;
-    p.galley(
-        pos2(text_left, rect.center().y - label.size().y / 2.),
-        label,
-        color,
-    );
-    if let Some(badge) = badge {
-        let chip = Rect::from_min_size(
-            pos2(text_left + width + 6., rect.center().y - 8.),
-            vec2(badge.size().x + 12., 16.),
-        );
-        p.rect_filled(chip, 8, t.chip);
-        p.galley(chip.center() - badge.size() / 2., badge, t.fg);
-    }
-    if on {
-        p.rect_filled(
-            Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.), rect.right_bottom()),
-            0,
-            t.accent,
-        );
-    }
-    response.clicked()
 }

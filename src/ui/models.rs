@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn one_list_holds_every_subscription_and_keeps_a_saved_id() {
         let ctx = egui::Context::default();
-        install_fonts(&ctx, CODE_FONTS[0]);
+        install_fonts(&ctx);
         let mut lists = ModelLists::default();
         catalog(&mut lists);
         for palette in THEMES {
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn effort_choices_follow_the_model_and_keep_an_unsupported_one() {
         let ctx = egui::Context::default();
-        install_fonts(&ctx, CODE_FONTS[0]);
+        install_fonts(&ctx);
         for palette in THEMES {
             apply_theme(&ctx, palette);
             for (model, saved, shown, hidden) in [
@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn a_model_that_takes_no_level_shows_no_box_for_it() {
         let ctx = egui::Context::default();
-        install_fonts(&ctx, CODE_FONTS[0]);
+        install_fonts(&ctx);
         let mut lists = ModelLists::default();
         for (model, level) in [
             ("anthropic/claude-haiku-4-5", "off"),
@@ -399,26 +399,12 @@ mod tests {
     }
 
     #[test]
-    fn chat_node_new_workflow_and_trial_each_offer_the_effort() -> Result<()> {
+    fn the_chat_and_a_node_each_offer_the_effort() -> Result<()> {
         let root = tempfile::tempdir()?;
         weft::sys::git(root.path(), &["init"])?;
         let model = "openai-codex/gpt-6.2-sol";
         let workflow =
             weft::flow::Workflow::create_blank(root.path(), "demo", model, "high")?;
-        let case = root.path().join("cases/sample");
-        std::fs::create_dir_all(case.join("product"))?;
-        std::fs::write(case.join("body.md"), "正文")?;
-        std::fs::write(
-            case.join("case.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "format": 1, "name": "样例",
-                "source": {"run":1,"step":1,"node":"step1","attempt":1,"before_tree":"t"},
-                "node": {"id":"step1","title":"步骤一","kind":"agent"},
-                "agent": {"executor":"auto","model":model,"effort":"max"},
-                "baseline": {"status":"通过","reason":"","outputs":{}},
-                "expect": null
-            }))?,
-        )?;
         let ctx = egui::Context::default();
         let mut app = App::new(
             &eframe::CreationContext::_new_kittest(ctx.clone()),
@@ -446,16 +432,6 @@ mod tests {
             app.choose_node("step1", false)?;
             app.page = panel::Detail::Definition;
             render(&mut app, "强度 · 高");
-            app.editors.new_workflow = Some(roles::NewWorkflowDialog {
-                name: String::new(),
-                model: model.into(),
-                effort: "low".into(),
-            });
-            render(&mut app, "强度 · 低");
-            app.editors.new_workflow = None;
-            app.open_trial_panel(Some(case.clone()));
-            render(&mut app, "强度 · 最高");
-            app.trial.open = false;
         }
         Ok(())
     }

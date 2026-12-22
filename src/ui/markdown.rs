@@ -451,7 +451,7 @@ mod tests {
             reply.push_str(&format!("{i}. 第 {i} 项\n"));
         }
         let ctx = egui::Context::default();
-        install_fonts(&ctx, CODE_FONTS[0]);
+        install_fonts(&ctx);
         for palette in THEMES {
             apply_theme(&ctx, palette);
             let input = egui::RawInput {

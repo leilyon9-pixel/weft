@@ -54,7 +54,7 @@ pub(super) struct Panel {
     pub(super) folded: HashSet<PathBuf>,
     messages: Vec<SavedMessage>,
     version: Option<u64>,
-    composer: Option<composer::Composer>,
+    pub(super) composer: Option<composer::Composer>,
     drafts: Vec<(Current, String)>,
     model: String,
     effort: String,
@@ -754,10 +754,6 @@ impl App {
         let covered = self.detail.is_some()
             || self.chat.renaming.is_some()
             || self.chat.deleting.is_some()
-            || self.editors.role_draft.is_some()
-            || self.editors.new_workflow.is_some()
-            || self.editors.extract_role.is_some()
-            || self.trial.open
             || ctx.memory(|m| m.any_popup_open());
         if !self.chat.replying(id)
             || editor.is_some_and(composer::Composer::composing)

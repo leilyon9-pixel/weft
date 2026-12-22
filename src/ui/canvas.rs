@@ -29,7 +29,6 @@ struct Drag {
 struct Link {
     from: usize,
     to: usize,
-    items: Vec<String>,
 }
 
 struct ReturnLink {
@@ -37,7 +36,6 @@ struct ReturnLink {
     to: usize,
     used: u64,
     max: u64,
-    items: Vec<String>,
 }
 
 struct Card {
@@ -232,14 +230,9 @@ impl Canvas {
                     to,
                     used: 0,
                     max,
-                    items: edge.items.clone(),
                 });
             } else {
-                canvas.links.push(Link {
-                    from,
-                    to,
-                    items: edge.items.clone(),
-                });
+                canvas.links.push(Link { from, to });
             }
         }
         canvas.fit = true;
@@ -516,12 +509,8 @@ impl Canvas {
             self.command = Some(edit::Command::Add(new, at));
             ui.close_menu();
         }
-        if self.offers.workflow && ui.button("自动排列").clicked() {
+        if ui.button("自动排列").clicked() {
             self.command = Some(edit::Command::Arrange);
-            ui.close_menu();
-        }
-        if ui.button("总览").clicked() {
-            self.fit();
             ui.close_menu();
         }
     }
@@ -554,12 +543,12 @@ impl Canvas {
 
     fn background_menu(&mut self, ui: &mut egui::Ui) {
         match self.menu.clone() {
-            Some(MenuTarget::Blank(at)) => self.add_menu(ui, Some(at)),
+            Some(MenuTarget::Blank(at)) if self.offers.workflow => self.add_menu(ui, Some(at)),
             Some(MenuTarget::Edge(edge)) if self.offers.edit => {
                 let retype = if edge.back {
-                    "改类型：改为数据线"
+                    "改类型：改为传递线"
                 } else {
-                    "改类型：改为失败回边"
+                    "改类型：改为打回线"
                 };
                 if ui.button("删除连线").clicked() {
                     self.command = Some(edit::Command::DeleteEdge(edge.clone()));
@@ -845,37 +834,23 @@ impl Canvas {
                 .iter()
                 .map(|p| viewport.min + self.pan + p.to_vec2() * z)
                 .collect();
-            let text = if wire.back {
+            // Only a return line says anything: how often it has been taken.
+            // What a line carries is shown by clicking it.
+            if wire.back && z >= 0.47 {
                 let back = &self.returns[index - self.links.len()];
-                (z >= 0.47).then(|| {
-                    let mut detail = format!("已用 {}/{}", back.used, back.max);
-                    if (picked || touched) && !back.items.is_empty() {
-                        detail = format!("{detail} · {}", back.items.join("、"));
-                    }
-                    let tint = if picked {
-                        t.accent
-                    } else if back.used > 0 {
-                        t.run
-                    } else {
-                        t.fg2
-                    };
-                    (detail, (11. * z).clamp(10., 14.), tint)
-                })
-            } else {
-                let items = &self.links[index].items;
-                ((picked || touched) && z >= 0.65 && !items.is_empty()).then(|| {
-                    let tint = if picked { t.accent } else { t.fg2 };
-                    (items.join(" · "), (10.5 * z).clamp(9.5, 13.), tint)
-                })
-            };
-            if let Some((detail, size, tint)) = text {
-                // Data beside a channel on the left of its cards reads outward.
-                let leftward = !wire.back
-                    && route
-                        .channel
-                        .is_some_and(|x| x < self.cards[wire.from].origin.x);
-                let galley = paint.layout_no_wrap(detail, FontId::proportional(size), tint);
-                labels.push((galley, points.clone(), leftward, dimmed, tint));
+                let tint = if picked {
+                    t.accent
+                } else if back.used > 0 {
+                    t.run
+                } else {
+                    t.fg2
+                };
+                let galley = paint.layout_no_wrap(
+                    format!("打回 {}/{}", back.used, back.max),
+                    FontId::proportional((11. * z).clamp(10., 14.)),
+                    tint,
+                );
+                labels.push((galley, points.clone(), dimmed, tint));
             }
             if !wire.back {
                 ports.push((wire.from, points[0], dimmed, color, lit));
@@ -910,14 +885,13 @@ impl Canvas {
         // labels and, if it can, other lines. With none, it goes under the cards.
         let mut placed: Vec<Rect> = Vec::new();
         let mut above = Vec::new();
-        for (galley, points, leftward, dimmed, tint) in labels {
+        for (galley, points, dimmed, tint) in labels {
             let size = galley.size();
-            let sides = if leftward { [-1., 1.] } else { [1., -1.] };
             let spots: Vec<Rect> = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8]
                 .into_iter()
                 .flat_map(|fraction| {
                     let at = route::along(&points, fraction);
-                    sides.map(|side: f32| {
+                    [1., -1.].map(|side: f32| {
                         let x = if side > 0. { at.x + 6. } else { at.x - 6. - size.x };
                         Rect::from_min_size(pos2(x, at.y - size.y * 0.5), size)
                     })
@@ -1054,9 +1028,8 @@ impl Canvas {
         for (i, response) in cards {
             let node = &self.cards[i];
             response.on_hover_text(format!(
-                "{} · {}\n{}\n{}\n拖动摆放 · 双击聚焦 · F 回到可读大小",
+                "{}\n{}\n{}\n拖动摆放 · 双击聚焦 · F 回到可读大小",
                 kind_name(node.kind),
-                node.id,
                 node.title,
                 format!("{} · {} {}", node.status, node.caption, node.activity)
             ));
@@ -1218,18 +1191,9 @@ impl App {
             egui::UiBuilder::new().max_rect(header.shrink2(vec2(10., 0.))),
             |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(title(
-                        t,
-                        if self.work.preview.is_some() {
-                            "工作流预览"
-                        } else {
-                            "工作流画布"
-                        },
-                        12.,
-                    ))
-                    .on_hover_ui(|ui| {
-                        ui.label("拖动节点摆放 · 双击聚焦 · 拖动空白平移 · 滚轮缩放");
-                    });
+                    if self.work.preview.is_some() {
+                        ui.label(title(t, "工作流预览", 12.));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.canvas_tools(ui);
                     });
@@ -1275,12 +1239,10 @@ impl App {
         }
         if self.canvas.selected_edge != prev_edge && self.canvas.selected_edge.is_some() {
             self.work.follow = false;
-            self.editors.role_draft = None;
             ui.ctx().request_repaint();
         }
         if self.canvas.selected != previous || self.canvas.clicked {
             self.work.follow = false;
-            self.editors.role_draft = None;
             let result = self.sync_inspector();
             self.report(result);
             ui.ctx().request_repaint();
@@ -1300,8 +1262,8 @@ impl App {
     fn canvas_tools(&mut self, ui: &mut egui::Ui) {
         let t = theme(ui.ctx());
         ui.spacing_mut().item_spacing.x = 2.;
-        if icon_button_with(ui, icon::MINUS, "缩小", 26., false).clicked() {
-            self.canvas.zoom_button = Some(1. / 1.25);
+        if icon_button_with(ui, icon::CORNERS_OUT, "总览全部节点", 26., false).clicked() {
+            self.canvas.fit();
         }
         if ui
             .add_sized(
@@ -1313,48 +1275,11 @@ impl App {
                 )
                 .frame(false),
             )
-            .on_hover_text("恢复 100% 大小")
+            .on_hover_text("滚轮缩放，点击恢复 100%")
             .clicked()
         {
             self.canvas.zoom_button = Some(1. / self.canvas.zoom);
         }
-        if icon_button_with(ui, icon::PLUS, "放大", 26., false).clicked() {
-            self.canvas.zoom_button = Some(1.25);
-        }
-        ui.add_space(8.);
-        if icon_button_with(ui, icon::CORNERS_OUT, "总览全部节点", 26., false).clicked() {
-            self.canvas.fit();
-        }
-        if ui
-            .add_enabled_ui(self.canvas.selected.is_some(), |ui| {
-                icon_button_with(
-                    ui,
-                    icon::CROSSHAIR_SIMPLE,
-                    "聚焦选中节点 · Ctrl+0",
-                    26.,
-                    false,
-                )
-            })
-            .inner
-            .clicked()
-        {
-            self.canvas.focus_selected();
-        }
-        ui.menu_button(RichText::new(icon::DOTS_THREE).size(16.), |ui| {
-            if ui
-                .add_enabled(self.work.view.is_some(), egui::Button::new("自动排列"))
-                .on_hover_text("清除手动摆放的位置")
-                .clicked()
-            {
-                self.arrange();
-                ui.close_menu();
-            }
-            ui.label(
-                RichText::new("双击节点聚焦 · Esc 取消选择")
-                    .size(12.)
-                    .color(t.fg2),
-            );
-        });
     }
 
     /// What the menus may offer for what is on show.
@@ -1424,7 +1349,6 @@ pub(super) mod tests {
         let link = |from, to| Link {
             from,
             to,
-            items: Vec::new(),
         };
         let canvas = Canvas {
             links: vec![link(0, 1), link(1, 2), link(0, 3), link(4, 2)],
@@ -1472,13 +1396,9 @@ pub(super) mod tests {
         assert_eq!(app.canvas.cards.len(), 6);
         assert_eq!(app.canvas.links.len(), 10);
         assert_eq!(app.canvas.returns.len(), 3);
-        let review_from_approve = app.canvas.links.iter().find(|link| {
+        assert!(app.canvas.links.iter().any(|link| {
             app.canvas.cards[link.from].id == "approve" && app.canvas.cards[link.to].id == "review"
-        });
-        assert_eq!(
-            review_from_approve.map(|link| link.items.as_slice()),
-            Some(&["constraints".to_owned()][..])
-        );
+        }));
         for link in &app.canvas.links {
             assert!(app.canvas.cards[link.from].rect().bottom() < app.canvas.cards[link.to].origin.y);
         }
@@ -1495,7 +1415,7 @@ pub(super) mod tests {
                 let bounds = app.canvas.screen_rect(area.min, app.canvas.bounds());
                 assert!(area.expand(1.).contains_rect(bounds), "{area:?} {bounds:?}");
                 if size.x > 1000. {
-                    assert!(labels.iter().any(|s| s == "已用 0/5"), "{labels:?}");
+                    assert!(labels.iter().any(|s| s == "打回 0/5"), "{labels:?}");
                     assert!(labels.iter().any(|s| s == "确认方案"), "{labels:?}");
                 }
             }
@@ -1666,7 +1586,7 @@ pub(super) mod tests {
     #[test]
     fn fit_focus_and_resize_keep_the_selection_in_view() -> Result<()> {
         let ctx = egui::Context::default();
-        install_fonts(&ctx, CODE_FONTS[0]);
+        install_fonts(&ctx);
         let mut canvas = Canvas::default();
         for (id, x) in [("plan", 0.), ("check", 850.)] {
             canvas.cards.push(Card {
@@ -1679,11 +1599,7 @@ pub(super) mod tests {
                 origin: pos2(x, 32.),
             });
         }
-        canvas.links.push(Link {
-            from: 0,
-            to: 1,
-            items: Vec::new(),
-        });
+        canvas.links.push(Link { from: 0, to: 1 });
         let render = |canvas: &mut Canvas, width| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 360.))),
@@ -1830,9 +1746,8 @@ pub(super) mod tests {
         assert_eq!(app.canvas.zoom, 1.);
 
         // The menu puts everything back.
-        let header = ui.find(|text, _| text == "工作流画布").y;
-        let menu = ui.find(|text, at| text == icon::DOTS_THREE && (at.y - header).abs() < 6.);
-        ui.click(&mut app, menu);
+        let corner = app.canvas.viewport().min + vec2(10., 10.);
+        ui.right_click(&mut app, corner);
         let arrange = ui.find(|text, _| text == "自动排列");
         ui.click(&mut app, arrange);
         assert_eq!(app.canvas.positions(), before);
@@ -1968,7 +1883,7 @@ pub(super) mod tests {
             .collect();
         let mut canvas = Canvas::from_view(&view);
         let ctx = egui::Context::default();
-        install_fonts(&ctx, CODE_FONTS[0]);
+        install_fonts(&ctx);
         let render = |canvas: &mut Canvas, events| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 700.))),
@@ -2057,7 +1972,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn shared_role_library_and_edge_editor_render_in_both_themes() -> Result<()> {
+    fn shared_roles_load_and_the_edge_editor_renders_in_both_themes() -> Result<()> {
         use eframe::App as _;
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -2079,15 +1994,8 @@ pub(super) mod tests {
             let _ = ctx.run(input, |ctx| app.update(ctx, &mut frame));
         };
         for palette in THEMES {
-            // 1. Shared role editor view
-            app.open_role_editor("independent-review")?;
-            run_frame(&mut app, palette);
-            assert!(app.editors.role_draft.is_some());
-            app.editors.role_draft = None;
-
-            // 2. Canvas selected edge editor view (both solid and dashed back edge)
+            // Canvas selected edge editor view (both solid and dashed back edge)
             app.canvas.selected = None;
-            app.layout.tab = panel::PanelTab::Workflow;
             app.canvas.selected_edge = Some(SelectedEdge {
                 from: "plan".into(),
                 to: "approve".into(),
@@ -2101,17 +2009,6 @@ pub(super) mod tests {
             });
             run_frame(&mut app, palette);
             app.canvas.selected_edge = None;
-
-            // 3. Single-node trial comparison workbench window
-            app.trial.open = true;
-            app.trial.report = Some(serde_json::json!({
-                "baseline": {"passed": false, "outputs": {"verdict": "fail", "report": "旧版漏检"}},
-                "trial": {"passed": true, "failure_layer": null, "reason": "", "outputs": {"verdict": "pass", "report": "新版通过"}},
-                "comparison": {"same_verdict": false}
-            }));
-            run_frame(&mut app, palette);
-            app.trial.open = false;
-            app.trial.report = None;
         }
         Ok(())
     }

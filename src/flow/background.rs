@@ -30,13 +30,6 @@ pub enum Action {
     Rerun(i64, String),
     Resume(i64, bool),
     Stop(i64),
-    TryCase {
-        case_dir: PathBuf,
-        body_file: Option<PathBuf>,
-        model: Option<String>,
-        effort: Option<String>,
-        service_tier: Option<String>,
-    },
 }
 
 pub struct Job {
@@ -124,27 +117,6 @@ impl Job {
             Action::Stop(run) => {
                 cmd.arg("stop").arg(run.to_string());
             }
-            Action::TryCase {
-                case_dir,
-                body_file,
-                model,
-                effort,
-                service_tier,
-            } => {
-                cmd.arg("try").arg("--case").arg(case_dir);
-                if let Some(body) = body_file {
-                    cmd.arg("--body").arg(body);
-                }
-                if let Some(m) = model {
-                    cmd.arg("--model").arg(m);
-                }
-                if let Some(level) = effort {
-                    cmd.arg("--effort").arg(level);
-                }
-                if let Some(tier) = service_tier {
-                    cmd.arg("--service-tier").arg(tier);
-                }
-            }
         }
         let output = tempfile::tempfile()?;
         let errors = tempfile::tempfile()?;
@@ -181,29 +153,5 @@ impl Job {
             bail!("后台执行中断（{status}）\n{log}");
         }
         Ok(true)
-    }
-
-    pub fn take_json(&mut self) -> Result<serde_json::Value> {
-        self.output.rewind()?;
-        serde_json::from_reader(&self.output).context("后台返回结果不是有效的 JSON")
-    }
-
-    pub fn cancel(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            #[cfg(windows)]
-            {
-                let _ = sys::command("taskkill")
-                    .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
-                    .output();
-            }
-            #[cfg(unix)]
-            {
-                let _ = sys::command("kill")
-                    .args(["-9", &self.child.id().to_string()])
-                    .output();
-            }
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
     }
 }

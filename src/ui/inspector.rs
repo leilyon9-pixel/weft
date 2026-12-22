@@ -211,7 +211,7 @@ impl App {
                 if resume {
                     let more = run.wait == Some(Wait::Exhausted);
                     let caption = if more {
-                        "追加一次回边并继续"
+                        "再试一次"
                     } else {
                         "继续运行"
                     };
@@ -382,7 +382,12 @@ impl App {
                             output.fingerprint,
                             output.path.display()
                         );
-                        file_button(ui, &label, &output.path, &hover, &mut self.detail);
+                        let open = if verbatim(&output.name) {
+                            &mut self.detail
+                        } else {
+                            &mut self.document
+                        };
+                        file_button(ui, &label, &output.path, &hover, open);
                     }
                 }
                 if !info.inputs.is_empty() {
@@ -402,7 +407,13 @@ impl App {
                             input.path.display()
                         );
                         let label = format!("{what}{suffix}");
-                        file_button(ui, &label, &input.path, &hover, &mut self.detail);
+                        let name = input.name.split_once('.').map_or("", |(_, output)| output);
+                        let open = if verbatim(name) {
+                            &mut self.detail
+                        } else {
+                            &mut self.document
+                        };
+                        file_button(ui, &label, &input.path, &hover, open);
                     }
                 }
                 ui.add_space(6.);
@@ -500,8 +511,13 @@ fn decision(run: i64, step: i64, pass: bool, text: &str) -> Action {
     }
 }
 
+/// Whether an output is read as it is rather than as Markdown.
+fn verbatim(output: &str) -> bool {
+    output == LOG || output == CHANGES
+}
+
 /// A node's title as a name in a sentence.
-fn named(workflow: &Workflow, id: &str) -> String {
+pub(super) fn named(workflow: &Workflow, id: &str) -> String {
     format!("「{}」", workflow.node(id).map_or(id, |n| &n.title))
 }
 

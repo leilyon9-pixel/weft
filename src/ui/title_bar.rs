@@ -219,6 +219,9 @@ impl App {
                 ui.set_width(rect.width().max(260.) - 16.);
                 egui::ScrollArea::vertical()
                     .max_height(420.)
+                    // A popup keeps the size it first had; without this a
+                    // scroll area in it stays at egui's 64 point minimum.
+                    .min_scrolled_height(420.)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.;
                         if row(
@@ -272,20 +275,6 @@ impl App {
                     }
                 }
             });
-            let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), Sense::hover());
-            ui.painter().rect_filled(rule, 0, t.groove);
-            ui.menu_button(format!("代码字体    {}", self.font), |ui| {
-                for name in CODE_FONTS {
-                    if ui.selectable_label(self.font == name, name).clicked() {
-                        self.font = name.to_owned();
-                        install_fonts(ui.ctx(), name);
-                        let saved = save_setting(FONT_SETTING, name);
-                        self.report(saved);
-                        ui.close_menu();
-                    }
-                }
-            });
-            ui.label("界面字体    思源黑体");
         })
         .response
         .on_hover_text("设置");
@@ -400,7 +389,7 @@ mod tests {
     #[test]
     fn login_result_updates_the_connections_menu_in_both_themes() {
         let ctx = egui::Context::default();
-        install_fonts(&ctx, CODE_FONTS[0]);
+        install_fonts(&ctx);
         let (tx, rx) = mpsc::channel();
         let mut menu = Connections {
             pending: Some(rx),
