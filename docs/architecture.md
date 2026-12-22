@@ -34,7 +34,7 @@ flowchart LR
 
 ## 节点 Loop 与认证
 
-[认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检，并向 CLI、流程预检与模型选择器暴露统一的能力矩阵（文本、图片、工具、结构化交付、取消、用量事件的 `verified` / `declared` / `unsupported` / `untested` 状态）。[运行时适配](../src/runtime/mod.rs) 按节点的 `executor` 与模型解析出实际运行时（`claude-cli`、`codex-cli`、`antigravity-cli` 或过渡期的 `pi`），`flow check` 按解析结果报告。`verified` 只来自 [实测记录](../src/runtime/verified.json)：记录含运行时、CLI 版本、日期和通过项，与本机 `--version` 一致才生效，否则为 `untested`。OAuth 准备就绪并不保证请求有剩余额度。
+[认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检，并向 CLI、流程预检与模型选择器暴露统一的能力矩阵（文本、图片、工具、只读、命令、结构化交付、取消、用量事件、限流、登录过期、额外用量的 `verified` / `declared` / `unsupported` / `untested` 状态，名称与字段只在运行时适配的一张表里定义）。Codex 的 `exec --json` 不给额度信号，额外用量固定为 `unsupported`。[运行时适配](../src/runtime/mod.rs) 按节点的 `executor` 与模型解析出实际运行时（`claude-cli`、`codex-cli`、`antigravity-cli` 或过渡期的 `pi`），`flow check` 按解析结果报告。`verified` 只来自 [实测记录](../src/runtime/verified.json)：记录含运行时、CLI 版本、日期和通过项，与本机 `--version` 一致才生效，否则为 `untested`。OAuth 准备就绪并不保证请求有剩余额度。
 
 [执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 每次新起无会话的官方 CLI，权限按节点声明收紧：
 
@@ -76,4 +76,10 @@ flowchart LR
 
 ## 验证入口
 
-`./build.ps1` 构建发布程序，`./build.ps1 -Test` 跑完整离线套件。[集成测试](../tests/flow.rs) 使用临时 Git 仓库、回环模型与模拟官方 CLI，模拟 CLI 通过真实的 node-tools 调用命令和读文件。真实账号的权限探针是忽略测试，按需运行 `cargo test --release --test flow -- --ignored real_cli`。桌面测试覆盖双主题、画布布局、工作区刷新、审批和对话预览。真实 OAuth 请求另行验证，使用 `flow show` 检查节点状态、事件和产出，使用 Git 审阅运行分支。
+`./build.ps1` 构建发布程序，`./build.ps1 -Test` 跑完整离线套件。[集成测试](../tests/flow.rs) 使用临时 Git 仓库、回环模型与模拟官方 CLI，模拟 CLI 通过真实的 node-tools 调用命令和读文件。[官方 CLI 实测](../tests/real_cli/mod.rs) 是忽略测试，按需运行 `cargo test --release --test flow -- --ignored real_cli::claude`（或 `real_cli::codex`），分三类，只有第一类能写进实测记录：
+
+- **实测**：订阅账号跑越权、只读、停止和小工作流。启动前清掉会改变登录方式的继承变量并确认是订阅登录；断言被拦住时同时要求模型确实尝试过（或工具表里没有这项能力），没试记为失败；遇限流即停。
+- **模拟**（`_simulated_`）：真实 CLI、空的隔离登录目录，模型请求指向本机假服务，验证限流、登录过期的识别，以及 Codex 只读沙箱拒绝 `apply_patch`。假服务同时充当代理并记录请求，断言没有外连。
+- **未登录**（`_not_logged_in`）：真实 CLI 加空目录，验证提示 `auth login`，不等于登录过期。
+
+桌面测试覆盖双主题、画布布局、工作区刷新、审批和对话预览。真实 OAuth 请求另行验证，使用 `flow show` 检查节点状态、事件和产出，使用 Git 审阅运行分支。

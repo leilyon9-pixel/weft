@@ -96,9 +96,14 @@ pub struct Capabilities {
     pub text: Support,
     pub image: Support,
     pub tools: Support,
+    pub read_only: Support,
+    pub commands: Support,
     pub structured_delivery: Support,
     pub cancel: Support,
     pub usage_events: Support,
+    pub rate_limit: Support,
+    pub login_expired: Support,
+    pub extra_usage: Support,
     /// The real-account record behind every `Verified` above, if any.
     pub record: Option<Record>,
 }
@@ -120,30 +125,28 @@ pub struct Record {
 const RECORDS: &str = include_str!("verified.json");
 
 impl Capabilities {
-    fn item(&mut self, name: &str) -> Option<&mut Support> {
-        Some(match name {
-            "text" => &mut self.text,
-            "image" => &mut self.image,
-            "tools" => &mut self.tools,
-            "structured_delivery" => &mut self.structured_delivery,
-            "cancel" => &mut self.cancel,
-            "usage_events" => &mut self.usage_events,
-            _ => return None,
-        })
+    /// Every capability: record name, label and level. The only list of them.
+    fn items(&mut self) -> [(&'static str, &'static str, &mut Support); 11] {
+        [
+            ("text", "文本", &mut self.text),
+            ("image", "图片", &mut self.image),
+            ("tools", "工具", &mut self.tools),
+            ("read_only", "只读", &mut self.read_only),
+            ("commands", "命令", &mut self.commands),
+            ("structured_delivery", "交付", &mut self.structured_delivery),
+            ("cancel", "取消", &mut self.cancel),
+            ("usage_events", "用量", &mut self.usage_events),
+            ("rate_limit", "限流", &mut self.rate_limit),
+            ("login_expired", "登录过期", &mut self.login_expired),
+            ("extra_usage", "额外用量", &mut self.extra_usage),
+        ]
     }
 
     pub fn summary(&self) -> String {
         let mut unsupported = Vec::new();
         let mut untested = Vec::new();
-        for (name, level) in [
-            ("文本", self.text),
-            ("图片", self.image),
-            ("工具", self.tools),
-            ("交付", self.structured_delivery),
-            ("取消", self.cancel),
-            ("用量", self.usage_events),
-        ] {
-            match level {
+        for (_, name, level) in self.clone().items() {
+            match *level {
                 Support::Unsupported => unsupported.push(name),
                 Support::Untested => untested.push(name),
                 Support::Verified | Support::Declared => {}
@@ -217,9 +220,18 @@ fn capabilities_for(
         text: Support::Untested,
         image,
         tools: Support::Untested,
+        read_only: Support::Untested,
+        commands: Support::Untested,
         structured_delivery: Support::Untested,
         cancel: Support::Untested,
         usage_events: Support::Untested,
+        rate_limit: Support::Untested,
+        login_expired: Support::Untested,
+        // `codex exec --json` reports no quota, so Weft cannot break the circuit.
+        extra_usage: match kind {
+            ExecutorKind::Codex => Support::Unsupported,
+            _ => Support::Untested,
+        },
         record: None,
     };
     if !records.iter().any(|r| r.runtime == runtime) {
@@ -236,12 +248,21 @@ fn capabilities_for(
         return caps;
     };
     for name in &record.items {
-        if let Some(item) = caps.item(name) {
+        if let Some((_, _, item)) = caps.items().into_iter().find(|(key, ..)| key == name) {
             *item = Support::Verified;
         }
     }
     caps.record = Some(record.clone());
     caps
+}
+
+/// The official CLI Weft would start, for the real-account tests.
+pub fn cli_path(provider: Provider) -> Result<std::path::PathBuf> {
+    match provider {
+        Provider::Claude => claude::locate(),
+        Provider::Gpt => codex::locate(),
+        Provider::Gemini => bail!("真实账号测试不含 Gemini"),
+    }
 }
 
 pub(crate) fn require_pi() -> Result<()> {
@@ -480,6 +501,25 @@ mod tests {
     fn records_file_parses_and_pi_reports_itself() -> Result<()> {
         let records: Vec<Record> = serde_json::from_str(RECORDS)?;
         assert!(records.iter().all(|r| r.date.len() == 10 && !r.version.is_empty()));
+        // An unknown item name would be ignored silently.
+        let mut caps = capabilities_for(ExecutorKind::Codex, Provider::Gpt, &[], || None);
+        assert_eq!(caps.extra_usage, Support::Unsupported);
+        let names: Vec<&str> = caps.items().into_iter().map(|(name, ..)| name).collect();
+        for item in records.iter().flat_map(|r| &r.items) {
+            assert!(names.contains(&item.as_str()), "verified.json 里的未知能力项 {item}");
+        }
+        let json = serde_json::to_value(&caps)?;
+        let mut serialized: Vec<&str> = json
+            .as_object()
+            .context("对象")?
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !["provider", "runtime", "route", "record"].contains(key))
+            .collect();
+        let mut listed = names.clone();
+        serialized.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(serialized, listed, "能力结构与能力表不一致");
         let runtime = |executor, model| {
             executor_capabilities(executor, model).map(|caps| caps.map(|caps| caps.runtime))
         };

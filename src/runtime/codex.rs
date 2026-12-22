@@ -26,7 +26,7 @@ fn codex_home() -> Option<PathBuf> {
         .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".codex")))
 }
 
-fn locate() -> Result<PathBuf> {
+pub(super) fn locate() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("WEFT_CODEX") {
         let path = PathBuf::from(path);
         ensure!(path.is_absolute(), "WEFT_CODEX 需要绝对路径");

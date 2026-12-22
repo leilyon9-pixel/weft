@@ -275,6 +275,7 @@ pub(crate) fn classify_error(provider: &str, detail: &str) -> String {
         || lower.contains("rate_limit")
         || lower.contains("rate limit")
         || lower.contains("usage_limit_reached")
+        || lower.contains("hit your usage limit")
         || lower.contains("spend limit")
         || lower.contains("quota")
     {
@@ -285,6 +286,9 @@ pub(crate) fn classify_error(provider: &str, detail: &str) -> String {
         || lower.contains("authentication")
         || lower.contains("token expired")
         || lower.contains("login required")
+        || lower.contains("failed to authenticate. api error: 401")
+        || lower.contains("please run /login")
+        || lower.contains("access token could not be refreshed")
     {
         return format!("{provider} 订阅登录已失效，请重新运行 auth login 后继续：{detail}");
     }
@@ -334,5 +338,29 @@ mod tests {
     fn classifies_rate_limit_and_auth_errors() {
         assert!(classify_error("Claude", "HTTP 429 usage_limit_reached").contains("429"));
         assert!(classify_error("Codex", "401 unauthorized token expired").contains("auth login"));
+        // Texts the CLIs really printed (Claude Code 2.1.332, Codex 0.172.0).
+        for text in [
+            "HTTP 429  API Error: Request rejected (429) · fake limit",
+            "You’ve hit your usage limit. To get more access now, send a request to your admin or try again at 4:42 PM.",
+        ] {
+            assert!(classify_error("Codex", text).contains("限流"), "{text}");
+        }
+        for text in [
+            "HTTP 401  Failed to authenticate. API Error: 401 fake expired",
+            "unexpected status 401 Unauthorized: fake expired, url: http://127.0.0.1:1/v1/responses",
+            "Not logged in · Please run /login",
+            "Your access token could not be refreshed. Please log out and sign in again.",
+        ] {
+            assert!(classify_error("Claude", text).contains("订阅登录已失效"), "{text}");
+        }
+        // Ordinary failures stay ordinary.
+        for text in [
+            "disk usage limit exceeded while writing the log",
+            "the page could not be refreshed",
+            "git: failed to authenticate with the remote",
+            "see /login.html for details",
+        ] {
+            assert!(classify_error("Claude", text).starts_with("Claude 执行失败"), "{text}");
+        }
     }
 }
