@@ -133,6 +133,10 @@ impl RuntimeAdapter for Gemini {
             client: Some(client()?),
         })
     }
+
+    fn version_output(&self) -> Result<String> {
+        Ok(probe(agy()?.arg("--version"))?.1)
+    }
 }
 
 pub(super) fn validate(model: &str) -> Result<()> {
@@ -186,13 +190,15 @@ pub(crate) fn run(
         schema_file.to_string_lossy().into_owned()
     };
 
-    let mut deny: Vec<&str> = vec!["read_url(*)", "execute_url(*)", "mcp(*)"];
-    if !req.writes {
-        deny.push("write_file(*)");
-    }
-    if !req.has_commands {
-        deny.push("command(*)");
-    }
+    // Antigravity cannot confine writes or commands to a node's declared
+    // scope, so `agent::run` only sends it read-only nodes without commands.
+    let deny = [
+        "read_url(*)",
+        "execute_url(*)",
+        "mcp(*)",
+        "write_file(*)",
+        "command(*)",
+    ];
     let settings = json!({
         "useG1Credits": false,
         "allowNonWorkspaceAccess": false,

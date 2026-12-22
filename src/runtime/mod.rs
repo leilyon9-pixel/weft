@@ -5,15 +5,17 @@ mod claude;
 mod codex;
 pub(crate) mod executor;
 mod gemini;
+pub(crate) mod tools;
 
 use crate::{
     auth::{self, AccountSummary, AuthStatus, Provider},
     runner::{packaged, pi_profile, probe},
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use executor::ExecutorKind;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, process::Command};
+use std::{fs, process::Command, sync::OnceLock};
 
 pub(crate) trait AuthAdapter {
     fn status(&self) -> Result<AuthStatus>;
@@ -33,6 +35,18 @@ pub(crate) struct ModelConfig {
 pub(crate) trait RuntimeAdapter: AuthAdapter {
     fn models(&self) -> Result<Vec<String>>;
     fn configure(&self, model: &str) -> Result<ModelConfig>;
+    /// The installed CLI's `--version` output.
+    fn version_output(&self) -> Result<String>;
+}
+
+/// The first token that looks like a version number, e.g. `2.1.332` from
+/// `2.1.332 (Claude Code)` or `0.172.0` from `codex-cli 0.172.0`.
+fn parse_version(output: &str) -> Option<String> {
+    output
+        .split_whitespace()
+        .map(|token| token.trim_start_matches('v'))
+        .find(|token| token.starts_with(|c: char| c.is_ascii_digit()) && token.contains('.'))
+        .map(str::to_owned)
 }
 
 /// Primary subscription adapters backed directly by the official CLIs.
@@ -85,9 +99,39 @@ pub struct Capabilities {
     pub structured_delivery: Support,
     pub cancel: Support,
     pub usage_events: Support,
+    /// The real-account record behind every `Verified` above, if any.
+    pub record: Option<Record>,
 }
 
+/// One real-account verification of a CLI version (`src/runtime/verified.json`).
+/// Only what a record lists, for the exact installed version, shows as verified.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub runtime: String,
+    pub version: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// Field names of `Capabilities` that passed, e.g. `structured_delivery`.
+    pub items: Vec<String>,
+    /// Where the evidence is kept.
+    pub evidence: String,
+}
+
+const RECORDS: &str = include_str!("verified.json");
+
 impl Capabilities {
+    fn item(&mut self, name: &str) -> Option<&mut Support> {
+        Some(match name {
+            "text" => &mut self.text,
+            "image" => &mut self.image,
+            "tools" => &mut self.tools,
+            "structured_delivery" => &mut self.structured_delivery,
+            "cancel" => &mut self.cancel,
+            "usage_events" => &mut self.usage_events,
+            _ => return None,
+        })
+    }
+
     pub fn summary(&self) -> String {
         let mut unsupported = Vec::new();
         let mut untested = Vec::new();
@@ -116,42 +160,88 @@ impl Capabilities {
     }
 }
 
+/// What the default official CLI for `provider` can do on this machine.
 pub fn capabilities(provider: Provider) -> Capabilities {
-    match provider {
-        Provider::Claude => Capabilities {
-            provider,
-            runtime: "claude-cli",
-            route: "claude --print (Claude OAuth)",
-            text: Support::Verified,
-            image: Support::Declared,
-            tools: Support::Verified,
-            structured_delivery: Support::Verified,
-            cancel: Support::Verified,
-            usage_events: Support::Verified,
-        },
-        Provider::Gpt => Capabilities {
-            provider,
-            runtime: "codex-cli",
-            route: "codex exec (ChatGPT OAuth)",
-            text: Support::Verified,
-            image: Support::Declared,
-            tools: Support::Verified,
-            structured_delivery: Support::Verified,
-            cancel: Support::Verified,
-            usage_events: Support::Verified,
-        },
-        Provider::Gemini => Capabilities {
-            provider,
-            runtime: "antigravity-cli",
-            route: "agy stream-json (Google OAuth)",
-            text: Support::Verified,
-            image: Support::Untested,
-            tools: Support::Verified,
-            structured_delivery: Support::Verified,
-            cancel: Support::Verified,
-            usage_events: Support::Verified,
-        },
+    let kind = match provider {
+        Provider::Claude => ExecutorKind::Claude,
+        Provider::Gpt => ExecutorKind::Codex,
+        Provider::Gemini => ExecutorKind::Agy,
+    };
+    kind_capabilities(kind, provider)
+}
+
+/// What the runtime a node's `executor` and `model` actually resolve to can do.
+pub fn executor_capabilities(executor: &str, model: &str) -> Result<Option<Capabilities>> {
+    let (kind, _) = executor::resolve(executor, model)?;
+    let prefix = model.split('/').next().unwrap_or_default();
+    Ok(Provider::from_model_prefix(prefix).map(|provider| kind_capabilities(kind, provider)))
+}
+
+fn kind_capabilities(kind: ExecutorKind, provider: Provider) -> Capabilities {
+    let records: Vec<Record> = serde_json::from_str(RECORDS).unwrap_or_default();
+    capabilities_for(kind, provider, &records, || installed_version(kind))
+}
+
+/// Asks the CLI only once per process; the model picker redraws every frame.
+fn installed_version(kind: ExecutorKind) -> Option<String> {
+    static CACHE: [OnceLock<Option<String>>; 4] = [const { OnceLock::new() }; 4];
+    let (slot, adapter): (usize, Box<dyn RuntimeAdapter>) = match kind {
+        ExecutorKind::Claude => (0, adapter(Provider::Claude)),
+        ExecutorKind::Codex => (1, adapter(Provider::Gpt)),
+        ExecutorKind::Agy => (2, adapter(Provider::Gemini)),
+        ExecutorKind::Pi => (3, pi_adapter(Provider::Claude)),
+    };
+    CACHE[slot]
+        .get_or_init(|| parse_version(&adapter.version_output().ok()?))
+        .clone()
+}
+
+/// Untested unless a record for the exact installed version says otherwise.
+/// `installed` runs only when some record names this runtime.
+fn capabilities_for(
+    kind: ExecutorKind,
+    provider: Provider,
+    records: &[Record],
+    installed: impl FnOnce() -> Option<String>,
+) -> Capabilities {
+    let (runtime, route, image) = match kind {
+        ExecutorKind::Claude => ("claude-cli", "claude --print (Claude OAuth)", Support::Declared),
+        ExecutorKind::Codex => ("codex-cli", "codex exec (ChatGPT OAuth)", Support::Declared),
+        ExecutorKind::Agy => ("antigravity-cli", "agy stream-json (Google OAuth)", Support::Untested),
+        ExecutorKind::Pi => ("pi", "pi --mode rpc (订阅 OAuth)", Support::Untested),
+    };
+    let mut caps = Capabilities {
+        provider,
+        runtime,
+        route,
+        text: Support::Untested,
+        image,
+        tools: Support::Untested,
+        structured_delivery: Support::Untested,
+        cancel: Support::Untested,
+        usage_events: Support::Untested,
+        record: None,
+    };
+    if !records.iter().any(|r| r.runtime == runtime) {
+        return caps;
     }
+    let Some(version) = installed() else {
+        return caps;
+    };
+    let Some(record) = records
+        .iter()
+        .filter(|r| r.runtime == runtime && r.version == version)
+        .max_by(|a, b| a.date.cmp(&b.date))
+    else {
+        return caps;
+    };
+    for name in &record.items {
+        if let Some(item) = caps.item(name) {
+            *item = Support::Verified;
+        }
+    }
+    caps.record = Some(record.clone());
+    caps
 }
 
 pub(crate) fn require_pi() -> Result<()> {
@@ -224,6 +314,10 @@ impl RuntimeAdapter for Pi {
             model: model.into(),
             client: None,
         })
+    }
+
+    fn version_output(&self) -> Result<String> {
+        Ok(probe(packaged("pi")?.arg("--version"))?.1)
     }
 }
 
@@ -337,23 +431,64 @@ mod tests {
         assert_eq!(pi_models(listing, "anthropic"), ["claude-test"]);
     }
 
+    fn record(version: &str) -> Record {
+        Record {
+            runtime: "claude-cli".into(),
+            version: version.into(),
+            date: "2026-12-22".into(),
+            items: vec!["text".into(), "structured_delivery".into()],
+            evidence: "test".into(),
+        }
+    }
+
     #[test]
-    fn capabilities_reflect_verified_and_untested_paths() {
-        let gemini = capabilities(Provider::Gemini);
-        assert_eq!(gemini.runtime, "antigravity-cli");
-        assert_eq!(gemini.text, Support::Verified);
-        assert_eq!(gemini.image, Support::Untested);
-        assert_eq!(gemini.usage_events, Support::Verified);
+    fn verified_only_with_a_record_for_the_installed_version() {
+        let records = [record("2.1.332")];
+        let caps = capabilities_for(ExecutorKind::Claude, Provider::Claude, &records, || {
+            Some("2.1.332".into())
+        });
+        assert_eq!(caps.text, Support::Verified);
+        assert_eq!(caps.structured_delivery, Support::Verified);
+        assert_eq!(caps.tools, Support::Untested);
+        assert_eq!(caps.image, Support::Declared);
+        assert_eq!(caps.record.as_ref().map(|r| r.date.as_str()), Some("2026-12-22"));
+    }
 
-        let claude = capabilities(Provider::Claude);
-        assert_eq!(claude.runtime, "claude-cli");
-        assert_eq!(claude.tools, Support::Verified);
-        assert_eq!(claude.image, Support::Declared);
-        assert_eq!(claude.usage_events, Support::Verified);
+    #[test]
+    fn untested_without_a_record() {
+        let caps = capabilities_for(ExecutorKind::Codex, Provider::Gpt, &[record("2.1.332")], || {
+            panic!("no codex record, so the CLI must not be asked")
+        });
+        assert_eq!(caps.runtime, "codex-cli");
+        assert_eq!(caps.text, Support::Untested);
+        assert_eq!(caps.usage_events, Support::Untested);
+        assert!(caps.record.is_none());
+    }
 
-        let gpt = capabilities(Provider::Gpt);
-        assert_eq!(gpt.runtime, "codex-cli");
-        assert_eq!(gpt.image, Support::Declared);
-        assert_eq!(gpt.usage_events, Support::Verified);
+    #[test]
+    fn untested_when_the_installed_version_differs() {
+        let records = [record("2.1.332")];
+        for installed in [Some("2.1.400".to_owned()), None] {
+            let caps =
+                capabilities_for(ExecutorKind::Claude, Provider::Claude, &records, || installed);
+            assert_eq!(caps.text, Support::Untested);
+            assert!(caps.record.is_none());
+        }
+    }
+
+    #[test]
+    fn records_file_parses_and_pi_reports_itself() -> Result<()> {
+        let records: Vec<Record> = serde_json::from_str(RECORDS)?;
+        assert!(records.iter().all(|r| r.date.len() == 10 && !r.version.is_empty()));
+        let runtime = |executor, model| {
+            executor_capabilities(executor, model).map(|caps| caps.map(|caps| caps.runtime))
+        };
+        assert_eq!(runtime("pi", "anthropic/claude-test")?, Some("pi"));
+        assert_eq!(runtime("auto", "anthropic/claude-test")?, Some("claude-cli"));
+        assert_eq!(runtime("auto", "openai-codex/gpt-test")?, Some("codex-cli"));
+        assert_eq!(runtime("pi", "local/scripted")?, None);
+        assert_eq!(parse_version("2.1.332 (Claude Code)").as_deref(), Some("2.1.332"));
+        assert_eq!(parse_version("codex-cli 0.172.0").as_deref(), Some("0.172.0"));
+        Ok(())
     }
 }

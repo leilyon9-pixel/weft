@@ -342,9 +342,6 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
     fs::create_dir_all(&sandbox_step)?;
     fs::create_dir_all(&sandbox_inputs)?;
     copy_dir_all(&options.case_dir.join("product"), &sandbox_product)?;
-    if agent_cfg.executor != "pi" {
-        strip_workflow_controls(&sandbox_product, &trial_node.files)?;
-    }
 
     let mut inputs = Vec::new();
     let mut from_labels = BTreeMap::new();
@@ -602,61 +599,6 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
             copy_dir_all(&entry.path(), &target)?;
         } else if ty.is_file() {
             fs::copy(entry.path(), &target)?;
-        }
-    }
-    Ok(())
-}
-
-/// Physically removes non-allowed `workflows/*/nodes/*` control files from the
-/// disposable trial sandbox so stateless official CLIs cannot read sibling node
-/// prompts even without a JS tool hook.
-fn strip_workflow_controls(sandbox_product: &Path, allowed_files: &[String]) -> Result<()> {
-    let workflows = sandbox_product.join("workflows");
-    if !workflows.is_dir() {
-        return Ok(());
-    }
-    let allowed: std::collections::BTreeSet<String> = allowed_files
-        .iter()
-        .map(|p| {
-            p.replace('\\', "/")
-                .trim_start_matches("./")
-                .to_ascii_lowercase()
-        })
-        .collect();
-    for wf in fs::read_dir(&workflows)? {
-        let wf = wf?;
-        if !wf.file_type()?.is_dir() {
-            continue;
-        }
-        let nodes = wf.path().join("nodes");
-        if !nodes.is_dir() {
-            continue;
-        }
-        strip_dir_files(sandbox_product, &nodes, &allowed)?;
-    }
-    Ok(())
-}
-
-fn strip_dir_files(
-    root: &Path,
-    dir: &Path,
-    allowed: &std::collections::BTreeSet<String>,
-) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            strip_dir_files(root, &path, allowed)?;
-        } else if entry.file_type()?.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase();
-            if !allowed.contains(&rel) {
-                let _ = fs::remove_file(&path);
-            }
         }
     }
     Ok(())

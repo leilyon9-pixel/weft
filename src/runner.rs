@@ -53,23 +53,26 @@ pub(crate) fn packaged_with_env(
     Ok(cmd)
 }
 
+/// Credentials that would bill per request instead of the subscription.
+pub(crate) const BILLING_KEYS: [&str; 13] = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "AGY_ADC_AUTH",
+    "GOOGLE_GEMINI_BASE_URL",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_BASE_URL",
+];
+
 /// Always apply this after workflow overrides, including on login and preflight.
 pub(crate) fn subscription_env(cmd: &mut Command) -> &mut Command {
-    for key in [
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_OAUTH_TOKEN",
-        "ANTHROPIC_FEDERATION_RULE_ID",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_GENAI_USE_VERTEXAI",
-        "AGY_ADC_AUTH",
-        "GOOGLE_GEMINI_BASE_URL",
-        "OPENAI_BASE_URL",
-        "ANTHROPIC_BASE_URL",
-    ] {
+    for key in BILLING_KEYS {
         cmd.env_remove(key);
     }
     cmd

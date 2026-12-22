@@ -2,7 +2,7 @@
   "format": 1,
   "name": "Weft 开发",
   "agent": {
-    "executor": "pi",
+    "executor": "auto",
     "model": "anthropic/claude-opus-5-5",
     "effort": "medium"
   },

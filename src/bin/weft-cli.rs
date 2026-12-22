@@ -302,6 +302,19 @@ fn emit(result: Result<Output>, json: bool) -> Result<u8> {
 
 fn main() -> ExitCode {
     let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
+    // Internal MCP server started by official CLIs. stdout carries the
+    // protocol only, so it bypasses the normal output path.
+    if let [name, config] = raw_args.as_slice()
+        && name == "node-tools"
+    {
+        return match weft::serve_node_tools(Path::new(config)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let _ = writeln!(io::stderr().lock(), "{error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let parsed = Args::parse(raw_args.iter().cloned());
     let json = match &parsed {
         Ok(args) => args.json,

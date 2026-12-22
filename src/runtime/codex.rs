@@ -2,11 +2,14 @@
 
 use super::{
     AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
-    executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
+    executor::{
+        Outcome, Request, Usage, classify_error, forwarded_env, node_tools,
+        parse_structured_text,
+    },
 };
 use crate::{
     runner::{Pipe, probe_combined, subscription_env},
-    sys::{command, data_dir},
+    sys::{cli_exe, command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -181,7 +184,25 @@ impl RuntimeAdapter for Codex {
             client: None,
         })
     }
+
+    fn version_output(&self) -> Result<String> {
+        let mut cmd = codex_cmd(&Default::default())?;
+        cmd.current_dir(std::env::temp_dir()).arg("--version");
+        Ok(probe_combined(&mut cmd)?.1)
+    }
 }
+
+/// Built-in Codex tools a node never gets (checked against `codex features list`).
+const DISABLED_FEATURES: [&str; 8] = [
+    "shell_tool",
+    "apps",
+    "plugins",
+    "goals",
+    "image_generation",
+    "tool_suggest",
+    "browser_use",
+    "computer_use",
+];
 
 fn map_effort(effort: &str) -> &'static str {
     match effort {
@@ -214,13 +235,42 @@ pub(crate) fn run(
         "project_doc_max_bytes=0",
         "-c",
         &format!("model_reasoning_effort=\"{}\"", map_effort(req.effort)),
-        "-s",
-        if req.writes {
-            "workspace-write"
-        } else {
-            "read-only"
-        },
+        "-c",
+        "web_search=\"disabled\"",
     ]);
+    // No shell: commands run only through node-tools, which also provides the
+    // read tools. Connectors, plugins and other built-ins are outside any node's
+    // declared scope.
+    for feature in DISABLED_FEATURES {
+        cmd.args(["--disable", feature]);
+    }
+    if req.writes {
+        // The system temp directories are writable by default; keep writes in
+        // the product copy.
+        cmd.args([
+            "-s",
+            "workspace-write",
+            "-c",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "-c",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+        ]);
+    } else {
+        cmd.args(["-s", "read-only"]);
+    }
+    let config = node_tools(req, true)?;
+    let toml = |value: Value| value.to_string();
+    let server = |key: &str, value: String| format!("mcp_servers.weft.{key}={value}");
+    for setting in [
+        server("command", toml(json!(cli_exe()?))),
+        server("args", toml(json!(["node-tools", config]))),
+        server("env_vars", toml(json!(forwarded_env()))),
+        server("default_tools_approval_mode", toml(json!("approve"))),
+        server("startup_timeout_sec", "30".into()),
+        server("tool_timeout_sec", req.limit.timeout.as_secs().to_string()),
+    ] {
+        cmd.arg("-c").arg(setting);
+    }
     #[cfg(windows)]
     {
         cmd.args([
@@ -355,6 +405,13 @@ pub(crate) fn run(
     }
 
     let status = pipe.wait_status()?;
+    // Codex reports patches its sandbox refused only on stderr.
+    outcome.denied.extend(
+        pipe.stderr_summary()
+            .lines()
+            .filter_map(|line| line.split_once("error=patch rejected: "))
+            .map(|(_, reason)| format!("apply_patch 被拒 {reason}")),
+    );
     if let Some(err) = turn_error {
         bail!("{}", classify_error("Codex", &err));
     }

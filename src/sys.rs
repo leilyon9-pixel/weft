@@ -36,6 +36,12 @@ pub fn git_output(cmd: &mut Command) -> Result<Vec<u8>> {
     Ok(result.stdout)
 }
 
+/// The `weft-cli` that sits next to the running program.
+pub fn cli_exe() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?
+        .with_file_name(format!("weft-cli{}", std::env::consts::EXE_SUFFIX)))
+}
+
 pub fn data_dir() -> Result<PathBuf> {
     Ok(directories::BaseDirs::new()
         .context("找不到本地数据目录")?

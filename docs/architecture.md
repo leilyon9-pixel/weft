@@ -34,9 +34,16 @@ flowchart LR
 
 ## 节点 Loop 与认证
 
-[认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检，并向 CLI、流程预检与模型选择器暴露统一的能力矩阵（按提供方与调用路径标注文本、图片、工具、结构化交付、取消、用量事件的 `verified` / `declared` / `unsupported` / `untested` 状态）。[运行时适配](../src/runtime/mod.rs) 把 Claude、GPT 分别映射到 Pi 1.6.1 的 `anthropic`、`openai-codex`。Gemini 通过 [Google OAuth 适配](../src/runtime/gemini.rs) 检查 Antigravity CLI 登录，由 [Gemini 扩展](../assets/gemini.mjs) 在临时目录请求结构化动作。Pi 负责校验和执行工具。OAuth 准备就绪并不保证请求有剩余额度。
+[认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检，并向 CLI、流程预检与模型选择器暴露统一的能力矩阵（文本、图片、工具、结构化交付、取消、用量事件的 `verified` / `declared` / `unsupported` / `untested` 状态）。[运行时适配](../src/runtime/mod.rs) 按节点的 `executor` 与模型解析出实际运行时（`claude-cli`、`codex-cli`、`antigravity-cli` 或过渡期的 `pi`），`flow check` 按解析结果报告。`verified` 只来自 [实测记录](../src/runtime/verified.json)：记录含运行时、CLI 版本、日期和通过项，与本机 `--version` 一致才生效，否则为 `untested`。OAuth 准备就绪并不保证请求有剩余额度。
 
-[执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理 RPC、超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 启动独立 Pi 会话，等待 [Pi 扩展](../assets/weft-node.mjs) 确认实际模型与认证路径后才发送任务。扩展限制文件路径与工具，只读节点与试跑默认拦截主动读取 `workflows/*/nodes/*` 控制文件并在 `denied` 中留痕，检查 Anthropic 额外用量响应头。工作流命令使用本机用户权限，运行前必须审阅命令及其输入。
+[执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 每次新起无会话的官方 CLI，权限按节点声明收紧：
+
+- 命令只经 Weft 自己的 MCP 服务器 [node-tools](../src/runtime/tools.rs)（`weft-cli node-tools CONFIG`）按名称运行，argv 由引擎展开、不可改，输出写入步骤的 `commands/`，未声明的名字被拒。Claude 用 `--restricted`，内置工具只有 Read/Glob/Grep（写入节点加 Edit/Write），没有 Bash；Codex 关闭 shell、连接器、插件和网页工具，读文件也走 node-tools。
+- 只读节点用只读工具或 `read-only` 沙箱；写入节点只能写产品副本（Codex 的 `workspace-write` 排除系统临时目录）。引擎另在快照比对后还原只读节点对产品副本的改动。
+- 其他节点和共享角色的正文（`workflows/*/nodes/**`、`roles/**/*.md`，`files` 列出的除外）留在磁盘上供声明命令使用，Agent 的工具读不到：Claude 用逐文件的 deny 规则，Codex 由 node-tools 拦截。拒绝记在 `denied`。
+- Antigravity 无法把写入、命令和读取限定在声明范围内，只用于只读、没有命令且产品副本不含这些正文的节点：`flow check` 拒绝写入和带命令的节点，运行时再拒绝含正文的产品副本。
+
+过渡期的 `pi` 执行器保持原样：[Pi 扩展](../assets/weft-node.mjs) 限制文件路径与工具，只读节点与试跑拦截控制文件。工作流命令使用本机用户权限，运行前必须审阅命令及其输入。
 
 [提示词装配](../src/flow/prompt.rs) 将送入模型的上下文拆分为引擎约束（`system`）、角色正文与本次材料绑定三层，支持 `flow preview` 与桌面端无调用预览。[独立试跑](../src/flow/trial.rs) 支持通过 `flow export-case` 从步骤前 Git 树快照导出含产品快照、输入原件指纹与基准产出的可复验样例，并用 `flow try` 在临时隔离目录替换单一变量（`--body` / `--model`）对比验证，试跑强制禁写、禁用副作用命令且绝不改动原运行。
 
@@ -68,4 +75,4 @@ flowchart LR
 
 ## 验证入口
 
-`./build.ps1` 构建发布程序，`./build.ps1 -Test` 跑完整离线套件。[集成测试](../tests/flow.rs) 使用临时 Git 仓库、回环模型与模拟 Google 客户端。桌面测试覆盖双主题、画布布局、工作区刷新、审批和对话预览。真实 OAuth 请求另行验证，使用 `flow show` 检查节点状态、事件和产出，使用 Git 审阅运行分支。
+`./build.ps1` 构建发布程序，`./build.ps1 -Test` 跑完整离线套件。[集成测试](../tests/flow.rs) 使用临时 Git 仓库、回环模型与模拟官方 CLI，模拟 CLI 通过真实的 node-tools 调用命令和读文件。真实账号的权限探针是忽略测试，按需运行 `cargo test --release --test flow -- --ignored real_cli`。桌面测试覆盖双主题、画布布局、工作区刷新、审批和对话预览。真实 OAuth 请求另行验证，使用 `flow show` 检查节点状态、事件和产出，使用 Git 审阅运行分支。

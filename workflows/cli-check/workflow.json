@@ -2,7 +2,7 @@
   "format": 1,
   "name": "CLI 版本核对",
   "agent": {
-    "executor": "pi",
+    "executor": "auto",
     "model": "anthropic/claude-opus-5-5",
     "effort": "medium"
   },

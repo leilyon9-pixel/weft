@@ -3,16 +3,22 @@
 use super::{
     AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
     executor::{
-        Outcome, Request, Usage, classify_error, extra_readable_dirs, parse_structured_text,
+        Outcome, Request, Usage, classify_error, extra_readable_dirs, node_tools,
+        parse_structured_text,
     },
+    tools,
 };
 use crate::{
     runner::{Pipe, probe_combined, subscription_env},
-    sys::{command, data_dir},
+    sys::{cli_exe, command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 pub(super) struct Claude;
 
@@ -41,6 +47,14 @@ fn locate() -> Result<PathBuf> {
     }
     #[cfg(windows)]
     {
+        // Prefer the native binary: Rust refuses to pass multi-line arguments
+        // such as the system prompt to a `.cmd` wrapper.
+        for native in ["claude-code-win32-x64", "claude-code-win32-arm64"] {
+            let exe = runtime.join("@anthropic-ai").join(native).join("claude.exe");
+            if exe.is_file() {
+                return Ok(exe);
+            }
+        }
         let bin = runtime.join(".bin/claude.cmd");
         if bin.is_file() {
             return Ok(bin);
@@ -138,6 +152,12 @@ impl RuntimeAdapter for Claude {
             client: None,
         })
     }
+
+    fn version_output(&self) -> Result<String> {
+        let mut cmd = claude_cmd(&Default::default())?;
+        cmd.current_dir(std::env::temp_dir()).arg("--version");
+        Ok(probe_combined(&mut cmd)?.1)
+    }
 }
 
 fn map_effort(effort: &str) -> Option<&'static str> {
@@ -148,6 +168,18 @@ fn map_effort(effort: &str) -> Option<&'static str> {
         "xhigh" => Some("xhigh"),
         "max" => Some("max"),
         _ => None,
+    }
+}
+
+/// An absolute path in Claude Code permission-rule form: `//c/dir/file` on
+/// Windows, `//dir/file` elsewhere. A single leading `/` would be relative.
+fn rule_path(path: &Path) -> String {
+    let text = tools::real(path).to_string_lossy().replace('\\', "/");
+    match text.as_bytes() {
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => {
+            format!("//{}{}", drive.to_ascii_lowercase() as char, &text[2..])
+        }
+        _ => format!("/{text}"),
     }
 }
 
@@ -167,10 +199,18 @@ pub(crate) fn run(
 ) -> Result<()> {
     let schema_json = serde_json::to_string(req.schema)?;
     let mut cmd = claude_cmd(req.env)?;
-    // Never pass `--bare`: Claude Code disables OAuth under `--bare`.
+    // Never pass `--bare`: Claude Code disables OAuth under `--bare`. Nor
+    // `--safe-mode`: it also turns off the node-tools MCP server.
+    // `--restricted` ignores user and project settings, removes every
+    // command-running tool and confines the file tools to the product and
+    // `--add-dir`. CLAUDE.md files and auto memory are switched off here.
+    cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
     cmd.args([
         "--print",
-        "--safe-mode",
+        "--restricted",
+        "--permission-prompts",
+        "none",
         "--no-session-persistence",
         "--strict-mcp-config",
         "--disable-slash-commands",
@@ -188,39 +228,44 @@ pub(crate) fn run(
     if let Some(level) = map_effort(req.effort) {
         cmd.args(["--effort", level]);
     }
-    if !req.writes && !req.has_commands {
-        cmd.args([
-            "--restricted",
-            "--tools",
-            "Read,Glob,Grep",
-            "--permission-prompts",
-            "none",
-        ]);
-    } else if req.writes && !req.has_commands {
+    if req.writes {
         cmd.args([
             "--tools",
             "Read,Glob,Grep,Edit,Write",
             "--permission-mode",
             "acceptEdits",
-            "--permission-prompts",
-            "none",
         ]);
     } else {
-        let tools = if req.writes {
-            "Read,Glob,Grep,Edit,Write,Bash"
-        } else {
-            "Read,Glob,Grep,Bash"
-        };
-        cmd.args([
-            "--tools",
-            tools,
-            "--permission-mode",
-            "bypassPermissions",
-            "--allow-dangerously-skip-permissions",
-        ]);
+        cmd.args(["--tools", "Read,Glob,Grep"]);
     }
+    // Materials outside the product are readable only; protected control
+    // files are neither readable nor writable.
+    let mut deny = Vec::new();
     for dir in extra_readable_dirs(req.product, req.readable) {
+        let rule = format!("{}/**", rule_path(&dir));
+        deny.extend([format!("Edit({rule})"), format!("Write({rule})")]);
         cmd.arg("--add-dir").arg(dir);
+    }
+    for file in req.protected {
+        let rule = rule_path(file);
+        deny.extend(["Read", "Edit", "Write"].map(|tool| format!("{tool}({rule})")));
+    }
+    let settings = req.dir.join("claude-settings.json");
+    fs::write(&settings, json!({"permissions": {"deny": deny}}).to_string())?;
+    cmd.arg("--settings").arg(&settings);
+    if !req.commands.is_empty() {
+        let config = node_tools(req, false)?;
+        let servers = json!({"mcpServers": {"weft": {
+            "type": "stdio",
+            "command": cli_exe()?,
+            "args": ["node-tools", config],
+        }}});
+        let mcp = req.dir.join("claude-mcp.json");
+        fs::write(&mcp, servers.to_string())?;
+        cmd.arg("--mcp-config")
+            .arg(&mcp)
+            .args(["--allowedTools", "mcp__weft__run_command"])
+            .env("MCP_TOOL_TIMEOUT", req.limit.timeout.as_millis().to_string());
     }
 
     let mut pipe = Pipe::open_headless(
@@ -320,6 +365,17 @@ pub(crate) fn run(
                     cost: event["total_cost_usd"].as_f64().unwrap_or(0.0),
                 };
                 outcome.usage.add(&step_usage);
+                for denial in event["permission_denials"].as_array().into_iter().flatten() {
+                    let input = &denial["tool_input"];
+                    let target = ["file_path", "path", "pattern", "command"]
+                        .iter()
+                        .find_map(|k| input[*k].as_str())
+                        .unwrap_or_default();
+                    let tool = denial["tool_name"].as_str().unwrap_or("tool");
+                    outcome
+                        .denied
+                        .push(format!("{tool} 被拒 {target}").trim_end().to_owned());
+                }
                 let err_msg = (event["is_error"] == true).then(|| {
                     let status = event["api_error_status"]
                         .as_u64()

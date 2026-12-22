@@ -35,16 +35,10 @@ pub fn system_for(node: &Node, executor: &str) -> String {
     });
     if node.commands.is_empty() {
         text.push_str("- 没有可以运行的命令。\n");
-    } else if executor == "pi" {
-        let _ = writeln!(
-            text,
-            "- 可以用 run_command 运行这些命令：{}。",
-            node.commands.join("、")
-        );
     } else {
         let _ = writeln!(
             text,
-            "- 允许运行以下已声明命令完成验证：{}。",
+            "- 可以用 run_command 运行这些命令：{}。",
             node.commands.join("、")
         );
     }
