@@ -44,6 +44,22 @@ pub struct Agent {
     pub effort: String,
 }
 
+impl Agent {
+    /// The executor to run `model` with: this one if it can, else whichever
+    /// the model's provider calls for.
+    pub fn executor_for(&self, model: &str) -> &str {
+        match crate::runtime::executor::resolve(&self.executor, model) {
+            Ok(_) => &self.executor,
+            Err(_) => "auto",
+        }
+    }
+
+    fn set_model(&mut self, model: &str) {
+        self.executor = self.executor_for(model).to_owned();
+        self.model = model.to_owned();
+    }
+}
+
 /// What is wrong with a model and its effort, if anything.
 fn model_problems(model: &str, effort: &str) -> Vec<String> {
     let mut problems = Vec::new();
@@ -456,7 +472,7 @@ impl Workflow {
                         model: m.to_owned(),
                         effort: effort::default_for("auto", m).into(),
                     });
-                a.model = m.to_owned();
+                a.set_model(m);
                 if !m.starts_with("local/") && a.executor == "pi" {
                     a.executor = "auto".into();
                 }
@@ -679,7 +695,7 @@ impl Workflow {
                 crate::runtime::validate_gemini(name)?;
             }
             let mut agent = self.agent(node)?.clone();
-            agent.model = model.into();
+            agent.set_model(model);
             self.nodes.iter_mut().find(|n| n.id == id).unwrap().agent = Some(agent);
         }
         if let Some(effort) = effort {

@@ -459,6 +459,31 @@ fn repo_roles_are_shared_by_weft_dev_and_cli_check() -> Result<()> {
 }
 
 #[test]
+fn changing_the_model_drops_only_an_executor_that_cannot_run_it() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let dir = folder.path();
+    let node = json!({"id":"a","title":"实现","kind":"agent","gives":{"result":"结果"},
+        "agent":{"executor":"codex","model":"openai-codex/gpt-6.2-sol","effort":"medium"}});
+    let original = load(dir, json!([node]))?;
+    for (model, executor) in [
+        ("openai-codex/gpt-6.3-astra", "codex"),
+        ("anthropic/claude-opus-5-5", "auto"),
+        ("google/gemini-4-neon", "auto"),
+    ] {
+        let mut draft = original.clone();
+        draft.edit_node("a", None, Some(model), Some("high"))?;
+        draft.save_checked(dir, None)?;
+        let saved = Workflow::load(dir)?;
+        let agent = saved.agent(saved.node("a")?)?;
+        assert_eq!(
+            (agent.model.as_str(), agent.executor.as_str(), agent.effort.as_str()),
+            (model, executor, "high")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn saving_a_stale_editor_cannot_overwrite_an_external_change() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let dir = folder.path();

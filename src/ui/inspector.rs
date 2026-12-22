@@ -449,7 +449,6 @@ impl App {
         let agent = (node.kind == Kind::Agent).then(|| view.workflow.agent(node).unwrap());
         let model = agent.map_or("", |a| a.model.as_str());
         let level = agent.map_or("", |a| a.effort.as_str());
-        let executor = agent.map_or("auto", |a| a.executor.as_str());
         let body = &view.bodies[&id];
         let node_title = node.title.clone();
         let node_writes = node.writes;
@@ -581,10 +580,12 @@ impl App {
             });
             ui.label(title(t, "节点标题", 12.));
             ui.text_edit_singleline(&mut draft.title);
-            if agent.is_some() {
+            if let Some(agent) = agent {
                 ui.label(title(t, "订阅模型", 12.));
+                // The client the draft would be saved with.
+                let executor = agent.executor_for(&draft.model).to_owned();
                 self.model_lists
-                    .editor(ui, executor, &mut draft.model, &mut draft.effort);
+                    .editor(ui, &executor, &mut draft.model, &mut draft.effort);
                 if node_role.is_none() {
                     ui.checkbox(&mut draft.writes, "允许修改产品代码（writes）");
                 }
