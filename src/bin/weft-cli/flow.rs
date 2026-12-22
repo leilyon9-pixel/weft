@@ -55,10 +55,23 @@ fn send(
         effort.map(utf8).transpose()?,
         tier.map(utf8).transpose()?,
         &text,
+        &progress,
     )?;
-    let mut display = saved.message.content.clone();
     let mut out = json!(saved);
     out["conversation"] = json!(conversation);
+    // A stopped turn has no reply: what comes back is the question itself.
+    if saved.stopped {
+        return Ok(Output::new(out, "已停止".into()));
+    }
+    let mut display = saved.message.content.clone();
+    if let Some(asked) = flow
+        .messages(conversation)?
+        .iter()
+        .rfind(|m| m.message.role == flow::Speaker::User)
+        && !asked.process.is_empty()
+    {
+        out["process"] = json!(asked.process);
+    }
     if let Some(p) = &saved.message.proposal_json {
         let _ = write!(
             display,
@@ -113,7 +126,7 @@ fn describe_conversation(c: &flow::Conversation, with_project: bool) -> String {
 }
 
 fn conversation(args: &[OsString], project: &Path) -> Result<Output> {
-    const USAGE: &str = "用法  weft-cli flow conversation new|rename|delete|send";
+    const USAGE: &str = "用法  weft-cli flow conversation new|rename|delete|send|stop";
     let Some((action, rest)) = args.split_first() else {
         bail!(USAGE);
     };
@@ -154,6 +167,15 @@ fn conversation(args: &[OsString], project: &Path) -> Result<Output> {
             Ok(Output::new(
                 json!({"deleted":id}),
                 format!("对话 #{id} 已从列表移除，内容仍留在本机运行库"),
+            ))
+        }
+        Some("stop") => {
+            let [id] = positionals(rest, "flow conversation stop ID")?;
+            let id = run_id(id)?;
+            Flow::open()?.stop_reply(id)?;
+            Ok(Output::new(
+                json!({"stopped":id}),
+                format!("对话 #{id} 的回复已停止"),
             ))
         }
         Some("send") => {

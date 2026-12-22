@@ -3782,3 +3782,86 @@ fn a_codex_service_tier_reaches_every_turn_and_a_missing_fast_tier_is_reported()
     refused(&["check", workflow_arg, "--product", product.to_str().unwrap()])?;
     Ok(())
 }
+
+#[test]
+fn a_reply_shows_its_process_and_stopping_it_ends_the_model() -> Result<()> {
+    let lab = Lab::new(json!([implement()]))?;
+    let claude = lab.path("claude.mjs");
+    let pid_file = lab.path("model.pid");
+    // Reads a file and then thinks forever, unless asked to carry on.
+    write(
+        &claude,
+        &format!(
+            r#"
+        import {{ readFileSync, writeFileSync }} from "node:fs";
+        if (process.argv[2] === "auth") {{
+            console.log(JSON.stringify({{loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}}));
+            process.exit(0);
+        }}
+        const prompt = readFileSync(0, "utf8");
+        const say = event => console.log(JSON.stringify(event));
+        say({{type:"system",subtype:"init",apiKeySource:"none"}});
+        if (prompt.includes('"user":"接着"')) {{
+            const told = prompt.includes("用户中途停止了回复") && prompt.includes("读取 README.md");
+            say({{type:"result",structured_output:{{action:"reply",text:told ? "知道停过" : "不知道",proposal_json:""}}}});
+        }} else {{
+            writeFileSync({pid_file:?}, String(process.pid));
+            say({{type:"stream_event",event:{{delta:{{type:"text_delta",text:"先读说明。"}}}}}});
+            say({{type:"assistant",message:{{content:[{{type:"tool_use",id:"t1",name:"Read",input:{{file_path:"README.md"}}}}]}}}});
+            setInterval(() => {{}}, 1000);
+        }}
+    "#
+        ),
+    )?;
+    let db = weft::flow::Flow::open_in(lab.path("home"))?;
+    let scope = weft::flow::Scope::Architect {
+        project: lab.path("product"),
+    };
+    let id = db.create_conversation(&scope, "", None, None, None)?.id;
+    let number = id.to_string();
+    let send = |text: &str| {
+        let mut cmd = lab.command_with(["--project", "product"], &["--json", "flow"]);
+        cmd.args(["conversation", "send", &number])
+            .args(["--model", "anthropic/claude-haiku-5-5", "--message", text])
+            .env("WEFT_CLAUDE", &claude)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    lab.project_flow(&["conversation", "stop", &number], 1)?;
+    let child = send("看看这个项目").spawn()?;
+    // The process is there to read while the reply is still being written.
+    let start = Instant::now();
+    loop {
+        let messages = db.messages(id)?;
+        if messages.first().is_some_and(|m| m.process.len() == 2) {
+            break;
+        }
+        ensure!(start.elapsed() < Duration::from_secs(40), "没有看到过程");
+        thread::sleep(Duration::from_millis(50));
+    }
+    lab.project_flow(&["conversation", "stop", &number], 0)?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout)?["stopped"], true);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("读取 README.md"));
+    let pid = fs::read_to_string(&pid_file)?;
+    let alive = Command::new("node")
+        .args(["-e", &format!("process.kill({pid}, 0)")])
+        .output()?;
+    assert!(!alive.status.success(), "模型进程 {pid} 仍在运行");
+
+    let shown = lab.project_flow(&["messages", "--conversation", &number], 0)?;
+    assert_eq!(shown["messages"].as_array().map(Vec::len), Some(1), "{shown}");
+    let asked = &shown["messages"][0];
+    assert_eq!(asked["stopped"], true);
+    assert_eq!(asked["process"][0]["text"], "先读说明。");
+    assert_eq!(asked["process"][1]["label"], "读取 README.md");
+
+    let output = send("接着").output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    let messages = db.messages(id)?;
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[2].message.content, "知道停过");
+    Ok(())
+}

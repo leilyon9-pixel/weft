@@ -288,6 +288,18 @@ pub(crate) fn run(
                             }),
                         )?;
                     }
+                    Some("web_search") => {
+                        let query = item["query"].as_str().unwrap_or_default();
+                        activity(format!("web_search {query}").trim_end());
+                        (req.emit)(
+                            "tool_start",
+                            json!({
+                                "toolCallId": id,
+                                "toolName": "web_search",
+                                "args": {"query": query},
+                            }),
+                        )?;
+                    }
                     Some("file_change") => {
                         (req.emit)(
                             "tool_end",

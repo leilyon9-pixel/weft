@@ -41,6 +41,7 @@ const HELP: &str = "Weft 命令行
   flow conversation delete ID      从列表移除，内容仍留在本机运行库
   flow conversation send ID [--model M] [--effort LEVEL] [--service-tier TIER] --message TEXT
                                  在指定对话里发消息
+  flow conversation stop ID        停止正在写的回复，保留已有过程
   flow apply MESSAGE_ID workflow|rerun|ignore
                                  保存提案、仅本次应用并重跑或忽略
   flow workflows                   列出当前工程的工作流

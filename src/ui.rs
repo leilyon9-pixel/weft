@@ -8,6 +8,7 @@ mod design;
 mod edit;
 mod form;
 mod inspector;
+mod markdown;
 mod models;
 mod panel;
 #[cfg(test)]
@@ -24,6 +25,7 @@ mod workspace;
 use anyhow::Result;
 use canvas::Canvas;
 use design::*;
+use markdown::prose_block;
 use eframe::egui::{self, Pos2, Rect, RichText, Stroke, vec2};
 use weft::{sys, view_control::Server};
 use std::path::{Path, PathBuf};
@@ -257,7 +259,7 @@ impl eframe::App for App {
         if self.connections.poll() {
             self.model_lists = Default::default();
         }
-        let result = self.chat.poll(ctx);
+        let result = self.chat.poll(ctx, self.db.as_ref());
         self.report(result);
         let polled = self.poll_workspace(ctx);
         self.report(polled);
@@ -312,6 +314,7 @@ impl eframe::App for App {
             self.layout.open = !self.layout.open;
         }
 
+        self.stop_on_escape(ctx);
         if !ctx.wants_keyboard_input() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                 && !self.canvas.cancel_drag()

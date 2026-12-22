@@ -3,6 +3,11 @@ use super::*;
 use crate::{effort, service_tier};
 use serde::Serialize;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub enum Apply {
@@ -459,6 +464,7 @@ impl Flow {
         effort: Option<&str>,
         tier: Option<&str>,
         text: &str,
+        report: &dyn Fn(&str),
     ) -> Result<SavedMessage> {
         ensure!(!text.trim().is_empty(), "对话内容不能为空");
         let _turn = self.store.reserve_turn(id)?;
@@ -469,8 +475,14 @@ impl Flow {
         let mut recent = Vec::new();
         let mut budget = 64000;
         for m in history.iter().rev() {
-            let entry = json!({"role":m.message.role,"content":m.message.content,
+            let mut entry = json!({"role":m.message.role,"content":m.message.content,
                 "proposal":m.message.proposal_json.as_ref().map(|p|json!({"change":p["change"],"status":p["status"]}))});
+            if m.stopped {
+                entry["stopped"] = json!({
+                    "note": "用户中途停止了回复",
+                    "done": m.process.iter().map(Activity::line).collect::<Vec<_>>(),
+                });
+            }
             let size = entry.to_string().len();
             if size > budget && !recent.is_empty() {
                 break;
@@ -542,9 +554,39 @@ impl Flow {
         let used_tier = chat_tier(agent, saved, &used_model, tier);
         effort::check("auto", &used_model, &used_effort)?;
         service_tier::check("auto", &used_model, &used_tier)?;
-        self.store.entitle(id, text)?;
+        // Only what was picked is saved, and a new model drops the old level
+        // and tier. A saved tier the turn could not use is dropped too.
+        let kept_model = model.unwrap_or(&conversation.model);
+        let same_model = conversation.model.is_empty() || kept_model == conversation.model;
+        let kept_effort = effort.unwrap_or(if same_model { &conversation.effort } else { "" });
+        let kept_tier = tier.unwrap_or(if same_model && used_tier == conversation.service_tier {
+            &conversation.service_tier
+        } else {
+            ""
+        });
+        let choice = (kept_model, kept_effort, kept_tier);
         let prompt = json!({"context":context,"history":recent,"user":text}).to_string();
-        let (content, change) = agent::chat(
+        // Stored before the model is asked, so what it does shows under it.
+        let asked = self.append_message(
+            id,
+            &Message {
+                role: Speaker::User,
+                content: text.into(),
+                proposal_json: None,
+            },
+        )?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.store.watch_turn_stop(id, &cancel);
+        let emit = |kind: &str, payload: Value| -> Result<()> {
+            if let Some((kind, payload)) = process::record(kind, &payload, &cwd) {
+                if let Some(label) = payload["label"].as_str() {
+                    report(label);
+                }
+                self.store.turn_event(asked, kind, &payload)?;
+            }
+            Ok(())
+        };
+        let answered = agent::chat(
             &cwd,
             &used_model,
             &used_effort,
@@ -553,7 +595,21 @@ impl Flow {
             &prompt,
             tool,
             schema(original.is_none()),
-        )?;
+            &emit,
+            cancel.clone(),
+        );
+        let (content, change) = match answered {
+            Ok(answer) => answer,
+            Err(_) if cancel.load(Ordering::Relaxed) => {
+                self.store.save_stopped(id, asked, choice)?;
+                return self.saved_message(id, asked);
+            }
+            // A failed turn leaves the conversation as it was.
+            Err(error) => {
+                self.store.retract(asked)?;
+                return Err(error);
+            }
+        };
         let proposal_json = if let Some(change) = change {
             let mut proposal = json!({"kind":tool,"status":"pending","change":change,"step":step});
             if let Some((w, id)) = original {
@@ -581,27 +637,34 @@ impl Flow {
             content,
             proposal_json,
         };
-        // Only what was picked is saved, and a new model drops the old level
-        // and tier. A saved tier the turn could not use is dropped too.
-        let kept_model = model.unwrap_or(&conversation.model);
-        let same_model = conversation.model.is_empty() || kept_model == conversation.model;
-        let kept_effort = effort.unwrap_or(if same_model { &conversation.effort } else { "" });
-        let kept_tier = tier.unwrap_or(if same_model && used_tier == conversation.service_tier {
-            &conversation.service_tier
-        } else {
-            ""
-        });
-        let reply = self.store.save_turn(
-            id,
-            text,
-            &message,
-            history.last().map(|m| m.id),
-            (kept_model, kept_effort, kept_tier),
-        )?;
-        self.messages(id)?
+        let reply = self.store.save_turn(id, asked, &message, choice)?;
+        self.saved_message(id, reply)
+    }
+
+    fn saved_message(&self, conversation: i64, id: i64) -> Result<SavedMessage> {
+        self.messages(conversation)?
             .into_iter()
-            .find(|m| m.id == reply)
+            .find(|m| m.id == id)
             .context("对话保存失败")
+    }
+
+    /// Asks for the reply being written to stop, if one is. The process
+    /// writing it ends the model and keeps what it had done.
+    pub fn request_stop(&self, id: i64) -> Result<bool> {
+        self.store.request_turn_stop(id)
+    }
+
+    /// `request_stop`, then waits for that reply to end.
+    pub fn stop_reply(&self, id: i64) -> Result<()> {
+        self.store.conversation(id)?;
+        ensure!(self.store.request_turn_stop(id)?, "这个对话没有在回复");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // Asking again covers a reply that had only just begun.
+        while self.store.request_turn_stop(id)? {
+            ensure!(Instant::now() < deadline, "回复没有在 30 秒内停下");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
     }
 
     pub fn apply(

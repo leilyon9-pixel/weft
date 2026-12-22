@@ -19,6 +19,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -366,10 +367,18 @@ pub(super) fn chat(
     prompt: &str,
     proposal: &'static str,
     schema: Value,
+    emit: &dyn Fn(&str, Value) -> Result<()>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<(String, Option<Value>)> {
     let (kind, model_id) = executor::resolve("auto", model)?;
+    let limit = Limit {
+        cancel,
+        timeout: CHAT_TIMEOUT,
+    };
     if kind == ExecutorKind::Pi {
-        return chat_pi(product, model, effort, system, prompt, proposal, schema);
+        return chat_pi(
+            product, model, effort, system, prompt, proposal, schema, emit, limit,
+        );
     }
     let provider_prefix = model.split('/').next().unwrap_or_default();
     runtime::preflight_for("auto", provider_prefix)?;
@@ -412,11 +421,8 @@ pub(super) fn chat(
         prompt,
         env: &empty_env,
         allow_extra_usage: false,
-        limit: Limit {
-            cancel: Default::default(),
-            timeout: CHAT_TIMEOUT,
-        },
-        emit: &|_, _| Ok(()),
+        limit,
+        emit,
     };
     let mut outcome = executor::Outcome::default();
     executor::run(kind, &req, &mut outcome, &mut |_| {})?;
@@ -457,6 +463,8 @@ fn chat_pi(
     prompt: &str,
     proposal: &'static str,
     schema: Value,
+    emit: &dyn Fn(&str, Value) -> Result<()>,
+    limit: Limit,
 ) -> Result<(String, Option<Value>)> {
     let dir = tempfile::tempdir()?;
     let tools = ["read", "ls", "reply", proposal];
@@ -477,11 +485,8 @@ fn chat_pi(
         isolate_workflows: false,
         allowed_files: vec![],
         allow_extra_usage: false,
-        limit: Limit {
-            cancel: Default::default(),
-            timeout: CHAT_TIMEOUT,
-        },
-        emit: &|_, _| Ok(()),
+        limit,
+        emit,
     };
     let adapter = runtime::configure(model)?;
     let mut io = start(&job, &tools, EXTENSION, &adapter)?;
