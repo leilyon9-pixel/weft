@@ -43,6 +43,17 @@ Gemini 还需要支持 `login --status` 的 Antigravity CLI 1.5.32 或更高版�
 & $cli auth login gemini
 ```
 
+已实测的范围（2026-12-22）：Claude Code 2.1.332 的文本、工具、只读、命令、交付、取消和用量；Codex CLI 0.172.0 的命令和取消。限流、登录过期和 Claude 的额外用量熔断只做过模拟或脚本测试，显示待验证；Codex 不提供额度信号，额外用量显示未支持。CLI 版本一变，记录即失效。
+
+重跑真实账号测试（默认忽略，需要订阅登录并消耗额度；一次只跑一家）：
+
+```powershell
+cargo test --release --test flow -- --ignored real_cli::claude
+cargo test --release --test flow -- --ignored real_cli::codex
+```
+
+其中 `_simulated_`（真实 CLI 对本机假服务）和 `_not_logged_in` 不耗额度。通过后把版本、日期、通过项和测试名写入 `src/runtime/verified.json`，重新构建。
+
 `ready` 表示通过凭据检查。模型可用性和剩余额度仍以实际请求为准。若出现 HTTP 429，查看「Loop 过程」中的错误，等额度恢复后再继续。模型进程屏蔽计费密钥，Claude 报告额外用量时默认中断。用量和估算费用供排查，实际扣费以提供方为准。
 
 ## 从画布开始
