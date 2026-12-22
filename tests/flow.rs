@@ -28,6 +28,8 @@ enum Reply {
     Refuse,
     /// An HTTP error: status line and body.
     Status(&'static str, Value),
+    /// A successful stream of exactly these events.
+    Events(Vec<Value>),
 }
 
 struct Lab {
@@ -320,6 +322,7 @@ fn answer(
             false,
         ),
         Some(Reply::Status(status, body)) => error(status, &body.to_string()),
+        Some(Reply::Events(events)) => event_stream("", &events),
         Some(Reply::Refuse) | None => error(
             "400 Bad Request",
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"scripted refusal"}}"#,
@@ -357,6 +360,10 @@ fn stream_call(tool: &str, input: Value, headers: &str, stream: bool) -> String 
             json!({"type":"content_block_stop","index":1}),
         ]);
     }
+    event_stream(headers, &events)
+}
+
+fn event_stream(headers: &str, events: &[Value]) -> String {
     let mut text = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n{headers}connection: close\r\n\r\n"
     );
