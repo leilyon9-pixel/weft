@@ -69,7 +69,6 @@ pub struct App {
     layout: panel::Layout,
     /// The layout as last written to disk.
     saved_layout: panel::Layout,
-    page: panel::Detail,
     status: String,
     last_error: Option<String>,
     /// A title and monospace text being read in a window.
@@ -122,7 +121,6 @@ impl App {
             show_left: true,
             layout: Default::default(),
             saved_layout: Default::default(),
-            page: panel::Detail::Definition,
             status: "未加载工作流".into(),
             last_error: None,
             detail: None,

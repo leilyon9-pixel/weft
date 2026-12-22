@@ -25,7 +25,7 @@ use std::{
 mod agent;
 pub mod background;
 mod chat;
-pub use chat::{Applied, Apply, DEFAULT_MODEL, NodeSubject, chat_choice, chat_tier, preview};
+pub use chat::{Applied, Apply, DEFAULT_MODEL, NodeSubject, chat_choice, chat_tier};
 mod code;
 mod conversation;
 pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
@@ -34,6 +34,8 @@ pub mod layout;
 mod process;
 pub use process::{Activity, summary};
 mod prompt;
+mod proposal;
+pub use proposal::preview;
 mod role;
 mod store;
 mod trial;

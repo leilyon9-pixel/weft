@@ -430,7 +430,6 @@ mod tests {
             render(&mut app, "强度 · 中");
             app.load_workflow(workflow.clone(), None)?;
             app.choose_node("step1", false)?;
-            app.page = panel::Detail::Definition;
             render(&mut app, "强度 · 高");
         }
         Ok(())

@@ -111,6 +111,30 @@ impl Session {
         Ok(())
     }
 
+    /// Takes in a change that was just saved on the user's say, so that it can
+    /// be taken back like one made here. `before` and `placed` are the
+    /// definition and positions it replaced.
+    pub(super) fn record(&mut self, label: &str, before: Workflow, placed: &Layout) -> Result<()> {
+        self.sync(before.clone());
+        self.doc = Workflow::load(&self.dir)?;
+        let now = layout::load(&self.dir).unwrap_or_default();
+        let moves: Moves = placed
+            .keys()
+            .chain(now.keys())
+            .map(|id| {
+                let ends = (placed.get(id).copied(), now.get(id).copied());
+                (id.clone(), ends)
+            })
+            .filter(|(_, (a, b))| a != b)
+            .collect();
+        self.remember(Change {
+            label: label.into(),
+            definition: Some((before, self.doc.clone())),
+            moves,
+        });
+        Ok(())
+    }
+
     fn remember(&mut self, change: Change) {
         self.redo.clear();
         self.undo.push(change);
@@ -313,8 +337,7 @@ impl App {
             Command::Rename(id) => self.start_rename(&id),
             Command::Rerun(id) => {
                 let result = self.choose_node(&id, false);
-                self.page = panel::Detail::Process;
-                self.layout.show(panel::PanelTab::Workflow);
+                self.layout.show();
                 self.work.inspect.confirm_rerun = result.is_ok();
                 self.report(result);
             }
@@ -481,7 +504,7 @@ impl App {
     /// Selects a node just made, with its title ready to type over.
     fn select_new(&mut self, id: &str) {
         let result = self.choose_node(id, false);
-        self.layout.show(panel::PanelTab::Workflow);
+        self.layout.show();
         self.report(result);
         self.start_rename(id);
     }

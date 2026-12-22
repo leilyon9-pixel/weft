@@ -2,7 +2,6 @@
 //! egui: the real mouse, keyboard and window focus are never touched.
 
 use super::chat::Current;
-use super::panel::{Detail, PanelTab};
 use super::snapshot::{self, Item};
 use super::{App, egui};
 use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, Vec2, vec2};
@@ -370,10 +369,10 @@ impl App {
             }
             Command::Focus(id) => {
                 self.choose_node(id, true).map_err(|e| e.to_string())?;
-                self.layout.show(PanelTab::Workflow);
+                self.layout.show();
             }
             Command::Fit => {
-                self.layout.show(PanelTab::Workflow);
+                self.layout.show();
                 self.canvas.fit();
             }
             _ => {}
@@ -476,9 +475,9 @@ impl App {
         );
         if layout.open {
             state.tab = Some(
-                match self.page {
-                    Detail::Process => "loop",
-                    Detail::Definition => "definition",
+                match self.work.run_id {
+                    Some(_) => "loop",
+                    None => "definition",
                 }
                 .into(),
             );

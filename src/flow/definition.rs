@@ -1185,7 +1185,7 @@ impl Workflow {
         Ok(workflow)
     }
 
-    fn resolve_roles(&mut self, dir: &Path) -> Result<()> {
+    pub(super) fn resolve_roles(&mut self, dir: &Path) -> Result<()> {
         let roles_dir = super::role::find_roles_dir(dir);
         for node in &mut self.nodes {
             let Some(spec) = node.role.clone() else {

@@ -126,7 +126,7 @@ pub(super) fn record(kind: &str, payload: &Value, root: &Path) -> Option<(&'stat
     let tool = payload["toolName"].as_str().unwrap_or_default();
     if matches!(
         tool,
-        "StructuredOutput" | "reply" | "propose_node" | "propose_workflow"
+        "StructuredOutput" | "reply" | "propose_workflow"
     ) {
         return None;
     }

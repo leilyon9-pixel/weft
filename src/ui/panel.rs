@@ -6,19 +6,6 @@ use super::*;
 use egui::{Sense, Ui};
 use serde::{Deserialize, Serialize};
 
-/// What the panel can be asked to bring into view.
-#[derive(Clone, Copy)]
-pub(super) enum PanelTab {
-    Workflow,
-}
-
-/// Which page of the chosen node is shown.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Detail {
-    Process,
-    Definition,
-}
-
 /// How the panel is shown, kept across restarts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,11 +45,9 @@ impl Layout {
         )?)
     }
 
-    /// Brings `tab` into view, docked or full as it was.
-    pub(super) fn show(&mut self, tab: PanelTab) {
-        match tab {
-            PanelTab::Workflow => self.open = true,
-        }
+    /// Brings the canvas into view, docked or full as it was.
+    pub(super) fn show(&mut self) {
+        self.open = true;
     }
 }
 
@@ -329,7 +314,7 @@ impl App {
 
     /// Shows a run on the canvas, opening the panel if needed.
     pub(super) fn open_run(&mut self, id: i64) -> Result<()> {
-        self.layout.show(PanelTab::Workflow);
+        self.layout.show();
         self.show_run(id)
     }
 }

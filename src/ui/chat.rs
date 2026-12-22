@@ -62,8 +62,10 @@ pub(super) struct Panel {
     shown: (String, String),
     /// Replies being written here, by conversation.
     pending: HashMap<i64, Pending>,
-    /// The proposal for a new workflow last brought up on the canvas.
+    /// The proposal last brought up on the canvas.
     offered: Option<i64>,
+    /// The workflow and run a preview stands in for, to go back to.
+    origin: Option<(PathBuf, Option<i64>)>,
     /// A stored conversation has just been switched to and not yet read, so
     /// what it holds has not just arrived.
     opening: bool,
@@ -217,6 +219,9 @@ impl App {
     }
 
     pub(super) fn open_chat(&mut self, current: Current) -> Result<()> {
+        // A preview belongs to the conversation that offered it.
+        let put_back = self.end_preview();
+        self.report(put_back);
         let (scope, saved) = match &current {
             Current::Draft(scope) => (scope.clone(), Default::default()),
             Current::Saved(id) => {
@@ -293,7 +298,7 @@ impl App {
         else {
             return Ok(());
         };
-        self.layout.show(panel::PanelTab::Workflow);
+        self.layout.show();
         if !self.shows_workflow(&workflow, run_id) {
             match run_id {
                 Some(id) => self.show_run(id)?,
@@ -445,6 +450,26 @@ impl App {
         Ok(())
     }
 
+    /// The workflow the canvas is on, or the one its preview stands in for.
+    fn open_workflow(&self) -> Option<PathBuf> {
+        match self.work.preview {
+            Some(_) => self.chat.origin.as_ref().map(|(dir, _)| dir.clone()),
+            None => self.work.dir.clone(),
+        }
+    }
+
+    /// Takes a preview off the canvas and puts back what was there.
+    fn end_preview(&mut self) -> Result<()> {
+        if self.work.preview.is_none() {
+            return Ok(());
+        }
+        self.clear_canvas();
+        match self.chat.origin.take() {
+            Some((dir, run)) => self.load_workflow(dir, run),
+            None => Ok(()),
+        }
+    }
+
     /// Reads what is new in the current conversation.
     pub(super) fn sync_chat(&mut self) -> Result<()> {
         let version = self.work.version.unwrap_or_default();
@@ -478,7 +503,7 @@ impl App {
                 .iter()
                 .any(|m| m.id == shown && !pending(&m))
         {
-            self.clear_canvas();
+            self.end_preview()?;
         }
         let latest = self.chat.messages.iter().rev().find(pending).map(|m| m.id);
         let opening = std::mem::take(&mut self.chat.opening);
@@ -488,14 +513,15 @@ impl App {
                 self.preview_proposal(id)?;
                 // Only one that has just arrived opens a closed panel.
                 if !opening {
-                    self.layout.show(panel::PanelTab::Workflow);
+                    self.layout.show();
                 }
             }
         }
         Ok(())
     }
 
-    /// Shows a proposed workflow on the canvas without saving it.
+    /// Shows a proposed workflow on the canvas without saving it, its nodes
+    /// where the ones they replace stand.
     fn preview_proposal(&mut self, id: i64) -> Result<()> {
         let proposal = self
             .chat
@@ -504,7 +530,22 @@ impl App {
             .find(|m| m.id == id)
             .and_then(|m| m.message.proposal_json.as_ref())
             .context("找不到这个提案")?;
-        let view = flow::preview(proposal)?;
+        let mut view = flow::preview(proposal)?;
+        let target = proposal["target"].as_str().map(PathBuf::from);
+        if let Some(target) = &target {
+            let mut positions = flow::layout::load(target).unwrap_or_default();
+            for (old, new) in proposal["renames"].as_object().into_iter().flatten() {
+                if let (Some(new), Some(at)) = (new.as_str(), positions.remove(old)) {
+                    positions.insert(new.into(), at);
+                }
+            }
+            view.layout = positions;
+        }
+        let origin = match self.work.preview {
+            Some(_) => self.chat.origin.take(),
+            None => self.work.dir.clone().map(|dir| (dir, self.work.run_id)),
+        };
+        self.chat.origin = origin.or(target.map(|dir| (dir, None)));
         self.clear_canvas();
         self.canvas = Canvas::from_view(&view);
         self.work.view = Some(view);
@@ -545,10 +586,19 @@ impl App {
             )),
             _ => None,
         };
-        let hint = if matches!(scope, Scope::Architect { .. }) {
-            "描述目标、步骤和验收条件。提案确认后才会写入 workflows 目录。"
-        } else {
-            "可以追问节点的输入、结果或失败原因，也可以提出说明、模型、权限和连线的修改。"
+        let (hint, examples): (_, &[&str]) = match scope {
+            Scope::Node { .. } => (
+                "关于这一步，直接问，或者直接说要怎么改。",
+                &["这一步为什么没通过？", "换一个更强的模型", "不通过最多打回 3 次"],
+            ),
+            Scope::Architect { .. } if self.open_workflow().is_some() => (
+                "想怎么改这条工作流，直接说；也可以让我新建一条。",
+                &["验收不过最多打回 3 次", "在最后加一步人工确认", "帮我做一个写周报的流程"],
+            ),
+            Scope::Architect { .. } => (
+                "说说你想让哪件事自动完成，我来搭工作流。",
+                &["帮我做一个写周报的流程", "修 bug：先定位，确认后再改，改完跑测试"],
+            ),
         };
         let saved = match current {
             Current::Saved(id) => Some(id),
@@ -557,8 +607,11 @@ impl App {
         let mut action = None;
         let mut ask = None;
         let (mut locate, mut leave) = (false, false);
-        let can_replay = self.work.run_id.is_some() && self.job.is_none() && !self.work.busy();
-        let previewing = self.work.preview;
+        let shown_run = match self.work.preview {
+            Some(_) => self.chat.origin.as_ref().and_then(|(_, run)| *run),
+            None => self.work.run_id,
+        };
+        let can_replay = shown_run.is_some() && self.job.is_none() && !self.work.busy();
         let idle = !saved.is_some_and(|id| self.chat.replying(id));
         let Some(editor) = self.chat.composer.as_mut() else {
             return;
@@ -583,6 +636,13 @@ impl App {
                     ui.set_width(ui.available_width());
                     if self.chat.messages.is_empty() {
                         ui.weak(hint);
+                        ui.add_space(8.);
+                        for example in examples {
+                            if button(ui, example, ButtonKind::Secondary).clicked() {
+                                editor.draft((*example).into());
+                                editor.focus();
+                            }
+                        }
                     }
                     for (i, m) in self.chat.messages.iter().enumerate() {
                         ui.add_space(10.);
@@ -603,15 +663,7 @@ impl App {
                         }
                         if let Some(p) = &m.message.proposal_json {
                             let response = ui.push_id(m.id, |ui| {
-                                proposal_card(
-                                    ui,
-                                    m.id,
-                                    p,
-                                    previewing == Some(m.id),
-                                    can_replay,
-                                    idle,
-                                    &mut self.chat.confirm,
-                                )
+                                proposal_card(ui, m.id, p, can_replay, idle, &mut self.chat.confirm)
                             });
                             if response.inner.is_some() {
                                 action = response.inner;
@@ -669,18 +721,8 @@ impl App {
         } else if ask == Some(Ask::Stop) {
             let result = self.stop_reply();
             self.report(result);
-        } else if let Some(action) = action {
-            let result = match action {
-                Choice::Details(id, text) => {
-                    self.detail = Some((format!("提案 #{id}"), text));
-                    Ok(())
-                }
-                Choice::Preview(id) => {
-                    self.layout.show(panel::PanelTab::Workflow);
-                    self.preview_proposal(id)
-                }
-                Choice::Decide(id, mode) => self.handle_proposal(id, mode),
-            };
+        } else if let Some((id, mode)) = action {
+            let result = self.handle_proposal(id, mode);
             self.report(result);
         }
     }
@@ -701,6 +743,10 @@ impl App {
         // Untouched selectors stay unsaved, so the conversation keeps
         // following its node.
         let picked = self.chat.shown.0 != self.chat.model || self.chat.shown.1 != self.chat.effort;
+        let workflow = match scope {
+            Scope::Architect { .. } => self.open_workflow(),
+            Scope::Node { .. } => None,
+        };
         let job = Job::launch(
             project,
             Action::Chat {
@@ -708,6 +754,7 @@ impl App {
                 model: picked.then(|| self.chat.model.clone()),
                 effort: picked.then(|| self.chat.effort.clone()),
                 service_tier: None,
+                workflow,
                 text: text.clone(),
             },
         )?;
@@ -771,35 +818,75 @@ impl App {
     fn handle_proposal(&mut self, id: i64, mode: Apply) -> Result<()> {
         self.chat.confirm = None;
         if matches!(mode, Apply::Rerun) {
+            // The run goes back on the canvas to be watched.
+            self.end_preview()?;
             return self.launch(Action::ApplyRerun(id));
         }
-        let project = self.project.as_deref().context("请选择工程")?;
-        let applied =
-            self.db
-                .as_ref()
-                .context("运行库不可用")?
-                .apply(project, id, mode, &|_| {})?;
+        self.settle_typing();
+        let project = self.project.clone().context("请选择工程")?;
+        // What is about to change, to take back with Ctrl+Z.
+        let target = self
+            .chat
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.message.proposal_json.as_ref())
+            .and_then(|p| p["target"].as_str())
+            .map(PathBuf::from);
+        let before = match (mode, target) {
+            (Apply::Workflow, Some(dir)) => Some((
+                flow::Workflow::load(&dir)?,
+                flow::layout::load(&dir).unwrap_or_default(),
+            )),
+            _ => None,
+        };
+        let applied = self
+            .db
+            .as_ref()
+            .context("运行库不可用")?
+            .apply(&project, id, mode, &|_| {})?;
         self.chat.version = None;
-        if let Some(path) = applied.workflow {
-            let node = match &self.chat.scope {
-                Some(Scope::Node { node_id, .. }) => Some(node_id.clone()),
-                _ => None,
-            };
-            self.work.definitions = flow::discover(project)?;
-            let path = self
-                .work
-                .definitions
-                .iter()
-                .find(|d| d.path.canonicalize().ok() == path.canonicalize().ok())
-                .map_or(path, |w| w.path.clone());
-            self.load_workflow(path, None)?;
-            self.layout.show(panel::PanelTab::Workflow);
-            if let Some(id) = node {
-                self.choose_node(&id, false)?;
-                self.page = panel::Detail::Definition;
+        let Some(path) = applied.workflow else {
+            return Ok(());
+        };
+        let mut node = match &self.chat.scope {
+            Some(Scope::Node { node_id, .. }) => Some(node_id.clone()),
+            _ => None,
+        };
+        self.work.definitions = flow::discover(&project)?;
+        let path = self
+            .work
+            .definitions
+            .iter()
+            .find(|d| d.path.canonicalize().ok() == path.canonicalize().ok())
+            .map_or(path, |w| w.path.clone());
+        for (old, new) in &applied.renames {
+            self.chat.follow_rename(&path, old, new);
+            if node.as_ref() == Some(old) {
+                node = Some(new.clone());
             }
-            self.status = "工作流已保存 · 可从画布底部发起新运行".into();
         }
+        let undoable = before.is_some();
+        if let Some((before, placed)) = before {
+            self.work
+                .sessions
+                .entry(path.clone())
+                .or_insert_with(|| edit::Session::new(path.clone(), before.clone()))
+                .record("已应用提案", before, &placed)?;
+        }
+        self.load_workflow(path, None)?;
+        self.layout.show();
+        if let Some(id) = node
+            && self.canvas.select_id(&id).is_ok()
+        {
+            self.choose_node(&id, false)?;
+        }
+        self.refresh_subject();
+        self.status = if undoable {
+            "已应用 · Ctrl+Z 撤销".into()
+        } else {
+            "工作流已保存 · 可从画布底部发起新运行".into()
+        };
         Ok(())
     }
 }
@@ -908,87 +995,44 @@ fn fold(ui: &mut Ui, id: egui::Id, text: &str, color: egui::Color32) -> bool {
     open
 }
 
-enum Choice {
-    Preview(i64),
-    Details(i64, String),
-    Decide(i64, Apply),
-}
-
+/// What a proposal does, line by line, and the buttons to decide it.
 fn proposal_card(
     ui: &mut Ui,
     id: i64,
     p: &serde_json::Value,
-    previewing: bool,
     can_replay: bool,
     idle: bool,
     confirm: &mut Option<i64>,
-) -> Option<Choice> {
-    let architect = p["kind"] == "propose_workflow";
-    if let Some(nodes) = p["downstream"].as_array() {
-        let names = nodes
-            .iter()
-            .filter_map(|n| n.as_str())
-            .collect::<Vec<_>>()
-            .join("、");
-        ui.weak(if names.is_empty() {
-            "无下游节点".into()
-        } else {
-            format!("影响下游 · {names}")
-        });
+) -> Option<(i64, Apply)> {
+    let t = theme(ui.ctx());
+    let current = p["kind"] == "propose_workflow";
+    ui.add_space(6.);
+    for change in p["changes"].as_array().into_iter().flatten() {
+        let line = format!("• {}", change.as_str().unwrap_or_default());
+        ui.add(egui::Label::new(line).wrap().selectable(true));
     }
-    if let Some(diff) = p["diff"].as_str() {
-        if !architect {
-            code_block(ui, ("proposal", id), diff);
-        } else if let Some(name) = p["change"]["workflow"]["name"].as_str() {
-            ui.label(format!("workflows/{name}/"));
-            if p["change"]["workflow"]["commands"]
-                .as_object()
-                .is_some_and(|m| !m.is_empty())
-                || p["change"]["workflow"]["requires"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())
-            {
-                ui.weak("含本地命令，运行前请检查完整定义。");
-            }
-        }
-        if tag(
-            ui,
-            None,
-            if architect {
-                "查看完整定义及命令"
-            } else {
-                "查看完整 diff"
-            },
-        )
-        .clicked()
-        {
-            return Some(Choice::Details(id, diff.into()));
-        }
+    if let Some(diff) = p["diff"].as_str()
+        && fold(ui, egui::Id::new(("diff", id)), "完整差异", t.fg2)
+    {
+        code_block(ui, ("proposal", id), diff);
     }
     if p["status"] != "pending" {
         ui.weak(match p["status"].as_str() {
-            Some("applied") => "已写入工作流",
+            Some("applied") => "已应用",
             Some("rerun") => "已用于本次运行",
             Some("ignored") => "已忽略",
-            _ => "历史提案",
+            _ => "已被新提案替换",
         });
         return None;
     }
-    if architect && !previewing {
-        return button(ui, "在画布中预览", ButtonKind::Secondary)
-            .clicked()
-            .then_some(Choice::Preview(id));
+    if !current {
+        ui.weak("这是旧版提案，请让 AI 重新提一次。");
     }
     ui.add_enabled_ui(idle, |ui| {
-        let caption = if architect {
-            "确认并保存工作流"
-        } else {
-            "应用到工作流"
-        };
-        if button(ui, caption, ButtonKind::Primary).clicked() {
-            return Some(Choice::Decide(id, Apply::Workflow));
+        if current && button(ui, "应用", ButtonKind::Primary).clicked() {
+            return Some((id, Apply::Workflow));
         }
-        if !architect && can_replay && p["step"].is_i64() {
+        if current && can_replay && p["step"].is_i64() {
             if *confirm == Some(id) {
                 ui.weak("将恢复运行副本并重做后续步骤，源工作流不变。");
                 let replay = ui
@@ -1001,16 +1045,15 @@ fn proposal_card(
                     })
                     .inner;
                 if replay {
-                    return Some(Choice::Decide(id, Apply::Rerun));
+                    return Some((id, Apply::Rerun));
                 }
-            } else if button(ui, "仅应用到本次并重跑本节点", ButtonKind::Secondary).clicked()
-            {
+            } else if button(ui, "只用于这次并重跑", ButtonKind::Secondary).clicked() {
                 *confirm = Some(id);
             }
         }
         button(ui, "忽略", ButtonKind::Ghost)
             .clicked()
-            .then_some(Choice::Decide(id, Apply::Ignore))
+            .then_some((id, Apply::Ignore))
     })
     .inner
 }
@@ -1080,7 +1123,7 @@ mod tests {
                         })
                         .collect();
                 }
-                for caption in ["三步流程方案", "确认并保存工作流", "发送"] {
+                for caption in ["三步流程方案", "应用", "忽略", "发送"] {
                     assert!(
                         labels.iter().any(|l| l.contains(caption)),
                         "缺少 {caption} {labels:?}"
@@ -1103,6 +1146,63 @@ mod tests {
         assert!(matches!(&app.chat.scope,Some(Scope::Node{node_id,..}) if node_id=="b"));
         assert!(app.chat.messages.is_empty());
         assert!(app.composer.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_reads_as_lines_and_an_old_one_still_shows() -> Result<()> {
+        use super::super::probe::Probe;
+        let root = tempfile::tempdir()?;
+        sys::git(root.path(), &["init"])?;
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Some(root.path().into()),
+        );
+        let mut ui = Probe::new(&ctx);
+        ui.size = vec2(1180., 900.);
+        ui.settle(&mut app);
+        // An example fills the box without sending.
+        let at = ui.find(|text, _| text == "帮我做一个写周报的流程");
+        ui.click(&mut app, at);
+        assert_eq!(
+            app.chat.composer.as_ref().unwrap().text(),
+            "帮我做一个写周报的流程"
+        );
+        assert!(app.chat.pending.is_empty());
+
+        let scope = app.chat.scope.clone().unwrap();
+        let db = app.db.as_ref().unwrap();
+        let id = db.latest_or_create(&scope)?;
+        for proposal in [
+            json!({"kind":"propose_node","status":"pending","diff":"@@ body @@\n- 旧\n+ 新","change":{}}),
+            json!({"kind":"propose_workflow","status":"applied","diff":"完整","change":{},
+                "changes":["「验收」：最多打回 2 次 → 3 次"]}),
+        ] {
+            db.append_message(
+                id,
+                &flow::Message {
+                    role: Speaker::Assistant,
+                    content: "改动说明".into(),
+                    proposal_json: Some(proposal),
+                },
+            )?;
+        }
+        app.open_chat(Current::Saved(id))?;
+        ui.settle(&mut app);
+        for part in [
+            "这是旧版提案",
+            "忽略",
+            "• 「验收」：最多打回 2 次 → 3 次",
+            "已应用",
+            "完整差异",
+        ] {
+            assert!(ui.shows(part), "缺少 {part} {:?}", ui.labels());
+        }
+        assert!(!ui.shows("+ 新"));
+        let at = ui.find(|text, _| text.contains("完整差异"));
+        ui.click(&mut app, at);
+        assert!(ui.shows("+ 新"), "{:?}", ui.labels());
         Ok(())
     }
 

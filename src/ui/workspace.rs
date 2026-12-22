@@ -134,11 +134,6 @@ impl App {
         self.work.follow = false;
         self.work.layout_error = layout_error;
         self.last_error = None;
-        self.page = if run.is_some() {
-            panel::Detail::Process
-        } else {
-            panel::Detail::Definition
-        };
         self.update_status();
         self.refresh_subject();
         self.find_addable();
@@ -243,7 +238,6 @@ impl App {
             && self.canvas.selected_id() != Some(&step.node)
         {
             let _ = self.canvas.select_id(&step.node);
-            self.page = panel::Detail::Process;
         }
     }
 
@@ -313,10 +307,9 @@ impl App {
         } else {
             self.work.inspect.pinned = None;
             self.work.follow = true;
-            self.page = panel::Detail::Process;
         }
         self.last_error = None;
-        self.layout.show(panel::PanelTab::Workflow);
+        self.layout.show();
         self.update_status();
         Ok(())
     }
@@ -403,10 +396,6 @@ impl App {
     }
 
     pub(super) fn sync_inspector(&mut self) -> Result<()> {
-        // A definition has no run to show: a newly chosen node opens on it.
-        if self.work.run_id.is_none() && self.canvas.selected_id() != Some(&self.work.inspect.node) {
-            self.page = panel::Detail::Definition;
-        }
         self.work.inspect.sync(
             self.db.as_ref(),
             self.canvas.selected_id(),
