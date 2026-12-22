@@ -333,6 +333,15 @@ pub struct NodeEdit {
     pub knowledge: Option<BTreeMap<String, String>>,
 }
 
+/// What removing a node changed in the others.
+#[derive(Debug, Serialize)]
+pub struct Removal {
+    /// Nodes that lost a reference.
+    pub affected: Vec<String>,
+    /// Those among them that lost their return edge.
+    pub cleared_back_edges: Vec<String>,
+}
+
 /// Keeps a list in step with the slots that feed it: entries no slot names any
 /// more leave, new ones join.
 fn follow_slots(
@@ -541,18 +550,33 @@ impl Workflow {
         self.ensure_sound()
     }
 
-    /// Removes a node and cleans up dangling references in remaining nodes.
-    pub fn remove_node(&mut self, id: &str) -> Result<Vec<String>> {
+    /// What each node with a return edge depends on, itself included.
+    fn returns_within(&self) -> BTreeMap<String, BTreeSet<String>> {
+        self.nodes
+            .iter()
+            .filter(|n| n.on_fail.is_some())
+            .map(|n| {
+                let upstream = self.upstream(n).into_iter().map(str::to_owned);
+                (n.id.clone(), upstream.collect())
+            })
+            .collect()
+    }
+
+    /// Removes a node and cleans up dangling references in remaining nodes,
+    /// return edges that lose their way back with it included.
+    pub fn remove_node(&mut self, id: &str) -> Result<Removal> {
         ensure!(self.nodes.len() > 1, "工作流至少需要保留一个节点");
         let pos = self
             .nodes
             .iter()
             .position(|n| n.id == id)
             .with_context(|| format!("找不到节点 {id}"))?;
+        let was_upstream = self.returns_within();
         self.nodes.remove(pos);
         self.bodies.remove(id);
         let prefix = format!("{id}.");
         let mut affected = Vec::new();
+        let mut cleared_back_edges = Vec::new();
         for node in &mut self.nodes {
             let mut touched = false;
             let before_reads = node.reads.len();
@@ -568,6 +592,7 @@ impl Workflow {
             if let Some(back) = &mut node.on_fail {
                 if back.goto == id {
                     node.on_fail = None;
+                    cleared_back_edges.push(node.id.clone());
                     touched = true;
                 } else {
                     let before_send = back.send.len();
@@ -581,8 +606,35 @@ impl Workflow {
                 affected.push(node.id.clone());
             }
         }
+        // Only what this removal cut off: the return edge itself, or single
+        // outputs it sent back.
+        for (name, upstream) in self.returns_within() {
+            let lost = |other: &str| {
+                was_upstream.get(&name).is_some_and(|w| w.contains(other))
+                    && !upstream.contains(other)
+            };
+            let node = self.node_mut(&name)?;
+            let Some(back) = &mut node.on_fail else {
+                continue;
+            };
+            let sent = back.send.len();
+            back.send
+                .retain(|s| !split_ref(s).is_some_and(|(from, _)| lost(from)));
+            let mut touched = back.send.len() != sent;
+            if lost(&back.goto) {
+                node.on_fail = None;
+                cleared_back_edges.push(name.clone());
+                touched = true;
+            }
+            if touched && !affected.contains(&name) {
+                affected.push(name);
+            }
+        }
         self.ensure_sound()?;
-        Ok(affected)
+        Ok(Removal {
+            affected,
+            cleared_back_edges,
+        })
     }
 
     /// Rewrites every output reference `map` gives a new name: reads, bindings,
@@ -1166,6 +1218,35 @@ impl Workflow {
         found
     }
 
+    /// A node new to this save must not take over a body file already in the
+    /// folder: that one is the user's.
+    fn keep_foreign_bodies(&self, dir: &Path, original: Option<&Workflow>) -> Result<()> {
+        // Without an original, what the manifest on disk names is the
+        // definition being replaced, even one that no longer loads.
+        let known: Vec<String> = match original {
+            Some(before) => before.nodes.iter().map(|n| n.id.clone()).collect(),
+            None => fs::read(dir.join("workflow.json"))
+                .ok()
+                .and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok())
+                .iter()
+                .flat_map(|manifest| manifest["nodes"].as_array().into_iter().flatten())
+                .filter_map(|node| node["id"].as_str().map(str::to_owned))
+                .collect(),
+        };
+        for node in &self.nodes {
+            if known.iter().any(|id| id.eq_ignore_ascii_case(&node.id)) {
+                continue;
+            }
+            let file = dir.join("nodes").join(format!("{}.md", node.id));
+            ensure!(
+                !file.try_exists()?,
+                "{} 已经存在且不属于这个工作流，请换一个节点 ID 或先移走这个文件",
+                file.display()
+            );
+        }
+        Ok(())
+    }
+
     fn publish(&self, dir: &Path, original: Option<&Workflow>, create: bool) -> Result<()> {
         self.validate()?;
         let dir = std::path::absolute(dir)?;
@@ -1204,6 +1285,7 @@ impl Workflow {
                 "工作流已在别处修改，请刷新后重试"
             );
         }
+        self.keep_foreign_bodies(&dir, original)?;
         if !dir.try_exists()? {
             fs::rename(stage.path(), dir)?;
             return Ok(());

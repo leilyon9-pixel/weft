@@ -1166,16 +1166,23 @@ fn run_node(args: &[OsString], project: &Path) -> Result<Output> {
             let node_id = utf8(node_id)?;
             let original = flow::Workflow::load(wf_path)?;
             let mut updated = original.clone();
-            let affected = updated.remove_node(node_id)?;
+            let removal = updated.remove_node(node_id)?;
             updated.save_checked(wf_path, Some(&original))?;
             warn_position(flow::layout::update(
                 wf_path,
                 &[(node_id.to_owned(), None)].into(),
             ));
-            Ok(Output::new(
-                json!({"view": updated.view(), "affected": affected}),
-                format!("已删除节点 {node_id}"),
-            ))
+            let mut text = format!("已删除节点 {node_id}");
+            if !removal.cleared_back_edges.is_empty() {
+                let _ = write!(
+                    text,
+                    "；一并清掉了这些节点的失败回边：{}",
+                    removal.cleared_back_edges.join("、")
+                );
+            }
+            let mut out = json!(removal);
+            out["view"] = json!(updated.view());
+            Ok(Output::new(out, text))
         }
         Some("rename") => {
             let [wf_path, old, new] = positionals(rest, "flow node rename WORKFLOW ID NEW_ID")?;

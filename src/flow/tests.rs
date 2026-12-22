@@ -616,6 +616,76 @@ fn unfinished_parts_are_told_apart_from_a_broken_graph() -> Result<()> {
 }
 
 #[test]
+fn a_save_never_takes_over_a_body_file_it_did_not_write() -> Result<()> {
+    use super::{Kind, Node, Workflow};
+    let folder = tempfile::tempdir()?;
+    let dir = folder.path();
+    let original = load(dir, json!([{"id":"plan","title":"方案","kind":"human"}]))?;
+    let stray = dir.join("nodes/mine.md");
+    fs::write(&stray, "用户自己的文件")?;
+    let manifest = fs::read(dir.join("workflow.json"))?;
+
+    let mut added = original.clone();
+    added.add_node(Node::new("mine", "确认", Kind::Human), "确认\n".into())?;
+    let mut copied = original.clone();
+    copied.copy_node("plan", "mine")?;
+    let mut renamed = original.clone();
+    renamed.rename_node("plan", "Mine")?;
+    for draft in [added, copied, renamed] {
+        for before in [Some(&original), None] {
+            let error = draft.save_checked(dir, before).unwrap_err().to_string();
+            assert!(error.contains("mine.md") || error.contains("Mine.md"), "{error}");
+        }
+    }
+    assert_eq!(fs::read_to_string(&stray)?, "用户自己的文件");
+    assert_eq!(fs::read(dir.join("workflow.json"))?, manifest);
+
+    // A change of case is the same file, and a removed node can come back.
+    let mut draft = original.clone();
+    draft.add_node(Node::new("check", "检查", Kind::Human), "检查\n".into())?;
+    draft.save_checked(dir, Some(&original))?;
+    let two = Workflow::load(dir)?;
+    let mut draft = two.clone();
+    draft.rename_node("plan", "Plan")?;
+    draft.remove_node("check")?;
+    draft.save_checked(dir, Some(&two))?;
+    let one = Workflow::load(dir)?;
+    two.save_checked(dir, Some(&one))?;
+    assert_eq!(Workflow::load(dir)?.nodes.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn removing_a_middle_node_clears_only_the_returns_it_cuts_off() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let step = |id: &str, reads: Value, back: Value| {
+        json!({"id":id,"title":id,"kind":"agent","reads":reads,"gives":{"result":"结果"},"on_fail":back})
+    };
+    let back = |goto: &str, send: Value| json!({"goto":goto,"max":1,"send":send});
+    let mut draft = load(
+        folder.path(),
+        json!([
+            step("a", json!([]), Value::Null),
+            step("b", json!(["a.result"]), back("a", json!([]))),
+            step("c", json!(["b.result"]), back("a", json!(["c.result"]))),
+            // Reads `a` directly as well, so it keeps its way back.
+            step("d", json!(["b.result", "a.result"]), back("a", json!([]))),
+            step("e", json!(["b.result", "a.result"]), back("e", json!(["a.result"]))),
+        ]),
+    )?;
+    let removal = draft.remove_node("b")?;
+    assert_eq!(removal.cleared_back_edges, ["c"]);
+    assert_eq!(removal.affected, ["c", "d", "e"]);
+    assert!(draft.node("c")?.on_fail.is_none());
+    assert_eq!(draft.node("d")?.on_fail.as_ref().context("回边")?.goto, "a");
+    assert_eq!(
+        draft.node("e")?.on_fail.as_ref().context("回边")?.send,
+        ["a.result"]
+    );
+    Ok(())
+}
+
+#[test]
 fn renaming_copying_and_removing_keep_references_and_files_in_step() -> Result<()> {
     use super::{Kind, Node, NodeEdit, Role, Workflow};
     let project = tempfile::tempdir()?;

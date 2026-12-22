@@ -3598,7 +3598,15 @@ fn node_positions_live_beside_the_definition_and_follow_the_node() -> Result<()>
     assert!(layout.get("plan").is_none());
     assert_eq!(layout["design"], json!([10, -20]));
     assert_eq!(layout["second"], json!([34, 4]));
-    lab.invoke(&["node", "remove", "workflow", "second"], 0)?;
+    let removed = lab.invoke(&["node", "remove", "workflow", "second"], 0)?;
+    assert_eq!(removed["cleared_back_edges"], json!([]));
+    // A body file the user put there is not taken over.
+    write(&lab.path("workflow/nodes/mine.md"), "别动")?;
+    let taken = lab.invoke(&["node", "copy", "workflow", "design", "mine"], 1)?;
+    assert!(taken["error"].as_str().unwrap().contains("mine.md"));
+    lab.invoke(&["node", "rename", "workflow", "design", "mine"], 1)?;
+    lab.invoke(&["node", "add", "workflow", "mine", "--kind", "human"], 1)?;
+    assert_eq!(fs::read_to_string(lab.path("workflow/nodes/mine.md"))?, "别动");
     assert!(!lab.path("workflow/nodes/second.md").exists());
     let layout = lab.invoke(&["view", "workflow"], 0)?["layout"].clone();
     assert!(layout.get("second").is_none());
