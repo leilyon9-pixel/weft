@@ -268,6 +268,13 @@ pub(super) fn return_fields(ui: &mut Ui, outputs: &[String], back: &mut OnFail) 
     changed
 }
 
+/// The box for `field` of the node at `place` in the definition. Not told by
+/// the node's ID: a click that ends the typing of a new ID would miss the box
+/// it was meant for.
+fn box_id(dir: &Path, place: Option<usize>, field: &Field) -> egui::Id {
+    egui::Id::new((dir, place, field))
+}
+
 impl App {
     /// A box that saves once the keyboard leaves it.
     fn text_field(
@@ -279,7 +286,7 @@ impl App {
         hint: &str,
     ) -> Response {
         let dir = self.work.dir.clone().unwrap_or_default();
-        let widget = egui::Id::new((&dir, node, &field));
+        let widget = box_id(&dir, self.canvas.selected, &field);
         let mut text = match &self.work.typing {
             Some(typing) if typing.widget == widget => typing.text.clone(),
             _ => current.to_owned(),
@@ -694,7 +701,7 @@ impl App {
                 ui.weak(format!("输入 {slot} · {need}"));
                 let bound = node.bind.get(slot);
                 let mut pick = bound.cloned();
-                egui::ComboBox::from_id_salt(("bind", &id, slot))
+                egui::ComboBox::from_id_salt(("bind", slot))
                     .icon(caret)
                     .width(ui.available_width())
                     .selected_text(bound.map_or("未绑定", String::as_str))
@@ -802,7 +809,7 @@ impl App {
             ui.weak(format!("  {fp}"));
         }
         if !readonly {
-            egui::ComboBox::from_id_salt(("add_input", &id))
+            egui::ComboBox::from_id_salt("add_input")
                 .icon(caret)
                 .selected_text("+ 添加上游输入连线")
                 .width(ui.available_width())
@@ -950,7 +957,7 @@ impl App {
                 ui.weak(name.as_str());
                 let current = node.pass.get(name);
                 let mut pick = current.cloned();
-                egui::ComboBox::from_id_salt(("pass", &node.id, name))
+                egui::ComboBox::from_id_salt(("pass", name))
                     .icon(caret)
                     .width(ui.available_width())
                     .selected_text(current.map_or("不要求", String::as_str))
@@ -1053,7 +1060,7 @@ fn return_target(ui: &mut Ui, workflow: &Workflow, node: &Node, action: &mut Act
     );
     let current = node.on_fail.as_ref();
     let mut goto = current.map(|b| b.goto.clone());
-    egui::ComboBox::from_id_salt(("goto", id))
+    egui::ComboBox::from_id_salt("goto")
         .icon(caret)
         .width(ui.available_width())
         .selected_text(match &goto {
@@ -1139,9 +1146,8 @@ mod tests {
 
     /// Puts the keyboard in a box and replaces what it holds, still typing.
     fn write(ui: &mut Probe, app: &mut App, ctx: &egui::Context, field: Field, text: &str) {
-        let node = app.canvas.selected_id().unwrap().to_owned();
         let dir = app.work.dir.clone().unwrap();
-        let widget = egui::Id::new((&dir, node.as_str(), &field));
+        let widget = box_id(&dir, app.canvas.selected, &field);
         ctx.memory_mut(|m| m.request_focus(widget));
         ui.settle(app);
         assert!(ctx.memory(|m| m.has_focus(widget)), "{:?}", ui.labels());
@@ -1291,6 +1297,23 @@ mod tests {
         click_below(&mut ui, &mut app, "输入", "+ 添加上游输入连线");
         click(&mut ui, &mut app, "approve.comment");
         assert!(node("implement").reads.contains(&"approve.comment".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_click_that_ends_typing_an_id_reaches_the_box_it_is_on() -> Result<()> {
+        let (_repo, dir, ctx, mut app, mut ui) = window()?;
+        open(&mut ui, &mut app, "plan");
+        let title = disk(&dir).node("plan")?.title.clone();
+        write(&mut ui, &mut app, &ctx, Field::Id, "design");
+        let label = ui.find(|text, _| text == "标题");
+        let spot = ui.find(|text, at| text == title && at.y > label.y);
+        ui.click(&mut app, spot);
+        assert!(disk(&dir).node("design").is_ok(), "{}", app.status);
+        ui.key(&mut app, Key::A, Modifiers::COMMAND);
+        ui.type_text(&mut app, "新标题");
+        ui.key(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(disk(&dir).node("design")?.title, "新标题");
         Ok(())
     }
 

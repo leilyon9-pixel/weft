@@ -35,7 +35,8 @@ impl App {
                 self.page,
                 self.work.run_id,
                 self.work.inspect.step,
-                self.canvas.selected_id(),
+                &self.work.dir,
+                self.canvas.selected,
             ))
             .stick_to_bottom(live)
             .auto_shrink([false, false])
