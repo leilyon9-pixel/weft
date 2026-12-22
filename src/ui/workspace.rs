@@ -16,19 +16,14 @@ pub(super) struct Workspace {
     pub run_id: Option<i64>,
     pub steps: Vec<Step>,
     pub inspect: timeline::Inspection,
+    /// What is being typed for a waiting step, by step.
     pub notes: std::collections::HashMap<i64, String>,
-    pub constraints: std::collections::HashMap<i64, String>,
     /// The editing of each definition opened, by directory.
     pub sessions: std::collections::HashMap<PathBuf, edit::Session>,
-    pub typing: Option<form::Typing>,
-    /// The text last refused: its node, box and why.
-    pub rejected: Option<(String, form::Field, String)>,
-    /// The setting the form is to scroll to.
-    pub reveal: Option<weft::flow::Part>,
-    /// A model half chosen: the node and its provider, waiting for the model.
-    pub picking: Option<(String, String)>,
-    /// The title field takes the keyboard when next drawn.
-    pub focus_title: bool,
+    pub typing: Option<edit::Typing>,
+    /// Shared roles a node can be added from as they are, as `<id>@<version>`
+    /// and title.
+    pub addable: Vec<(String, String)>,
     pub todo_collapsed: bool,
     /// The message whose proposed workflow is on the canvas, unsaved.
     pub preview: Option<i64>,
@@ -129,10 +124,6 @@ impl App {
             self.composer = Some(composer::Composer::new(&workflow.name));
         }
         self.canvas = canvas;
-        self.canvas.unfinished = match session.filter(|_| run.is_none()) {
-            Some(session) => session.issues.iter().filter_map(|i| i.node.clone()).collect(),
-            None => Default::default(),
-        };
         self.work.dir = Some(dir);
         self.work.preview = None;
         self.work.view = Some(view);
@@ -150,8 +141,27 @@ impl App {
         };
         self.update_status();
         self.refresh_subject();
+        self.find_addable();
         self.sync_inspector()?;
         Ok(())
+    }
+
+    /// The shared roles that make a complete node with nothing to fill in.
+    fn find_addable(&mut self) {
+        let addable = match (&self.work.dir, &self.project, self.session()) {
+            (Some(dir), Some(project), Some(session)) => self
+                .work
+                .roles
+                .iter()
+                .map(|r| (format!("{}@{}", r.id, r.version), r.title.clone()))
+                .filter(|(spec, _)| {
+                    let mut tried = session.doc.clone();
+                    tried.add_shared_node(dir, project, spec).is_ok() && tried.issues(dir).is_empty()
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.work.addable = addable;
     }
 
     pub(super) fn show_run(&mut self, id: i64) -> Result<()> {
@@ -203,18 +213,12 @@ impl App {
                 .iter()
                 .any(|e| e.from == edge.from && e.to == edge.to && e.back == edge.back)
         });
-        if definition {
-            canvas.unfinished = session
-                .issues
-                .iter()
-                .filter_map(|i| i.node.clone())
-                .collect();
-        }
         if layout_error.is_some() {
             self.work.layout_error = layout_error;
         }
         self.canvas = canvas;
         self.work.view = Some(view);
+        self.find_addable();
         self.sync_inspector()
     }
 
@@ -299,10 +303,6 @@ impl App {
         let start = matches!(action, Action::Start(..));
         // A run reads the definition from disk, typed text included.
         self.settle_typing();
-        ensure!(
-            !start || self.session().is_none_or(|s| !s.pending()),
-            "工作流有未保存的改动，补齐或放弃后才能运行"
-        );
         let project = self.project.as_deref().context("请先打开工程")?;
         self.job = Some(Job::launch(project, action)?);
         if start {

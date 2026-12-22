@@ -3,7 +3,6 @@ use egui::Ui;
 use weft::{
     auth::{self, Provider},
     effort,
-    flow::DEFAULT_MODEL,
 };
 use std::{
     collections::BTreeMap,
@@ -52,23 +51,8 @@ impl ModelLists {
         list
     }
 
-    /// Picks the model and, next to it, how hard it thinks.
-    pub(super) fn editor(
-        &mut self,
-        ui: &mut Ui,
-        executor: &str,
-        model: &mut String,
-        level: &mut String,
-    ) {
-        self.model_picker(ui, model);
-        if let Some(provider) = provider_of(model) {
-            ui.weak(auth::capabilities(provider).summary());
-        }
-        effort_picker(ui, executor, model, level, false);
-        effort_warning(ui, executor, model, level);
-    }
-
-    /// The same choices side by side, for the message box.
+    /// Picks the model and, next to it, how hard it thinks, if the model lets
+    /// that be chosen.
     pub(super) fn inline_editor(
         &mut self,
         ui: &mut Ui,
@@ -82,114 +66,62 @@ impl ModelLists {
             let level_width = 92.;
             let model_width = (ui.available_width() - level_width - ui.spacing().item_spacing.x)
                 .clamp(200., 250.);
-            ui.allocate_ui(vec2(model_width, height), |ui| {
-                ui.horizontal(|ui| self.model_picker(ui, model));
-            })
-            .response
-            .on_hover_text(
-                provider_of(model).map_or(String::new(), |p| auth::capabilities(p).summary().into()),
-            );
-            ui.allocate_ui(vec2(level_width, height), |ui| {
-                effort_picker(ui, executor, model, level, true);
-            });
-            effort_warning(ui, executor, model, level);
+            let before = model.clone();
+            ui.allocate_ui(vec2(model_width, height), |ui| self.model_picker(ui, model));
+            // A model with a single level leaves nothing to choose.
+            if let [only] = effort::levels(executor, model)
+                && *model != before
+            {
+                *level = (*only).to_owned();
+            }
+            if effort::levels(executor, model) != [level.as_str()] {
+                ui.allocate_ui(vec2(level_width, height), |ui| {
+                    effort_picker(ui, executor, model, level);
+                });
+                effort_warning(ui, executor, model, level);
+            }
         });
     }
 
+    /// One list of every subscription's models, under its name.
     fn model_picker(&mut self, ui: &mut Ui, model: &mut String) {
-        let (prefix, _) = model.split_once('/').unwrap_or(("", ""));
-        let original = Provider::from_model_prefix(prefix);
-        let mut selected = original;
-        // Side by side the provider is as narrow as its names; stacked, both fill.
-        let width = if ui.layout().is_horizontal() {
-            84.
-        } else {
-            ui.available_width()
-        };
-        egui::ComboBox::from_id_salt("provider")
-            .width(width)
-            .icon(caret)
-            .selected_text(match original {
-                Some(p) => p.name(),
-                None => prefix,
-            })
-            .show_ui(ui, |ui| {
+        let label = match model.split_once('/') {
+            Some((_, "")) => "选择模型",
+            Some((_, name)) if provider_of(model).is_some() => name,
+            _ => model,
+        }
+        .to_owned();
+        let popup = ui.make_persistent_id("model");
+        model_popup(ui, popup, &label, |ui, height| {
+            let mut retry = None;
+            choices(ui, height, |ui| {
                 for provider in Provider::ALL {
-                    ui.selectable_value(&mut selected, Some(provider), provider.name());
+                    ui.weak(provider.name());
+                    match self.get(ui.ctx(), provider) {
+                        List::Loading(_) => {
+                            ui.spinner();
+                        }
+                        List::Loaded(Err(error)) => {
+                            ui.colored_label(theme(ui.ctx()).fail, error.to_string());
+                            if button(ui, "重试", ButtonKind::Secondary).clicked() {
+                                retry = Some(provider);
+                            }
+                        }
+                        List::Loaded(Ok(ids)) => {
+                            for id in ids {
+                                let full = format!("{}/{id}", provider.model_prefix());
+                                if ui.selectable_value(model, full, id).clicked() {
+                                    ui.memory_mut(|mem| mem.close_popup());
+                                }
+                            }
+                        }
+                    }
                 }
             });
-        let Some(provider) = selected else {
-            ui.weak(model.as_str());
-            return;
-        };
-        if selected != original {
-            *model = format!("{}/", provider.model_prefix());
-        }
-        let (prefix, current) = model.split_once('/').unwrap();
-        // Never replace an existing workflow's ID, even when the catalog changes.
-        let mut name = current.to_owned();
-        let mut caption = "选择模型";
-        if name.is_empty() {
-            match self.get(ui.ctx(), provider) {
-                List::Loading(_) => caption = "正在加载模型…",
-                List::Loaded(Err(_)) => caption = "加载失败，点击重试",
-                List::Loaded(Ok(ids)) => {
-                    let preferred = match provider {
-                        Provider::Claude => {
-                            DEFAULT_MODEL.split_once('/').map_or(DEFAULT_MODEL, |(_, id)| id)
-                        }
-                        Provider::Gpt => "gpt-6.2-sol",
-                        Provider::Gemini => "gemini-4-neon",
-                    };
-                    if ids.iter().any(|id| id == preferred) {
-                        name = preferred.into();
-                    }
-                }
-            }
-        }
-        let mut retry = false;
-        let label = if name.is_empty() {
-            caption.to_owned()
-        } else {
-            name.clone()
-        };
-        let popup = ui.make_persistent_id(("model", provider.model_prefix()));
-        model_popup(ui, popup, &label, |ui, height| {
-            match self.get(ui.ctx(), provider) {
-                List::Loading(_) => {
-                    ui.spinner();
-                    ui.weak("正在加载模型…");
-                }
-                List::Loaded(Err(error)) => {
-                    ui.colored_label(theme(ui.ctx()).fail, error.to_string());
-                    retry = button(ui, "重试", ButtonKind::Secondary).clicked();
-                }
-                List::Loaded(Ok(ids)) => {
-                    if !name.is_empty() && !ids.contains(&name) {
-                        ui.weak(format!("当前模型 · {name}"));
-                    }
-                    let list_height = height - 36.;
-                    let rows_height = ids.len() as f32
-                        * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y);
-                    ui.horizontal(|ui| {
-                        let hint = if rows_height > list_height {
-                            " · 滚动查看更多"
-                        } else {
-                            ""
-                        };
-                        ui.weak(format!("共 {} 个模型{hint}", ids.len()));
-                        retry = button(ui, "刷新", ButtonKind::Ghost).clicked();
-                    });
-                    choices(ui, ids, &mut name, list_height);
-                }
+            if let Some(provider) = retry {
+                self.0.insert(provider, List::start(ui.ctx(), provider));
             }
         });
-        if retry {
-            self.0.insert(provider, List::start(ui.ctx(), provider));
-        }
-        if name != current {
-            *model = format!("{prefix}/{name}");
-        }
     }
 }
 
@@ -198,38 +130,16 @@ fn provider_of(model: &str) -> Option<Provider> {
 }
 
 /// A saved level the model does not take stays as it is until the user picks
-/// another one. `short` leaves the full name to the hover text.
-fn effort_picker(ui: &mut Ui, executor: &str, model: &str, level: &mut String, short: bool) {
-    if model.ends_with('/') {
-        return;
-    }
-    let levels = effort::levels(executor, model);
-    let full = format!("推理强度 · {}", effort::label(level));
-    let caption = if short {
-        let name = effort::label(level);
-        format!("强度 · {}", name.split('（').next().unwrap_or_default())
-    } else {
-        full.clone()
-    };
-    if levels.contains(&level.as_str()) && levels.len() == 1 {
-        let fixed = if level == "off" {
-            "推理强度 · 此模型不支持调节".to_owned()
-        } else {
-            format!("{full} · 由模型 ID 固定")
-        };
-        if short {
-            ui.weak(caption).on_hover_text(fixed);
-        } else {
-            ui.weak(fixed);
-        }
-        return;
-    }
-    let response = egui::ComboBox::from_id_salt("effort")
+/// another one.
+fn effort_picker(ui: &mut Ui, executor: &str, model: &str, level: &mut String) {
+    let name = effort::label(level);
+    let caption = format!("强度 · {}", name.split('（').next().unwrap_or_default());
+    egui::ComboBox::from_id_salt("effort")
         .width(ui.available_width())
         .icon(caret)
         .selected_text(caption)
         .show_ui(ui, |ui| {
-            for &option in levels {
+            for &option in effort::levels(executor, model) {
                 if ui
                     .selectable_label(level == option, effort::label(option))
                     .clicked()
@@ -237,15 +147,11 @@ fn effort_picker(ui: &mut Ui, executor: &str, model: &str, level: &mut String, s
                     *level = option.to_owned();
                 }
             }
-        })
-        .response;
-    if short {
-        response.on_hover_text(full);
-    }
+        });
 }
 
 fn effort_warning(ui: &mut Ui, executor: &str, model: &str, level: &str) {
-    if !model.ends_with('/') && !effort::levels(executor, model).contains(&level) {
+    if !effort::levels(executor, model).contains(&level) {
         ui.colored_label(
             theme(ui.ctx()).fail,
             format!("此模型不支持强度 {level}，请改选"),
@@ -314,79 +220,62 @@ fn model_popup(ui: &mut Ui, id: egui::Id, label: &str, contents: impl FnOnce(&mu
 
 fn choices(
     ui: &mut Ui,
-    ids: &[String],
-    name: &mut String,
     height: f32,
+    contents: impl FnOnce(&mut Ui),
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
     egui::ScrollArea::vertical()
         .id_salt("model_choices")
         .max_height(height)
-        .show(ui, |ui| {
-            for id in ids {
-                if ui.selectable_value(name, id.clone(), id).clicked() {
-                    ui.memory_mut(|mem| mem.close_popup());
-                }
-            }
-        })
+        .show(ui, contents)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Lists all three providers' models as loaded.
+    fn catalog(lists: &mut ModelLists) {
+        for (provider, ids) in [
+            (Provider::Claude, ["claude-opus-5-5", "claude-sonnet-5-5"]),
+            (Provider::Gpt, ["gpt-6.2-sol", "gpt-6.3-astra"]),
+            (Provider::Gemini, ["gemini-4-neon", "gemini-4-carbon"]),
+        ] {
+            let loaded = List::Loaded(Ok(ids.map(String::from).to_vec()));
+            lists.0.insert(provider, loaded);
+        }
+    }
+
     #[test]
-    fn full_catalog_fits_a_desktop_and_small_windows_indicate_overflow() {
+    fn one_list_holds_every_subscription_and_keeps_a_saved_id() {
         let ctx = egui::Context::default();
         install_fonts(&ctx, CODE_FONTS[0]);
         let mut lists = ModelLists::default();
-        let ids = (0..18)
-            .map(|i| format!("claude-test-{i:02}"))
-            .collect::<Vec<_>>();
-        lists
-            .0
-            .insert(Provider::Claude, List::Loaded(Ok(ids.clone())));
-        let mut model = "anthropic/claude-test-00".to_owned();
+        catalog(&mut lists);
         for palette in THEMES {
             apply_theme(&ctx, palette);
-            for height in [760., 520.] {
-                let mut visible = Vec::new();
-                for _ in 0..6 {
-                    let out = ctx.run(
+            for saved in ["anthropic/claude-opus-5-5", "gpt/previous"] {
+                let mut model = saved.to_owned();
+                let mut labels = Vec::new();
+                for _ in 0..3 {
+                    labels = texts(ctx.run(
                         egui::RawInput {
-                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., height))),
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 760.))),
                             ..Default::default()
                         },
                         |ctx| {
                             egui::CentralPanel::default().show(ctx, |ui| {
                                 ui.set_width(230.);
-                                ui.add_space(height - 208.);
-                                let id = ui.make_persistent_id(("model", "anthropic"));
+                                let id = ui.make_persistent_id("model");
                                 ui.memory_mut(|mem| mem.open_popup(id));
-                                lists.editor(ui, "auto", &mut model, &mut "medium".into());
+                                lists.model_picker(ui, &mut model);
                             });
                         },
-                    );
-                    visible = out
-                        .shapes
-                        .into_iter()
-                        .filter_map(|s| {
-                            if let egui::Shape::Text(t) = s.shape
-                                && s.clip_rect.contains(t.visual_bounding_rect().center())
-                            {
-                                return Some(t.galley.text().to_owned());
-                            }
-                            None
-                        })
-                        .collect();
+                    ));
                 }
-                if height > 600. {
-                    assert!(ids.iter().all(|id| visible.contains(id)), "{visible:?}");
-                } else {
-                    assert!(
-                        visible.iter().any(|s| s.contains("滚动查看更多")),
-                        "{visible:?}"
-                    );
+                assert_eq!(model, saved);
+                for shown in ["Claude", "claude-sonnet-5-5", "GPT", "gpt-6.3-astra", "Gemini"] {
+                    assert!(labels.iter().any(|s| s == shown), "{shown} {labels:?}");
                 }
             }
         }
@@ -401,7 +290,11 @@ mod tests {
         for _ in 0..3 {
             let frame = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let mut list = choices(ui, &ids, &mut name, 110.);
+                    let mut list = choices(ui, 110., |ui| {
+                        for id in &ids {
+                            ui.selectable_value(&mut name, id.clone(), id);
+                        }
+                    });
                     list.state.offset.y = list.content_size.y - list.inner_rect.height();
                     list.state.store(ctx, list.id);
                 });
@@ -454,18 +347,6 @@ mod tests {
                     "超高（xhigh）",
                 ),
                 (
-                    "anthropic/claude-haiku-4-5",
-                    "off",
-                    "此模型不支持调节",
-                    "低（low）",
-                ),
-                (
-                    "google/gemini-4-neon-high",
-                    "high",
-                    "由模型 ID 固定",
-                    "低（low）",
-                ),
-                (
                     "openai-codex/gpt-6.2-sol",
                     "off",
                     "此模型不支持强度 off",
@@ -480,7 +361,7 @@ mod tests {
                             ui.set_width(230.);
                             let id = ui.make_persistent_id(egui::Id::new("effort"));
                             ui.memory_mut(|mem| mem.open_popup(id.with("popup")));
-                            effort_picker(ui, "auto", model, &mut level, false);
+                            effort_picker(ui, "auto", model, &mut level);
                             effort_warning(ui, "auto", model, &level);
                         });
                     }));
@@ -495,6 +376,25 @@ mod tests {
                     "{model} {labels:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_model_that_takes_no_level_shows_no_box_for_it() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, CODE_FONTS[0]);
+        let mut lists = ModelLists::default();
+        for (model, level) in [
+            ("anthropic/claude-haiku-4-5", "off"),
+            ("google/gemini-4-neon-high", "high"),
+        ] {
+            let (mut model, mut level) = (model.to_owned(), level.to_owned());
+            let labels = texts(ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    lists.inline_editor(ui, "auto", &mut model, &mut level);
+                });
+            }));
+            assert!(!labels.iter().any(|s| s.contains("强度")), "{model} {labels:?}");
         }
     }
 
@@ -545,131 +445,62 @@ mod tests {
             app.load_workflow(workflow.clone(), None)?;
             app.choose_node("step1", false)?;
             app.page = panel::Detail::Definition;
-            render(&mut app, "推理强度 · 高（high）");
+            render(&mut app, "强度 · 高");
             app.editors.new_workflow = Some(roles::NewWorkflowDialog {
                 name: String::new(),
                 model: model.into(),
                 effort: "low".into(),
             });
-            render(&mut app, "推理强度 · 低（low）");
+            render(&mut app, "强度 · 低");
             app.editors.new_workflow = None;
             app.open_trial_panel(Some(case.clone()));
-            render(&mut app, "推理强度 · 最高（max）");
+            render(&mut app, "强度 · 最高");
             app.trial.open = false;
         }
         Ok(())
     }
 
     #[test]
-    fn model_dropdown_follows_provider_and_preserves_saved_ids() {
-        let ctx = egui::Context::default();
-        install_fonts(&ctx, CODE_FONTS[0]);
-        let mut lists = ModelLists::default();
-        for (provider, ids) in [
-            (Provider::Claude, ["claude-opus-5-6", "claude-sonnet-5-5"]),
-            (Provider::Gpt, ["gpt-6.2-sol", "gpt-6.3-astra"]),
-            (Provider::Gemini, ["gemini-4-neon", "gemini-4-carbon"]),
-        ] {
-            lists
-                .0
-                .insert(provider, List::Loaded(Ok(ids.map(String::from).to_vec())));
-        }
-        for palette in THEMES {
-            apply_theme(&ctx, palette);
-            for (provider, saved, expected, other) in [
-                (
-                    Provider::Claude,
-                    "anthropic/",
-                    DEFAULT_MODEL,
-                    "claude-sonnet-5-5",
-                ),
-                (
-                    Provider::Gpt,
-                    "openai-codex/",
-                    "openai-codex/gpt-6.2-sol",
-                    "gpt-6.3-astra",
-                ),
-                (
-                    Provider::Gemini,
-                    "google/",
-                    "google/gemini-4-neon",
-                    "gemini-4-carbon",
-                ),
-                (
-                    Provider::Gpt,
-                    "gpt/previous",
-                    "gpt/previous",
-                    "gpt-6.3-astra",
-                ),
-            ] {
-                let mut model = saved.to_owned();
-                let mut labels = Vec::new();
-                for _ in 0..3 {
-                    let out = ctx.run(Default::default(), |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            ui.set_width(230.);
-                            let id = ui.make_persistent_id(("model", provider.model_prefix()));
-                            ui.memory_mut(|mem| mem.open_popup(id));
-                            lists.editor(ui, "auto", &mut model, &mut "medium".into());
-                        });
-                    });
-                    labels = out
-                        .shapes
-                        .into_iter()
-                        .filter_map(|s| match s.shape {
-                            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
-                            _ => None,
-                        })
-                        .collect();
-                }
-                assert_eq!(model, expected);
-                assert!(labels.iter().any(|s| s == other), "{labels:?}");
-                assert_eq!(
-                    labels.iter().any(|s| s == "gpt-6.3-astra"),
-                    provider == Provider::Gpt
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_form_saves_a_picked_model_and_effort_and_takes_them_back() -> Result<()> {
+    fn a_model_and_effort_picked_on_a_node_are_its_own_and_can_be_taken_back() -> Result<()> {
         use super::super::canvas::tests::{at, window};
         use egui::{Key, Modifiers};
 
         let (_repo, dir, _ctx, mut app, mut ui) = window()?;
-        let ids = ["claude-opus-5-5", "claude-sonnet-5-5"].map(String::from);
-        let loaded = List::Loaded(Ok(ids.to_vec()));
-        app.model_lists.0.insert(Provider::Claude, loaded);
+        catalog(&mut app.model_lists);
         let card = at(&app, "plan");
         ui.click(&mut app, card);
         app.layout.max = true;
         ui.size = vec2(1180., 2400.);
         ui.settle(&mut app);
-        let agent = || {
+        let own = || {
             let w = weft::flow::Workflow::load(&dir).unwrap();
             let node = w.node("plan").unwrap();
             let agent = w.agent(node).unwrap();
-            (agent.model.clone(), agent.effort.clone())
+            (node.has_agent(), agent.model.clone(), agent.effort.clone())
         };
-        let before = agent();
-        // The form is to the right of the canvas; the chat box has its own.
-        let pick = |ui: &mut super::super::probe::Probe, app: &mut App, shown: &str| {
-            let right = app.canvas.viewport().right();
-            let spot = ui.find(|text, at| text == shown && at.x > right);
-            ui.click(app, spot);
-        };
+        let before = own();
+        assert!(!before.0);
         pick(&mut ui, &mut app, "claude-opus-5-5");
         pick(&mut ui, &mut app, "claude-sonnet-5-5");
-        assert_eq!(agent().0, "anthropic/claude-sonnet-5-5", "{}", app.status);
-        pick(&mut ui, &mut app, "推理强度 · 中（medium）");
+        assert_eq!(own().1, "anthropic/claude-sonnet-5-5", "{}", app.status);
+        assert!(own().0);
+        pick(&mut ui, &mut app, "强度 · 中");
         pick(&mut ui, &mut app, "高（high）");
-        assert_eq!(agent().1, "high", "{}", app.status);
+        assert_eq!(own().2, "high", "{}", app.status);
         for _ in 0..2 {
             ui.key(&mut app, Key::Z, Modifiers::COMMAND);
         }
-        assert_eq!(agent(), before, "{}", app.status);
+        assert_eq!(own(), before, "{}", app.status);
         Ok(())
+    }
+
+    /// Clicks a text in the node panel, to the right of the canvas; the chat
+    /// box has its own model list.
+    #[track_caller]
+    fn pick(ui: &mut super::super::probe::Probe, app: &mut App, shown: &str) {
+        let right = app.canvas.viewport().right();
+        let spot = ui.find(|text, at| text == shown && at.x > right);
+        ui.click(app, spot);
     }
 
     #[test]
@@ -693,13 +524,7 @@ mod tests {
         set.save(&dir)?;
         app.rescan()?;
         ui.settle(&mut app);
-        for (provider, ids) in [
-            (Provider::Gpt, ["gpt-6.2-sol", "gpt-6.3-astra"]),
-            (Provider::Claude, ["claude-opus-5-5", "claude-sonnet-5-5"]),
-        ] {
-            let loaded = List::Loaded(Ok(ids.map(String::from).to_vec()));
-            app.model_lists.0.insert(provider, loaded);
-        }
+        catalog(&mut app.model_lists);
 
         let card = at(&app, "plan");
         menu(&mut ui, &mut app, card, "复制");
@@ -718,20 +543,13 @@ mod tests {
         app.layout.max = true;
         ui.size = vec2(1180., 2400.);
         ui.settle(&mut app);
-        let pick = |ui: &mut super::super::probe::Probe, app: &mut App, shown: &str| {
-            let right = app.canvas.viewport().right();
-            let spot = ui.find(|text, at| text == shown && at.x > right);
-            ui.click(app, spot);
-        };
         pick(&mut ui, &mut app, "gpt-6.2-sol");
         pick(&mut ui, &mut app, "gpt-6.3-astra");
         let astra = ("openai-codex/gpt-6.3-astra".to_owned(), "fast".to_owned());
         assert_eq!(agent("plan"), astra, "{}", app.status);
 
         // A model Codex does not run goes back to following.
-        pick(&mut ui, &mut app, "GPT");
-        pick(&mut ui, &mut app, "Claude");
-        pick(&mut ui, &mut app, "选择模型");
+        pick(&mut ui, &mut app, "gpt-6.3-astra");
         pick(&mut ui, &mut app, "claude-opus-5-5");
         let (model, tier) = agent("plan");
         assert!(model.starts_with("anthropic/"), "{model} {:?}", ui.labels());

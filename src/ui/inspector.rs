@@ -2,37 +2,35 @@ use super::*;
 use egui::{Sense, Ui};
 
 use super::background::Action;
-use super::panel::Detail;
 use anyhow::Context;
 use weft::{
-    flow::{OnFail, RunStatus, StepStatus, Wait},
+    effort,
+    flow::{
+        CHANGES, COMMENT, CONSTRAINTS, Give, Kind, LOG, Node, NodeEdit, REQUIREMENT, RunStatus,
+        StepStatus, Wait, Workflow,
+    },
 };
 
 impl App {
-    /// The chosen node's process and definition, or the run's progress.
+    /// What the chosen node does and how it went, or the run's progress.
     pub(super) fn node_detail(&mut self, ui: &mut Ui) {
         let chosen = self.canvas.selected.is_some();
         if chosen {
-            self.detail_tabs(ui);
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(9, 0))
+                .inner_margin(egui::Margin::symmetric(9, 4))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.controls(ui);
                 });
             ui.separator();
-            if self.page == Detail::Process {
-                self.approval_bar(ui);
-            }
+            self.approval_bar(ui);
         }
-        let live = self.page == Detail::Process
-            && self
-                .work
-                .active()
-                .is_some_and(|r| r.status == RunStatus::Running);
+        let live = self
+            .work
+            .active()
+            .is_some_and(|r| r.status == RunStatus::Running);
         egui::ScrollArea::vertical()
             .id_salt((
-                self.page,
                 self.work.run_id,
                 self.work.inspect.step,
                 &self.work.dir,
@@ -45,33 +43,15 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(8, 9))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.spacing_mut().text_edit_width = ui.available_width();
-                        ui.spacing_mut().combo_width = ui.available_width();
                         if !chosen {
                             self.overview(ui);
-                        } else if self.page == Detail::Process {
+                        } else if self.work.run_id.is_some() {
                             self.process(ui);
                         } else {
                             self.definition(ui);
                         }
                     });
             });
-    }
-
-    fn detail_tabs(&mut self, ui: &mut Ui) {
-        let (events, outputs) = (self.work.inspect.count, self.work.inspect.outputs.len());
-        ui.horizontal(|ui| {
-            ui.add_space(6.);
-            ui.spacing_mut().item_spacing.x = 4.;
-            for (page, name, count) in [
-                (Detail::Process, "Loop 过程", events),
-                (Detail::Definition, "定义与产出", outputs),
-            ] {
-                if tab_button(ui, self.page == page, name, Some(count)) {
-                    self.page = page;
-                }
-            }
-        });
     }
 
     fn overview(&mut self, ui: &mut Ui) {
@@ -119,28 +99,24 @@ impl App {
             return;
         };
         let mut chat = false;
-        let saved = self.work.run_id.is_some()
-            || self
-                .work
-                .dir
-                .as_ref()
-                .and_then(|dir| self.work.sessions.get(dir))
-                .is_none_or(|s| s.on_disk(&node.id));
+        let status = self
+            .work
+            .steps
+            .iter()
+            .find(|s| Some(s.id) == inspect.step)
+            .map(|s| s.status.as_str());
         // One row, to leave the height below: the button keeps its width and
-        // the names take what is left.
+        // the title takes what is left.
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let caption = format!("{}  就此节点对话", icon::CHAT_CIRCLE);
-                chat = ui
-                    .add_enabled_ui(saved, |ui| button(ui, &caption, ButtonKind::Secondary))
-                    .inner
-                    .on_disabled_hover_text("保存后可用")
-                    .clicked();
+                chat = button(ui, &caption, ButtonKind::Secondary).clicked();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let name = title(theme(ui.ctx()), &node.title, 14.);
-                    ui.add(egui::Label::new(name).truncate());
-                    let kind = format!("{} · {}", kind_name(node.kind), node.id);
-                    ui.add(egui::Label::new(egui::RichText::new(kind).weak()).truncate());
+                    let t = theme(ui.ctx());
+                    ui.add(egui::Label::new(title(t, &node.title, 14.)).truncate());
+                    if let Some(status) = status {
+                        ui.weak(status);
+                    }
                 });
             });
         });
@@ -190,22 +166,12 @@ impl App {
                         );
                     }
                 });
-        } else if let Some(step) = selected {
-            ui.weak(format!(
-                "第 {} 次 · {}  {}",
-                step.attempt,
-                step.status.as_str(),
-                short(&step.activity, 24)
-            ));
         }
         if pinned != inspect.pinned {
             inspect.pinned = pinned;
             self.work.follow = false;
             let result = self.sync_inspector();
             self.report(result);
-            return;
-        }
-        if self.page != Detail::Process {
             return;
         }
         let Some(run) = self.work.runs.iter().find(|r| r.id == id) else {
@@ -286,15 +252,14 @@ impl App {
             .then_some((run.id, step.id))
     }
 
-    /// Passing or sending back, fixed at the foot so neither needs scrolling to.
+    /// Passing or sending back, fixed at the foot with the one box either takes.
     fn approval_bar(&mut self, ui: &mut Ui) {
         let Some((run, step)) = self.waiting_step() else {
             return;
         };
         let idle = self.job.is_none() && !self.work.busy();
-        let note = self.work.notes.get(&step).cloned().unwrap_or_default();
-        let constraints = self.work.constraints.get(&step).cloned().unwrap_or_default();
-        let mut action = None;
+        let text = self.work.notes.entry(step).or_default();
+        let mut pass = None;
         egui::TopBottomPanel::bottom("approval")
             .frame(
                 egui::Frame::new()
@@ -302,238 +267,294 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(8, 6)),
             )
             .show_inside(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let can_reject =
-                        idle && !note.trim().is_empty() && constraints.trim().is_empty();
+                ui.add(
+                    egui::TextEdit::multiline(text)
+                        .id_salt(("approval", step))
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("通过：可补充后续步骤要遵守的要求；打回：写明要改什么"),
+                );
+                ui.horizontal(|ui| {
                     if ui
-                        .add_enabled_ui(idle, |ui| button(ui, "通过并继续", ButtonKind::Primary))
+                        .add_enabled_ui(idle, |ui| button(ui, "通过", ButtonKind::Primary))
                         .inner
                         .clicked()
                     {
-                        action = Some(Action::Decide {
-                            run,
-                            step,
-                            pass: true,
-                            note: note.clone(),
-                            constraints: constraints.clone(),
-                        });
+                        pass = Some(true);
                     }
-                    let reject_btn = ui
+                    let can_reject = idle && !text.trim().is_empty();
+                    if ui
                         .add_enabled_ui(can_reject, |ui| button(ui, "打回", ButtonKind::Secondary))
-                        .inner;
-                    let reject_btn = if !constraints.trim().is_empty() {
-                        reject_btn
-                            .on_disabled_hover_text("打回时请清空「生效约束」，将要求写入意见框")
-                    } else {
-                        reject_btn.on_disabled_hover_text("打回时需填写修改意见")
-                    };
-                    if reject_btn.clicked() {
-                        action = Some(Action::Decide {
-                            run,
-                            step,
-                            pass: false,
-                            note: note.clone(),
-                            constraints: String::new(),
-                        });
+                        .inner
+                        .on_disabled_hover_text("打回时要写明改什么")
+                        .clicked()
+                    {
+                        pass = Some(false);
                     }
                 });
             });
-        if let Some(action) = action {
+        if let Some(pass) = pass {
+            let action = decision(run, step, pass, text);
             let result = self.launch(action);
             self.report(result);
         }
     }
 
-    fn process(&mut self, ui: &mut Ui) {
-        if self.work.active().is_none() {
-            ui.weak("选择运行记录后查看这个节点的 Loop 过程。");
-            return;
-        }
-        let waiting = self.waiting_step().is_some();
-        let info = &mut self.work.inspect;
-        let Some(step) = info.step else {
-            ui.weak("这个节点还没有执行。");
+    /// The chosen node as the workflow defines it.
+    fn definition(&mut self, ui: &mut Ui) {
+        let Some(view) = &self.work.view else { return };
+        let Ok(node) = view.workflow.node(&self.work.inspect.node) else {
             return;
         };
-        if waiting {
-            let note = self.work.notes.entry(step).or_default();
-            let constraints = self.work.constraints.entry(step).or_default();
-            let t = theme(ui.ctx());
-            ui.label(title(t, "审批材料", 13.));
-            for input in &info.inputs {
-                let from = weft::flow::source_label(input, &self.work.steps);
-                let label = format!("{} · {from}", input.name);
-                let hover = format!(
-                    "来源：{from}\n指纹：{}\n路径：{}",
-                    input.fingerprint,
-                    input.path.display()
-                );
-                file_button(ui, &label, &input.path, &hover, &mut self.detail);
-            }
-            ui.label(title(t, "生效约束（仅通过时生效）", 12.));
-            ui.add(
-                egui::TextEdit::multiline(constraints)
-                    .id_salt(("approval_constraints", step))
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("可选：通过时追加的新要求，实现与验收都会收到并核对"),
-            );
-            ui.label(title(t, "备注 / 打回意见", 12.));
-            ui.add(
-                egui::TextEdit::multiline(note)
-                    .id_salt(("approval", step))
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("通过时仅为普通备注（不参与验收判定）；打回时必填修改要求"),
-            );
-            ui.separator();
+        let node = node.clone();
+        if node.kind == Kind::Agent {
+            self.model_row(ui, &node);
+            ui.add_space(8.);
         }
-        for output in &info.outputs {
-            let label = match output.name.as_str() {
-                "changes" => "查看代码 diff",
-                "log" => "查看命令日志",
-                _ => continue,
-            };
-            let hover = format!(
-                "指纹：{}\n路径：{}",
-                output.fingerprint,
-                output.path.display()
-            );
-            file_button(ui, label, &output.path, &hover, &mut self.detail);
-        }
-        if let Some(s) = self.work.steps.iter().find(|s| s.id == step) {
-            if !s.reason.is_empty() {
-                ui.colored_label(theme(ui.ctx()).fail, &s.reason);
-            }
-            if info.count == 0 {
-                ui.weak(format!("{} · {}", s.started, s.status.as_str()));
-            }
-        }
-        info.render(ui, &mut self.detail);
+        let Some(view) = &self.work.view else { return };
+        contents(ui, &view.workflow, &node, view.bodies.get(&node.id));
     }
 
+    /// The model and effort of an AI node: a choice made here is the node's own.
+    fn model_row(&mut self, ui: &mut Ui, node: &Node) {
+        let editable = self.editable();
+        let Some(view) = &self.work.view else { return };
+        let Ok(agent) = view.workflow.agent(node) else {
+            return;
+        };
+        if !editable {
+            ui.weak(format!(
+                "{} · 强度 {}",
+                agent.model,
+                effort::label(&agent.effort)
+            ));
+            return;
+        }
+        let (mut model, mut level) = (agent.model.clone(), agent.effort.clone());
+        let before = (model.clone(), level.clone());
+        // The client the choice would be saved with.
+        let executor = agent.executor_for(&model).to_owned();
+        self.model_lists
+            .inline_editor(ui, &executor, &mut model, &mut level);
+        if (&model, &level) != (&before.0, &before.1) {
+            let edit = NodeEdit {
+                model: (model != before.0).then_some(model),
+                effort: (level != before.1).then_some(level),
+                ..Default::default()
+            };
+            let id = node.id.clone();
+            self.change(&format!("已改 {} 的模型", node.title), |w| {
+                w.edit_node_full(&id, edit)
+            });
+        }
+    }
+
+    /// The chosen node in the run on show: what it handed over and was given,
+    /// then how it went.
+    fn process(&mut self, ui: &mut Ui) {
+        let Some(view) = &self.work.view else { return };
+        let Ok(node) = view.workflow.node(&self.work.inspect.node) else {
+            return;
+        };
+        let t = theme(ui.ctx());
+        let info = &self.work.inspect;
+        match self.work.steps.iter().find(|s| Some(s.id) == info.step) {
+            None => {
+                ui.weak("这个节点还没有执行。");
+            }
+            Some(step) => {
+                if !step.reason.is_empty() {
+                    ui.colored_label(t.fail, &step.reason);
+                }
+                // Passing without a word leaves empty files behind.
+                let outputs: Vec<_> = info
+                    .outputs
+                    .iter()
+                    .filter(|o| std::fs::metadata(&o.path).map_or(true, |m| m.len() > 0))
+                    .collect();
+                if !outputs.is_empty() {
+                    ui.label(title(t, "产出", 12.));
+                    for output in outputs {
+                        let label = material(&view.workflow, &node.id, &output.name);
+                        let hover = format!(
+                            "{}\n指纹：{}\n路径：{}",
+                            output.name,
+                            output.fingerprint,
+                            output.path.display()
+                        );
+                        file_button(ui, &label, &output.path, &hover, &mut self.detail);
+                    }
+                }
+                if !info.inputs.is_empty() {
+                    ui.add_space(6.);
+                    ui.label(title(t, "收到的材料", 12.));
+                    for input in &info.inputs {
+                        let what = match input.name.split_once('.') {
+                            Some((from, output)) => material(&view.workflow, from, output),
+                            None => input.name.clone(),
+                        };
+                        let from = weft::flow::source_label(input, &self.work.steps);
+                        let suffix = if input.feedback { " · 打回" } else { "" };
+                        let hover = format!(
+                            "{}\n来源：{from}{suffix}\n指纹：{}\n路径：{}",
+                            input.name,
+                            input.fingerprint,
+                            input.path.display()
+                        );
+                        let label = format!("{what}{suffix}");
+                        file_button(ui, &label, &input.path, &hover, &mut self.detail);
+                    }
+                }
+                ui.add_space(6.);
+                ui.label(title(t, "执行过程", 12.));
+                info.render(ui, &mut self.detail);
+            }
+        }
+        ui.add_space(6.);
+        egui::CollapsingHeader::new(title(t, "正文", 12.))
+            .id_salt("node_body")
+            .show_unindented(ui, |ui| {
+                contents(ui, &view.workflow, node, view.bodies.get(&node.id));
+            });
+    }
+
+    /// What a line between two nodes carries, and taking it away.
     pub(super) fn edge_editor(&mut self, ui: &mut Ui, edge: canvas::SelectedEdge) {
         let t = theme(ui.ctx());
+        let editable = self.editable();
         let Some(view) = &self.work.view else {
             self.canvas.selected_edge = None;
             return;
         };
-        let Some(path) = self.work.dir.clone() else {
-            return;
-        };
-        let frozen = self.work.run_id.is_some();
-        let kind_label = if edge.back {
-            "失败回边（虚线 · on_fail）"
+        let workflow = &view.workflow;
+        let (from, to) = (named(workflow, &edge.from), named(workflow, &edge.to));
+        let carried: Vec<String> = if edge.back {
+            workflow
+                .node(&edge.from)
+                .ok()
+                .and_then(|n| n.on_fail.as_ref())
+                .into_iter()
+                .flat_map(|back| &back.send)
+                .filter_map(|name| name.split_once('.'))
+                .map(|(node, output)| material(workflow, node, output))
+                .collect()
         } else {
-            "数据流连线（实线 · reads）"
+            view.edges
+                .iter()
+                .find(|e| e.from == edge.from && e.to == edge.to && !e.back)
+                .into_iter()
+                .flat_map(|e| &e.items)
+                .map(|output| material(workflow, &edge.from, output))
+                .collect()
+        };
+        let (heading, what) = if edge.back {
+            (format!("{from}没通过时，打回给{to}"), "带回没通过的原因")
+        } else {
+            (format!("{from}交给{to}"), "传过去")
         };
         let mut close = false;
-        let mut delete_edge = false;
-        let mut edit_source = false;
-        let mut toggle_item: Option<(String, bool)> = None;
-        let mut update_return: Option<OnFail> = None;
-
+        let mut delete = false;
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(9, 6))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(title(t, heading, 14.)).wrap());
+                ui.add_space(6.);
+                match (edge.back, carried.is_empty()) {
+                    (true, false) => ui.weak(format!("{what}，以及：")),
+                    _ => ui.weak(what),
+                };
+                for item in &carried {
+                    ui.label(format!("• {item}"));
+                }
+                ui.add_space(10.);
                 ui.horizontal(|ui| {
-                    ui.label(title(t, format!("连线 · {} → {}", edge.from, edge.to), 14.));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if button(ui, "关闭", ButtonKind::Ghost).clicked() {
-                            close = true;
-                        }
-                    });
+                    if editable {
+                        delete = button(ui, "删除连线", ButtonKind::Secondary).clicked();
+                    }
+                    close = button(ui, "关闭", ButtonKind::Ghost).clicked();
                 });
-                ui.weak(kind_label);
             });
-        ui.separator();
-
-        let from_outputs = view.workflow.node_outputs(&edge.from).unwrap_or_default();
-        let current_edge_items: Vec<String> = view
-            .edges
-            .iter()
-            .find(|e| e.from == edge.from && e.to == edge.to && e.back == edge.back)
-            .map(|e| e.items.clone())
-            .unwrap_or_default();
-        let current_back = view
-            .workflow
-            .node(&edge.from)
-            .ok()
-            .and_then(|n| n.on_fail.clone());
-
-        egui::ScrollArea::vertical()
-            .id_salt(("edge_editor", &edge.from, &edge.to, edge.back))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(8, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if frozen {
-                            ui.weak("运行快照 · 只读");
-                            if button(ui, "编辑源工作流", ButtonKind::Secondary).clicked() {
-                                edit_source = true;
-                            }
-                            ui.add_space(6.);
-                            ui.label(title(t, "传递材料", 12.));
-                            for item in &current_edge_items {
-                                ui.label(format!("• {item}"));
-                            }
-                            return;
-                        }
-                        if !edge.back {
-                            ui.label(title(t, "勾选要传递的上游产出（实时生效）", 12.));
-                            for out in &from_outputs {
-                                let mut checked = current_edge_items.iter().any(|i| i == out);
-                                if ui.checkbox(&mut checked, format!("{}.{out}", edge.from)).changed()
-                                {
-                                    toggle_item = Some((out.clone(), checked));
-                                }
-                            }
-                            ui.add_space(10.);
-                            if button(ui, "删除此连线", ButtonKind::Secondary).clicked() {
-                                delete_edge = true;
-                            }
-                        } else if let Some(mut back) = current_back.clone() {
-                            let outputs: Vec<String> = from_outputs
-                                .iter()
-                                .map(|out| format!("{}.{out}", edge.from))
-                                .collect();
-                            if form::return_fields(ui, &outputs, &mut back) {
-                                update_return = Some(back);
-                            }
-                            ui.add_space(10.);
-                            if button(ui, "删除此失败回边", ButtonKind::Secondary).clicked() {
-                                delete_edge = true;
-                            }
-                        }
-                    });
-            });
-
         if close {
             self.canvas.selected_edge = None;
-            return;
-        }
-        if edit_source {
-            let r = self.load_workflow(path, None);
-            self.report(r);
-            return;
-        }
-        if delete_edge {
+        } else if delete {
             self.delete_edge(&edge);
-        } else if let Some((out, add)) = toggle_item {
-            let name = format!("{}.{out}", edge.from);
-            self.change(&format!("已改 {} → {} 的传递内容", edge.from, edge.to), |w| {
-                if add {
-                    w.connect(&name, &edge.to, None)
-                } else {
-                    w.disconnect(&edge.from, &edge.to, Some(&out))
-                }
-            });
-        } else if let Some(back) = update_return {
-            self.change(&format!("已改 {} 的失败回边", edge.from), |w| {
-                w.set_on_fail(&edge.from, Some(back))
-            });
+        }
+    }
+}
+
+/// A verdict on a waiting step: passing, the text is what the later steps must
+/// keep to; sending back, it is what to change.
+fn decision(run: i64, step: i64, pass: bool, text: &str) -> Action {
+    let text = text.trim().to_owned();
+    let (note, constraints) = match pass {
+        true => (String::new(), text),
+        false => (text, String::new()),
+    };
+    Action::Decide {
+        run,
+        step,
+        pass,
+        note,
+        constraints,
+    }
+}
+
+/// A node's title as a name in a sentence.
+fn named(workflow: &Workflow, id: &str) -> String {
+    format!("「{}」", workflow.node(id).map_or(id, |n| &n.title))
+}
+
+/// What the output `output` of `node` is, in words.
+fn material(workflow: &Workflow, node: &str, output: &str) -> String {
+    if format!("{node}.{output}") == REQUIREMENT {
+        return "本次需求".into();
+    }
+    let about = workflow
+        .node(node)
+        .ok()
+        .and_then(|n| n.gives.get(output))
+        .map(|give| match give {
+            Give::Text(about) | Give::Choice { about, .. } => about.as_str(),
+        })
+        .filter(|about| !about.is_empty());
+    match (about, output) {
+        (Some(about), _) => about.to_owned(),
+        (None, CHANGES) => "代码改动".into(),
+        (None, LOG) => "命令日志".into(),
+        (None, CONSTRAINTS) => "确认时补充的要求".into(),
+        (None, COMMENT) => "打回意见".into(),
+        (None, name) => name.to_owned(),
+    }
+}
+
+/// What a node is there to do, read only: the commands it runs, or its body and,
+/// for a person, what there is to look at.
+fn contents(ui: &mut Ui, workflow: &Workflow, node: &Node, body: Option<&String>) {
+    let t = theme(ui.ctx());
+    if node.kind == Kind::Command {
+        ui.label(title(t, "会运行的命令", 12.));
+        for name in &node.run {
+            let argv = workflow.commands.get(name).map_or_else(String::new, |a| a.join(" "));
+            code_block(ui, name, &argv);
+        }
+        return;
+    }
+    if node.kind == Kind::Human {
+        ui.label(title(t, "要你确认", 12.));
+    }
+    let body = body.map_or("", |b| b.trim_end());
+    ui.add(egui::Label::new(body).wrap().selectable(true));
+    if node.kind == Kind::Human && !node.reads.is_empty() {
+        ui.add_space(6.);
+        ui.label(title(t, "要看的材料", 12.));
+        for name in &node.reads {
+            let (from, output) = name.split_once('.').unwrap_or(("", name));
+            let what = material(workflow, from, output);
+            match workflow.node(from) {
+                Ok(_) => ui.label(format!("• {what}（来自{}）", named(workflow, from))),
+                Err(_) => ui.label(format!("• {what}")),
+            };
         }
     }
 }
@@ -571,5 +592,155 @@ pub(super) fn file_button(
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_else(|e| format!("{e:#}"));
         *detail = Some((label.to_owned(), text));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::canvas::tests::at;
+    use super::super::probe::Probe;
+    use super::*;
+    use std::fs;
+    use weft::{flow::Flow, sys};
+
+    /// A repository whose workflow has one node of each kind, stopped at the
+    /// person's, and a window following that run.
+    fn waiting() -> Result<(tempfile::TempDir, PathBuf, Flow, App, Probe)> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        let dir = repo.join("workflows/a");
+        fs::create_dir_all(dir.join("nodes"))?;
+        fs::write(
+            dir.join("workflow.json"),
+            r#"{"name":"本地检查","format":1,
+            "agent":{"model":"anthropic/claude-opus-5-5","effort":"medium"},
+            "commands":{"version":["git","--version"]},"nodes":[
+            {"id":"check","kind":"command","title":"检查版本","run":["version"]},
+            {"id":"approve","kind":"human","title":"核对版本","reads":["check.log"],
+             "on_fail":{"goto":"check","max":2}},
+            {"id":"make","kind":"agent","title":"整理结论","reads":["approve.constraints"],
+             "gives":{"summary":"结论摘要"}}
+        ]}"#,
+        )?;
+        fs::write(dir.join("nodes/check.md"), "检查版本")?;
+        fs::write(dir.join("nodes/approve.md"), "版本号对不对")?;
+        fs::write(dir.join("nodes/make.md"), "把结论写成一段话")?;
+        sys::git(&repo, &["init"])?;
+        sys::git(&repo, &["add", "-A"])?;
+        let commit = [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init",
+        ];
+        sys::git(&repo, &commit)?;
+        let home = temp.path().join("home");
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some(repo.clone()));
+        app.db = Some(Flow::open_in(home.clone())?);
+        app.work.starting = Some(0);
+        let engine = Flow::open_in(home)?;
+        engine.start_text(&dir, &repo, "测试", &|_| {})?;
+        let mut ui = Probe::new(&ctx);
+        app.layout.max = true;
+        ui.size = vec2(1180., 1400.);
+        ui.settle(&mut app);
+        app.canvas.fit();
+        ui.settle(&mut app);
+        assert_eq!(app.canvas.selected_id(), Some("approve"), "{:?}", app.last_error);
+        Ok((temp, dir, engine, app, ui))
+    }
+
+    fn handed_over(engine: &Flow, step: i64, name: &str) -> Result<String> {
+        let outputs = engine.outputs(step)?;
+        let output = outputs.iter().find(|o| o.name == name).context("没有产出")?;
+        Ok(fs::read_to_string(&output.path)?)
+    }
+
+    /// Types into the one box and returns what either button would send.
+    fn verdict(app: &mut App, ui: &mut Probe, pass: bool, text: &str) -> (String, String) {
+        let hint = ui.find(|shown, _| shown.starts_with("通过：可补充"));
+        ui.click(app, hint);
+        ui.type_text(app, text);
+        let step = app.work.inspect.step.unwrap();
+        match decision(1, step, pass, &app.work.notes[&step]) {
+            Action::Decide {
+                note, constraints, ..
+            } => (note, constraints),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn what_is_typed_on_passing_is_kept_to_by_the_later_steps() -> Result<()> {
+        let (_temp, _dir, engine, mut app, mut ui) = waiting()?;
+        assert!(ui.shows("通过") && ui.shows("打回"), "{:?}", ui.labels());
+        let (note, constraints) = verdict(&mut app, &mut ui, true, " 只改文档 ");
+        assert_eq!((note.as_str(), constraints.as_str()), ("", "只改文档"));
+        let step = app.work.inspect.step.unwrap();
+        // The agent step after it cannot run here; the verdict is recorded first.
+        let _ = engine.decide_step(1, Some(step), true, &note, &constraints, &|_| {});
+        assert_eq!(handed_over(&engine, step, CONSTRAINTS)?, "只改文档");
+        assert_eq!(handed_over(&engine, step, COMMENT)?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_typed_on_sending_back_is_the_comment() -> Result<()> {
+        let (_temp, _dir, engine, mut app, mut ui) = waiting()?;
+        let (note, constraints) = verdict(&mut app, &mut ui, false, "版本太旧");
+        assert_eq!((note.as_str(), constraints.as_str()), ("版本太旧", ""));
+        let step = app.work.inspect.step.unwrap();
+        engine.decide_step(1, Some(step), false, &note, &constraints, &|_| {})?;
+        assert_eq!(handed_over(&engine, step, COMMENT)?, "版本太旧");
+        let outputs = engine.outputs(step)?;
+        assert!(!outputs.iter().any(|o| o.name == CONSTRAINTS));
+        Ok(())
+    }
+
+    #[test]
+    fn a_node_reads_as_what_it_does_and_how_it_went() -> Result<()> {
+        let (_temp, dir, _engine, mut app, mut ui) = waiting()?;
+        for shown in ["核对版本", "收到的材料", "命令日志", "正文"] {
+            assert!(ui.shows(shown), "{shown} {:?}", ui.labels());
+        }
+        app.choose_node("check", false)?;
+        ui.settle(&mut app);
+        for shown in ["产出", "命令日志", "执行过程"] {
+            assert!(ui.shows(shown), "{shown} {:?}", ui.labels());
+        }
+        app.load_workflow(dir, None)?;
+        app.layout.max = false;
+        ui.size = vec2(1600., 1000.);
+        ui.settle(&mut app);
+        for (id, shown) in [
+            ("check", "git --version"),
+            ("approve", "版本号对不对"),
+            ("make", "把结论写成一段话"),
+        ] {
+            app.canvas.selected = None;
+            ui.settle(&mut app);
+            app.canvas.fit();
+            ui.settle(&mut app);
+            let card = at(&app, id);
+            ui.click(&mut app, card);
+            assert!(ui.shows(shown), "{shown} {:?}", ui.labels());
+            for gone in ["Loop 过程", "定义与产出", "删除此节点", "预览发送上下文"] {
+                assert!(!ui.shows(gone), "{gone}");
+            }
+        }
+        // A line says who hands what to whom.
+        app.select_edge("check", "approve", false);
+        ui.settle(&mut app);
+        for shown in ["「检查版本」交给「核对版本」", "• 命令日志", "删除连线"] {
+            assert!(ui.shows(shown), "{shown} {:?}", ui.labels());
+        }
+        Ok(())
     }
 }

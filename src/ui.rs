@@ -6,7 +6,6 @@ mod chrome;
 mod composer;
 mod design;
 mod edit;
-mod form;
 mod inspector;
 mod models;
 mod panel;
@@ -314,6 +313,8 @@ impl eframe::App for App {
 
         if !ctx.wants_keyboard_input() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                // Escape in the title box gives up what was typed there.
+                && self.work.typing.take().is_none()
                 && !self.canvas.cancel_drag()
             {
                 self.canvas.selected = None;
@@ -367,11 +368,11 @@ impl eframe::App for App {
             self.saved_layout = self.layout.clone();
             self.report(saved);
         }
-        // After everything that could have taken the keyboard from a field.
-        let left = self.work.typing.as_ref().is_some_and(|t| {
-            !ctx.memory(|m| m.has_focus(t.widget)) || ctx.input(|i| i.viewport().close_requested())
-        });
-        if left {
+        // A title box that was not drawn has nothing left to take.
+        if ctx.input(|i| i.viewport().close_requested())
+            || !self.layout.open
+            || self.layout.tab != panel::PanelTab::Workflow
+        {
             self.settle_typing();
         }
         self.complete_view_command(view_command);
