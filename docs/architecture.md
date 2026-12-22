@@ -38,7 +38,7 @@ flowchart LR
 
 [执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 每次新起无会话的官方 CLI，权限按节点声明收紧：
 
-- 命令只经 Weft 自己的 MCP 服务器 [node-tools](../src/runtime/tools.rs)（`weft-cli node-tools CONFIG`）按名称运行，argv 由引擎展开、不可改，输出写入步骤的 `commands/`，未声明的名字被拒。Claude 用 `--restricted`，内置工具只有 Read/Glob/Grep（写入节点加 Edit/Write），没有 Bash；Codex 关闭 shell、连接器、插件和网页工具，读文件也走 node-tools。
+- 命令只经 Weft 自己的 MCP 服务器 [node-tools](../src/runtime/tools.rs)（`weft-cli node-tools CONFIG`）按名称运行，argv 由引擎展开、不可改，输出写入步骤的 `commands/`，未声明的名字被拒。Claude 用 `--restricted`，内置工具只有 Read/Glob/Grep（写入节点加 Edit/Write），没有 Bash；Codex 关闭 shell、连接器、插件和网页工具，读文件也走 node-tools；子代理会绕开 node-tools，所以除关闭相关特性外，还传入去掉 `multi_agent_version` 的模型目录。
 - 只读节点用只读工具或 `read-only` 沙箱；写入节点只能写产品副本（Codex 的 `workspace-write` 排除系统临时目录）。引擎另在快照比对后还原只读节点对产品副本的改动。
 - 输入材料复制到步骤的 `materials/`，提示词指向副本；Claude 只额外加入这个目录和命令日志目录，不加入运行目录，读不到工作流快照和其他步骤的文件。
 - 其他节点和共享角色的正文（`workflows/*/nodes/**`、`roles/**/*.md`，`files` 列出的除外）留在磁盘上供声明命令使用，Agent 的工具读不到：Claude 用逐文件的 deny 规则，Codex 由 node-tools 拦截，且这些文件一旦被改动、删除或移走，node-tools 拒绝之后的所有读取。步骤结束时引擎还原这些文件；被动过时，这一步对产品副本的改动全部还原，步骤判为越权不通过。拒绝记在 `denied`。

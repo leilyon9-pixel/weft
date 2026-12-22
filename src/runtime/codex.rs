@@ -8,7 +8,7 @@ use super::{
     },
 };
 use crate::{
-    runner::{Pipe, probe_combined, subscription_env},
+    runner::{Pipe, probe, probe_combined, subscription_env},
     sys::{cli_exe, command, data_dir},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -193,7 +193,9 @@ impl RuntimeAdapter for Codex {
 }
 
 /// Built-in Codex tools a node never gets (checked against `codex features list`).
-const DISABLED_FEATURES: [&str; 8] = [
+/// Sub-agents would run outside node-tools, so every way to spawn or talk to
+/// one is off too.
+const DISABLED_FEATURES: [&str; 14] = [
     "shell_tool",
     "apps",
     "plugins",
@@ -202,7 +204,35 @@ const DISABLED_FEATURES: [&str; 8] = [
     "tool_suggest",
     "browser_use",
     "computer_use",
+    "multi_agent",
+    "multi_agent_v2",
+    "multi_agent_v2_dynamic_tools",
+    "runtime_agent_instances",
+    "agent_message_board",
+    "agent_message_board_mcp",
 ];
+
+/// Codex gives some models sub-agent tools through the catalog's
+/// `multi_agent_version`, whatever the feature flags say. Sub-agents would work
+/// outside node-tools, so the node gets the catalog without that field.
+fn model_catalog(req: &Request<'_>) -> Result<PathBuf> {
+    let mut cmd = codex_cmd(req.env)?;
+    cmd.current_dir(std::env::temp_dir()).args(["debug", "models"]);
+    let (status, out) = probe(&mut cmd)?;
+    ensure!(status.success(), "无法读取 Codex 模型目录，没有启动节点以免它拿到子代理工具");
+    let mut catalog: Value = serde_json::from_str(&out).context("Codex 模型目录不是 JSON")?;
+    for model in catalog["models"]
+        .as_array_mut()
+        .context("Codex 模型目录缺少 models")?
+    {
+        if let Some(model) = model.as_object_mut() {
+            model.remove("multi_agent_version");
+        }
+    }
+    let file = req.dir.join("codex-models.json");
+    fs::write(&file, serde_json::to_vec(&catalog)?)?;
+    Ok(file)
+}
 
 fn map_effort(effort: &str) -> &'static str {
     match effort {
@@ -229,6 +259,8 @@ pub(crate) fn run(
     cmd.args([
         "exec",
         "--ephemeral",
+        // Trial copies are plain directories, not Git repositories.
+        "--skip-git-repo-check",
         "--ignore-user-config",
         "--ignore-rules",
         "-c",
@@ -244,6 +276,10 @@ pub(crate) fn run(
     for feature in DISABLED_FEATURES {
         cmd.args(["--disable", feature]);
     }
+    cmd.arg("-c").arg(format!(
+        "model_catalog_json={}",
+        json!(model_catalog(req)?)
+    ));
     if req.writes {
         // The system temp directories are writable by default; keep writes in
         // the product copy.

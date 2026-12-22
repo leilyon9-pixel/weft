@@ -2158,6 +2158,7 @@ fn official_cli_claude_codex_and_agy_run_stateless_and_deliver_via_schema() -> R
             console.log("Logged in using ChatGPT");
             process.exit(0);
         }
+        if (args[0] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
         assert.equal(args[0], "exec");
         assert(args.includes("--ephemeral"));
         assert(args.includes("--ignore-user-config"));
@@ -2295,6 +2296,7 @@ fn official_cli_handles_overage_rate_limit_readonly_violation_bad_schema_and_sto
             console.log("Logged in using ChatGPT");
             process.exit(0);
         }
+        if (args[0] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
         writeFileSync("greeting.txt", "TAMPERED!\n");
         writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({report:"done"}));
         console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:10,output_tokens:5}}));
@@ -2426,7 +2428,10 @@ fn official_cli_trial_blocks_workflow_controls_and_chat_proposes_via_schema() ->
             console.log("Logged in using ChatGPT");
             process.exit(0);
         }
+        if (args[0] === "debug") { console.log(JSON.stringify({models: []})); process.exit(0); }
         const outFile = args[args.indexOf("-o") + 1];
+        // Trial copies are not Git repositories; real Codex refuses them without this.
+        assert(args.includes("--skip-git-repo-check"));
         // The control file stays on disk; only the agent's tools are blocked.
         assert(existsSync("workflows/other/nodes/secret.md"));
         const tools = await weftTools(args);
@@ -2627,10 +2632,20 @@ fn official_cli_runs_only_declared_commands_and_cannot_read_other_bodies() -> Re
         import { weftTools } from "./mcp-client.mjs";
         const args = process.argv.slice(2);
         if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
+        if (args[0] === "debug") {
+            console.log(JSON.stringify({models: [{slug: "m", multi_agent_version: "v2", tool_mode: "code_mode_only"}]}));
+            process.exit(0);
+        }
         const disabled = args.flatMap((arg, i) => args[i - 1] === "--disable" ? [arg] : []);
-        for (const feature of ["shell_tool", "apps", "plugins", "browser_use", "computer_use"]) {
+        for (const feature of ["shell_tool", "apps", "plugins", "browser_use", "computer_use", "multi_agent",
+                "multi_agent_v2", "multi_agent_v2_dynamic_tools", "runtime_agent_instances",
+                "agent_message_board", "agent_message_board_mcp"]) {
             assert(disabled.includes(feature), feature);
         }
+        // The catalog, not the feature flags, decides whether sub-agent tools exist.
+        const catalog = JSON.parse(args.find((arg) => arg.startsWith("model_catalog_json=")).slice(19));
+        const models = JSON.parse(readFileSync(catalog, "utf8")).models;
+        assert.deepEqual(models, [{slug: "m", tool_mode: "code_mode_only"}]);
         assert(args.includes('web_search="disabled"'));
         assert.equal(args[args.indexOf("-s") + 1], "workspace-write");
         assert(args.includes("sandbox_workspace_write.exclude_tmpdir_env_var=true"));
@@ -2727,6 +2742,10 @@ fn codex_tampering_with_bodies_is_unreadable_reverted_and_fails_the_step() -> Re
         import { weftTools } from "./mcp-client.mjs";
         const args = process.argv.slice(2);
         if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
+        if (args[0] === "debug") {
+            console.log(JSON.stringify({models: [{slug: "m", multi_agent_version: "v2", tool_mode: "code_mode_only"}]}));
+            process.exit(0);
+        }
         const tools = await weftTools(args);
         const blocked = async (path) => {
             const read = await tools.call("read_file", {path});

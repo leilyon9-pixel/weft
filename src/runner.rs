@@ -98,7 +98,8 @@ pub(crate) fn probe_combined(cmd: &mut Command) -> Result<(ExitStatus, String, S
             .stdout(Stdio::piped())
             .spawn()?,
     );
-    let mut stdout = tree.0.stdout.take().unwrap().take(64 * 1024);
+    // Room for Codex's model catalog, which is close to 1 MiB.
+    let mut stdout = tree.0.stdout.take().unwrap().take(4 * 1024 * 1024);
     let mut stderr = tree.0.stderr.take().unwrap().take(64 * 1024);
     let read_out = thread::spawn(move || {
         let mut text = String::new();
