@@ -39,7 +39,10 @@ use code::{Code, fingerprint};
 use definition::{CHANGES, COMMENT, CONSTRAINTS, LOG, REQUIREMENT, fill, split_ref};
 use store::{Finish, NewStep, Store};
 
-pub use definition::{Edge, Kind, Node, Workflow, WorkflowEntry, WorkflowView, discover};
+pub use definition::{
+    Agent, Edge, Give, Kind, Node, NodeEdit, OnFail, Workflow, WorkflowEntry, WorkflowView,
+    discover,
+};
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
 pub use role::{Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node};
 pub use store::{

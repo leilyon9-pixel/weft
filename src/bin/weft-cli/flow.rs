@@ -128,6 +128,8 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             };
             Ok(Output::new(json!({"roles": entries}), text))
         }
+        Some("role") => run_role(rest, project),
+        Some("node") => run_node(rest, project),
         Some("extract-role") => {
             let usage = "flow extract-role WORKFLOW NODE --as ROLE_ID [--version VER]";
             let (positional, [role_id, version]) =
@@ -704,4 +706,335 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
         text.push_str("还没有运行");
     }
     Ok(Output::new(json!({"id": node.id, "steps": shown}), text))
+}
+
+fn parse_kv_list(raw: Option<&std::ffi::OsStr>) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut map = std::collections::BTreeMap::new();
+    let Some(raw) = raw else { return Ok(map) };
+    let text = utf8(raw)?;
+    for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (k, v) = part
+            .split_once('=')
+            .with_context(|| format!("需要写成 键=值 的格式：{part}"))?;
+        map.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    Ok(map)
+}
+
+fn run_role(args: &[OsString], project: &Path) -> Result<Output> {
+    let Some((sub, rest)) = args.split_first() else {
+        bail!("用法  flow role show|create|save|publish ...");
+    };
+    match sub.to_str() {
+        Some("show") => {
+            let [spec] = positionals(rest, "flow role show ID[@VER]")?;
+            let role = flow::Role::load_spec(project, utf8(spec)?)?;
+            let mut out = json!(role);
+            out["body"] = json!(role.body);
+            let text = format!(
+                "{}@{} · {}\n\n{}",
+                role.id,
+                role.version,
+                role.title,
+                role.body.trim_end()
+            );
+            Ok(Output::new(out, text))
+        }
+        Some("create") => {
+            let usage = "flow role create ID --title TITLE --body FILE [--summary TEXT] [--maintainer TEXT] [--writes]";
+            let mut flags = Vec::new();
+            let mut writes = false;
+            for arg in rest {
+                if arg == "--writes" {
+                    writes = true;
+                } else {
+                    flags.push(arg.clone());
+                }
+            }
+            let (positional, [title, body, summary, maintainer]) =
+                parse_command_args(&flags, ["--title", "--body", "--summary", "--maintainer"])?;
+            let [id] = exact(positional, usage)?;
+            let id = utf8(id)?;
+            let title = utf8(title.context("缺少 --title")?)?;
+            let body_path = utf8(body.context("缺少 --body")?)?;
+            let body_text = if body_path == "-" {
+                std::io::read_to_string(std::io::stdin().lock())?
+            } else {
+                fs::read_to_string(body_path)?
+            };
+            let mut role = flow::Role::template(id, title, &body_text);
+            if let Some(s) = summary {
+                role.summary = utf8(s)?.to_owned();
+            }
+            if let Some(m) = maintainer {
+                role.maintainer = utf8(m)?.to_owned();
+            }
+            role.writes = writes;
+            let dir = flow::Role::create(project, role.clone())?;
+            let mut out = json!({"role": role, "dir": dir});
+            out["role"]["body"] = json!(role.body);
+            Ok(Output::new(
+                out,
+                format!("已创建共享角色 {}@{} → {}", role.id, role.version, dir.display()),
+            ))
+        }
+        Some("save") => {
+            let usage = "flow role save ID [--title TITLE] [--body FILE] [--summary TEXT] [--maintainer TEXT]";
+            let (positional, [title, body, summary, maintainer]) =
+                parse_command_args(rest, ["--title", "--body", "--summary", "--maintainer"])?;
+            let [id] = exact(positional, usage)?;
+            let mut role = flow::Role::load_current(project, utf8(id)?)?;
+            if let Some(t) = title {
+                role.title = utf8(t)?.to_owned();
+            }
+            if let Some(b) = body {
+                let p = utf8(b)?;
+                role.body = if p == "-" {
+                    std::io::read_to_string(std::io::stdin().lock())?
+                } else {
+                    fs::read_to_string(p)?
+                };
+            }
+            if let Some(s) = summary {
+                role.summary = utf8(s)?.to_owned();
+            }
+            if let Some(m) = maintainer {
+                role.maintainer = utf8(m)?.to_owned();
+            }
+            let dir = role.save_in_place(project)?;
+            let mut out = json!({"role": role, "dir": dir});
+            out["role"]["body"] = json!(role.body);
+            Ok(Output::new(
+                out,
+                format!("已保存共享角色 {}@{}", role.id, role.version),
+            ))
+        }
+        Some("publish") => {
+            let usage = "flow role publish ID --version VER [--title TITLE] [--body FILE] [--summary TEXT]";
+            let (positional, [version, title, body, summary]) =
+                parse_command_args(rest, ["--version", "--title", "--body", "--summary"])?;
+            let [id] = exact(positional, usage)?;
+            let new_ver = utf8(version.context("缺少 --version")?)?;
+            let mut role = flow::Role::load_current(project, utf8(id)?)?;
+            if let Some(t) = title {
+                role.title = utf8(t)?.to_owned();
+            }
+            if let Some(b) = body {
+                let p = utf8(b)?;
+                role.body = if p == "-" {
+                    std::io::read_to_string(std::io::stdin().lock())?
+                } else {
+                    fs::read_to_string(p)?
+                };
+            }
+            if let Some(s) = summary {
+                role.summary = utf8(s)?.to_owned();
+            }
+            let dir = role.publish_new_version(project, new_ver)?;
+            let mut out = json!({"role": role, "dir": dir});
+            out["role"]["body"] = json!(role.body);
+            Ok(Output::new(
+                out,
+                format!("已发布共享角色 {}@{}（旧版本已归档）", role.id, role.version),
+            ))
+        }
+        _ => bail!("未知 role 子命令，支持 show、create、save、publish"),
+    }
+}
+
+fn run_node(args: &[OsString], project: &Path) -> Result<Output> {
+    let Some((sub, rest)) = args.split_first() else {
+        bail!("用法  flow node add|remove|detach-role|connect|disconnect|on-fail ...");
+    };
+    match sub.to_str() {
+        Some("add") => {
+            let usage = "flow node add WORKFLOW ID [--title TITLE] [--kind agent|command|human] [--body FILE] [--role ID@VER] [--bind SLOT=SRC,...] [--knowledge SLOT=FILE,...] [--reads REF,...] [--model PROVIDER/MODEL] [--writes]";
+            let mut flags = Vec::new();
+            let mut writes = false;
+            for arg in rest {
+                if arg == "--writes" {
+                    writes = true;
+                } else {
+                    flags.push(arg.clone());
+                }
+            }
+            let (positional, [title, kind, body, role_spec, bind, knowledge, reads, model]) =
+                parse_command_args(
+                    &flags,
+                    [
+                        "--title",
+                        "--kind",
+                        "--body",
+                        "--role",
+                        "--bind",
+                        "--knowledge",
+                        "--reads",
+                        "--model",
+                    ],
+                )?;
+            let [wf_path, node_id] = exact(positional, usage)?;
+            let wf_path = Path::new(wf_path);
+            let node_id = utf8(node_id)?;
+            let original = flow::Workflow::load(wf_path)?;
+            let mut updated = original.clone();
+            if let Some(spec) = role_spec {
+                updated.add_role_node(
+                    project,
+                    node_id,
+                    title.map(utf8).transpose()?,
+                    utf8(spec)?,
+                    parse_kv_list(bind)?,
+                    parse_kv_list(knowledge)?,
+                    model.map(utf8).transpose()?,
+                )?;
+            } else {
+                let kind = match kind.map(utf8).transpose()? {
+                    None | Some("agent") => flow::Kind::Agent,
+                    Some("command") => flow::Kind::Command,
+                    Some("human") => flow::Kind::Human,
+                    Some(other) => bail!("未知节点类型 {other}，可选 agent、command、human"),
+                };
+                let body_text = match body {
+                    Some(b) => {
+                        let p = utf8(b)?;
+                        if p == "-" {
+                            std::io::read_to_string(std::io::stdin().lock())?
+                        } else {
+                            fs::read_to_string(p)?
+                        }
+                    }
+                    None => format!("执行节点「{}」任务。\n", title.and_then(|t| t.to_str()).unwrap_or(node_id)),
+                };
+                let reads_vec: Vec<String> = match reads {
+                    Some(r) => utf8(r)?
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    None => vec!["run.requirement".into()],
+                };
+                let mut node = flow::Node::new(
+                    node_id,
+                    title.map(utf8).transpose()?.unwrap_or(node_id),
+                    kind,
+                );
+                node.reads = reads_vec;
+                node.writes = writes;
+                updated.add_node(node, body_text)?;
+                if let Some(m) = model {
+                    updated.edit_node(node_id, None, Some(utf8(m)?))?;
+                }
+            }
+            updated.save_checked(wf_path, Some(&original))?;
+            Ok(Output::new(
+                json!(updated.view()),
+                format!("已添加节点 {node_id}"),
+            ))
+        }
+        Some("remove") => {
+            let [wf_path, node_id] = positionals(rest, "flow node remove WORKFLOW ID")?;
+            let wf_path = Path::new(wf_path);
+            let node_id = utf8(node_id)?;
+            let original = flow::Workflow::load(wf_path)?;
+            let mut updated = original.clone();
+            let affected = updated.remove_node(node_id)?;
+            updated.save_checked(wf_path, Some(&original))?;
+            Ok(Output::new(
+                json!({"view": updated.view(), "affected": affected}),
+                format!("已删除节点 {node_id}"),
+            ))
+        }
+        Some("detach-role") => {
+            let [wf_path, node_id] = positionals(rest, "flow node detach-role WORKFLOW ID")?;
+            let wf_path = Path::new(wf_path);
+            let node_id = utf8(node_id)?;
+            let original = flow::Workflow::load(wf_path)?;
+            let mut updated = original.clone();
+            updated.detach_role(node_id)?;
+            updated.save_checked(wf_path, Some(&original))?;
+            Ok(Output::new(
+                json!(updated.view()),
+                format!("节点 {node_id} 已转为本地独立节点，可自由编辑提示词"),
+            ))
+        }
+        Some("connect") => {
+            let usage = "flow node connect WORKFLOW FROM_OUTPUT TO_NODE [--slot SLOT]";
+            let (positional, [slot]) = parse_command_args(rest, ["--slot"])?;
+            let [wf_path, from_out, to_node] = exact(positional, usage)?;
+            let wf_path = Path::new(wf_path);
+            let from_out = utf8(from_out)?;
+            let to_node = utf8(to_node)?;
+            let original = flow::Workflow::load(wf_path)?;
+            let mut updated = original.clone();
+            updated.connect(from_out, to_node, slot.map(utf8).transpose()?)?;
+            updated.save_checked(wf_path, Some(&original))?;
+            Ok(Output::new(
+                json!(updated.view()),
+                format!("已连线 {from_out} → {to_node}"),
+            ))
+        }
+        Some("disconnect") => {
+            let usage = "flow node disconnect WORKFLOW FROM_NODE TO_NODE [--item OUTPUT]";
+            let (positional, [item]) = parse_command_args(rest, ["--item"])?;
+            let [wf_path, from_node, to_node] = exact(positional, usage)?;
+            let wf_path = Path::new(wf_path);
+            let from_node = utf8(from_node)?;
+            let to_node = utf8(to_node)?;
+            let original = flow::Workflow::load(wf_path)?;
+            let mut updated = original.clone();
+            updated.disconnect(from_node, to_node, item.map(utf8).transpose()?)?;
+            updated.save_checked(wf_path, Some(&original))?;
+            Ok(Output::new(
+                json!(updated.view()),
+                format!("已断开连线 {from_node} → {to_node}"),
+            ))
+        }
+        Some("on-fail") => {
+            let usage = "flow node on-fail WORKFLOW FROM_NODE (--goto TARGET --max N [--send REF,...] | --clear)";
+            let mut flags = Vec::new();
+            let mut clear = false;
+            for arg in rest {
+                if arg == "--clear" {
+                    clear = true;
+                } else {
+                    flags.push(arg.clone());
+                }
+            }
+            let (positional, [goto, max, send]) =
+                parse_command_args(&flags, ["--goto", "--max", "--send"])?;
+            let [wf_path, from_node] = exact(positional, usage)?;
+            let wf_path = Path::new(wf_path);
+            let from_node = utf8(from_node)?;
+            let original = flow::Workflow::load(wf_path)?;
+            let mut updated = original.clone();
+            let back = if clear {
+                None
+            } else {
+                let goto = utf8(goto.context("缺少 --goto")?)?.to_owned();
+                let max: u64 = utf8(max.context("缺少 --max")?)?.parse().context("--max 需要正整数")?;
+                let send = match send {
+                    Some(s) => utf8(s)?
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                Some(flow::OnFail { goto, max, send })
+            };
+            updated.set_on_fail(from_node, back)?;
+            updated.save_checked(wf_path, Some(&original))?;
+            Ok(Output::new(
+                json!(updated.view()),
+                if clear {
+                    format!("已清除节点 {from_node} 的失败回边")
+                } else {
+                    format!("已更新节点 {from_node} 的失败回边")
+                },
+            ))
+        }
+        _ => bail!("未知 node 子命令，支持 add、remove、detach-role、connect、disconnect、on-fail"),
+    }
 }

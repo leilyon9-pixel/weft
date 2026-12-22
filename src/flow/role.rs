@@ -89,6 +89,12 @@ pub fn parse_ref(spec: &str) -> Result<(&str, &str)> {
     Ok((id, version))
 }
 
+fn valid_version(version: &str) -> bool {
+    !version.trim().is_empty()
+        && !version.contains(['/', '\\', ' '])
+        && !version.contains("..")
+}
+
 fn valid_role_id(text: &str) -> bool {
     !text.is_empty()
         && text
@@ -112,6 +118,167 @@ pub fn find_roles_dir(start: &Path) -> Option<PathBuf> {
 }
 
 impl Role {
+    /// Creates a minimal valid starter template for a new shared role.
+    pub fn template(id: &str, title: &str, body: &str) -> Self {
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            "requirement".into(),
+            Slot {
+                about: "本次任务的输入要求".into(),
+                required: true,
+            },
+        );
+        let mut gives = BTreeMap::new();
+        gives.insert("result".into(), Give::Text("本节点产出的主要结果".into()));
+        Self {
+            format: ROLE_FORMAT,
+            id: id.to_owned(),
+            version: "1.0.0".into(),
+            title: title.to_owned(),
+            maintainer: String::new(),
+            summary: String::new(),
+            inputs,
+            knowledge: BTreeMap::new(),
+            gives,
+            pass: BTreeMap::new(),
+            writes: false,
+            commands: Vec::new(),
+            body: body.to_owned(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.format == ROLE_FORMAT,
+            "不支持的角色格式版本 {}",
+            self.format
+        );
+        ensure!(
+            valid_role_id(&self.id),
+            "角色 ID {} 只能用字母、数字、- 和 _",
+            self.id
+        );
+        ensure!(
+            valid_version(&self.version),
+            "角色版本号 {} 无效",
+            self.version
+        );
+        ensure!(!self.title.trim().is_empty(), "角色名称不能为空");
+        ensure!(!self.body.trim().is_empty(), "角色提示词正文不能为空");
+        ensure!(!self.gives.is_empty(), "共享节点至少需要声明一个产出字段");
+        for key in self
+            .inputs
+            .keys()
+            .chain(self.knowledge.keys())
+            .chain(self.gives.keys())
+        {
+            ensure!(
+                valid_role_id(key),
+                "槽位或产出名 {key} 只能用字母、数字、- 和 _"
+            );
+        }
+        for (name, give) in &self.gives {
+            if let Give::Choice { choices, .. } = give {
+                ensure!(!choices.is_empty(), "产出 {name} 的枚举选项不能为空");
+            }
+        }
+        for (name, want) in &self.pass {
+            let Some(give) = self.gives.get(name) else {
+                bail!("通过条件引用了未声明的产出 {name}");
+            };
+            if let Give::Choice { choices, .. } = give {
+                ensure!(
+                    choices.contains(want),
+                    "通过条件 {name}={want} 不在选项 [{}] 中",
+                    choices.join("、")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads the current version of `<project>/roles/<id>/`.
+    pub fn load_current(project: &Path, id: &str) -> Result<Self> {
+        ensure!(valid_role_id(id), "角色 ID {id} 无效");
+        let dir = project.join("roles").join(id);
+        ensure!(dir.is_dir(), "找不到共享角色 {id}");
+        let role = Self::read_dir(&dir)?;
+        ensure!(role.id == id, "角色目录 {id} 与声明 ID {} 不一致", role.id);
+        Ok(role)
+    }
+
+    /// Loads either `id` (current) or `id@version` (current or archived).
+    pub fn load_spec(project: &Path, spec: &str) -> Result<Self> {
+        if let Ok((id, version)) = parse_ref(spec) {
+            Self::load_version(&project.join("roles"), id, version)
+        } else {
+            Self::load_current(project, spec)
+        }
+    }
+
+    /// Creates a brand new shared role under `<project>/roles/<id>/`.
+    pub fn create(project: &Path, role: Self) -> Result<PathBuf> {
+        role.validate()?;
+        let roles_dir = project.join("roles");
+        ensure!(
+            !roles_dir.join(&role.id).exists(),
+            "共享角色 {} 已存在，请直接编辑或发布新版本",
+            role.id
+        );
+        role.save(&roles_dir)
+    }
+
+    /// Updates the current version of an existing shared role in place.
+    pub fn save_in_place(&self, project: &Path) -> Result<PathBuf> {
+        self.validate()?;
+        let roles_dir = project.join("roles");
+        let dir = roles_dir.join(&self.id);
+        ensure!(dir.is_dir(), "找不到共享角色 {}", self.id);
+        let existing = Self::read_dir(&dir)?;
+        ensure!(
+            existing.version == self.version,
+            "原地保存不能直接改版本号（当前 {}，传入 {}），请使用发布新版本",
+            existing.version,
+            self.version
+        );
+        self.save(&roles_dir)
+    }
+
+    /// Archives the current version into `versions/<old>/` and publishes `new_version`.
+    /// Existing workflows pinned to `<id>@<old>` continue resolving without breakage.
+    pub fn publish_new_version(
+        &mut self,
+        project: &Path,
+        new_version: &str,
+    ) -> Result<PathBuf> {
+        ensure!(valid_version(new_version), "新版本号 {new_version} 无效");
+        let roles_dir = project.join("roles");
+        let dir = roles_dir.join(&self.id);
+        ensure!(dir.is_dir(), "找不到共享角色 {}", self.id);
+        let current = Self::read_dir(&dir)?;
+        ensure!(
+            current.version != new_version,
+            "新版本号 {new_version} 与当前版本相同"
+        );
+        let archive_dir = dir.join("versions").join(&current.version);
+        let new_archive_check = dir.join("versions").join(new_version);
+        ensure!(
+            !new_archive_check.exists(),
+            "版本 {new_version} 已在归档历史中，请使用新的版本号"
+        );
+        self.version = new_version.to_owned();
+        self.validate()?;
+        if !archive_dir.exists() {
+            fs::create_dir_all(&archive_dir)?;
+            fs::write(
+                archive_dir.join("role.json"),
+                serde_json::to_string_pretty(&current)?,
+            )?;
+            fs::write(archive_dir.join("role.md"), &current.body)?;
+        }
+        self.save(&roles_dir)
+    }
+
     /// Loads a specific version of a role from `<roles_dir>/<id>/`.
     pub fn load_version(roles_dir: &Path, id: &str, version: &str) -> Result<Self> {
         let root = roles_dir.join(id);

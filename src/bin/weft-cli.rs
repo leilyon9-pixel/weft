@@ -34,6 +34,10 @@ const HELP: &str = "Weft 命令行
                                  保存提案、仅本次应用并重跑或忽略
   flow workflows                   列出当前工程的工作流
   flow roles                       列出共享角色、版本及引用它的工作流
+  flow role show|create|save|publish ...
+                                 查看、自由新建、编辑保存或发布共享节点新版本
+  flow node add|remove|detach-role|connect|disconnect|on-fail ...
+                                 在工作流中自由增删节点、拆为本地副本与自由编辑连线
   flow extract-role WORKFLOW NODE --as ROLE_ID [--version VER]
                                  从已有节点提取共享角色定义到 roles/<ROLE_ID>/
   flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL]

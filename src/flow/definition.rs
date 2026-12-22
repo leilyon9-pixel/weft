@@ -124,6 +124,32 @@ pub struct OnFail {
 }
 
 impl Node {
+    /// Creates an empty node shell ready for `Workflow::add_node`.
+    pub fn new(id: impl Into<String>, title: impl Into<String>, kind: Kind) -> Self {
+        let mut gives = BTreeMap::new();
+        if kind == Kind::Agent {
+            gives.insert("result".into(), Give::Text("本节点主要产出".into()));
+        }
+        Self {
+            id: id.into(),
+            title: title.into(),
+            kind,
+            reads: vec![REQUIREMENT.into()],
+            files: Vec::new(),
+            writes: false,
+            gives,
+            pass: BTreeMap::new(),
+            commands: Vec::new(),
+            run: Vec::new(),
+            timeout_minutes: None,
+            on_fail: None,
+            agent: None,
+            role: None,
+            bind: BTreeMap::new(),
+            knowledge: BTreeMap::new(),
+        }
+    }
+
     /// Names of everything this node hands over, including built-in outputs.
     fn outputs(&self) -> Vec<&str> {
         let mut names: Vec<_> = self.gives.keys().map(String::as_str).collect();
@@ -246,7 +272,387 @@ pub fn discover(project: &Path) -> Result<Vec<WorkflowEntry>> {
     Ok(found)
 }
 
+#[derive(Default, Clone)]
+pub struct NodeEdit {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub model: Option<String>,
+    pub writes: Option<bool>,
+    pub gives: Option<BTreeMap<String, Give>>,
+    pub pass: Option<BTreeMap<String, String>>,
+    pub commands: Option<Vec<String>>,
+    pub run: Option<Vec<String>>,
+}
+
 impl Workflow {
+    /// Creates a minimal valid editable workflow under `<project>/workflows/<name>/`.
+    pub fn create_blank(project: &Path, name: &str, model: &str) -> Result<PathBuf> {
+        ensure!(
+            !name.trim().is_empty()
+                && !name.contains(['/', '\\', ':'])
+                && !matches!(name, "." | ".." | ".git"),
+            "工作流名称需要是单个目录名"
+        );
+        let mut gives = BTreeMap::new();
+        gives.insert("result".into(), Give::Text("节点输出正文".into()));
+        let node = Node {
+            id: "step1".into(),
+            title: "步骤一".into(),
+            kind: Kind::Agent,
+            reads: vec![REQUIREMENT.into()],
+            files: Vec::new(),
+            writes: false,
+            gives,
+            pass: BTreeMap::new(),
+            commands: Vec::new(),
+            run: Vec::new(),
+            timeout_minutes: None,
+            on_fail: None,
+            agent: None,
+            role: None,
+            bind: BTreeMap::new(),
+            knowledge: BTreeMap::new(),
+        };
+        let mut bodies = BTreeMap::new();
+        bodies.insert(
+            "step1".into(),
+            "阅读本次需求并结合工程代码，输出清晰的结果。\n".into(),
+        );
+        let workflow = Self {
+            format: 1,
+            name: name.to_owned(),
+            agent: Some(Agent {
+                executor: "auto".into(),
+                model: model.to_owned(),
+                effort: "medium".into(),
+            }),
+            env: BTreeMap::new(),
+            commands: BTreeMap::new(),
+            requires: Vec::new(),
+            nodes: vec![node],
+            bodies,
+        };
+        workflow.write_project(project, true)
+    }
+
+    /// Lists all selectable upstream output references (`run.requirement` and `<node>.<out>`).
+    pub fn available_outputs(&self, exclude_node: Option<&str>) -> Vec<String> {
+        let mut refs = vec![REQUIREMENT.to_owned()];
+        for node in &self.nodes {
+            if exclude_node.is_some_and(|ex| ex == node.id) {
+                continue;
+            }
+            for out in node.outputs() {
+                refs.push(format!("{}.{out}", node.id));
+            }
+        }
+        refs
+    }
+
+    /// Lists all outputs declared or built-in on a single node.
+    pub fn node_outputs(&self, id: &str) -> Result<Vec<String>> {
+        let node = self.node(id)?;
+        Ok(node.outputs().into_iter().map(str::to_owned).collect())
+    }
+
+    /// Adds a brand new inline node to the workflow and validates the graph.
+    pub fn add_node(&mut self, node: Node, body: String) -> Result<()> {
+        ensure!(
+            valid_id(&node.id) && node.id != "run",
+            "节点 ID 只能用字母、数字、- 和 _，且不能叫 run"
+        );
+        ensure!(
+            !self
+                .nodes
+                .iter()
+                .any(|n| n.id.eq_ignore_ascii_case(&node.id)),
+            "节点 {} 已存在",
+            node.id
+        );
+        ensure!(!body.trim().is_empty(), "节点提示词正文不能为空");
+        let id = node.id.clone();
+        self.nodes.push(node);
+        self.bodies.insert(id, body);
+        self.validate()
+    }
+
+    /// Instantiates a shared role (`<id>@<ver>`) as a new node in this workflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_role_node(
+        &mut self,
+        project: &Path,
+        id: &str,
+        title: Option<&str>,
+        role_spec: &str,
+        bind: BTreeMap<String, String>,
+        knowledge: BTreeMap<String, String>,
+        model: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            valid_id(id) && id != "run",
+            "节点 ID 只能用字母、数字、- 和 _，且不能叫 run"
+        );
+        ensure!(
+            !self.nodes.iter().any(|n| n.id.eq_ignore_ascii_case(id)),
+            "节点 {id} 已存在"
+        );
+        let (role_id, version) = super::role::parse_ref(role_spec)?;
+        let role = super::role::Role::load_version(&project.join("roles"), role_id, version)?;
+        for (slot, def) in &role.inputs {
+            if def.required {
+                ensure!(
+                    bind.contains_key(slot),
+                    "角色 {role_spec} 缺少必填输入槽位绑定：{slot}（{}）",
+                    def.about
+                );
+            }
+        }
+        for slot in bind.keys() {
+            ensure!(
+                role.inputs.contains_key(slot),
+                "角色 {role_spec} 未声明输入槽位：{slot}"
+            );
+        }
+        for (slot, def) in &role.knowledge {
+            if def.required {
+                ensure!(
+                    knowledge.contains_key(slot),
+                    "角色 {role_spec} 缺少必填知识槽位绑定：{slot}（{}）",
+                    def.about
+                );
+            }
+        }
+        for slot in knowledge.keys() {
+            ensure!(
+                role.knowledge.contains_key(slot),
+                "角色 {role_spec} 未声明知识槽位：{slot}"
+            );
+        }
+        let mut reads = Vec::new();
+        for slot in role.inputs.keys() {
+            if let Some(src) = bind.get(slot)
+                && !reads.iter().any(|r| r == src)
+            {
+                reads.push(src.clone());
+            }
+        }
+        let mut files = Vec::new();
+        for slot in role.knowledge.keys() {
+            if let Some(file) = knowledge.get(slot)
+                && !files.iter().any(|f| f == file)
+            {
+                files.push(file.clone());
+            }
+        }
+        let agent = match model {
+            Some(m) => {
+                let mut a = self
+                    .agent
+                    .clone()
+                    .unwrap_or(Agent {
+                        executor: "auto".into(),
+                        model: m.to_owned(),
+                        effort: "medium".into(),
+                    });
+                a.model = m.to_owned();
+                if !m.starts_with("local/") && a.executor == "pi" {
+                    a.executor = "auto".into();
+                }
+                Some(a)
+            }
+            None => None,
+        };
+        let node = Node {
+            id: id.to_owned(),
+            title: title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&role.title)
+                .to_owned(),
+            kind: Kind::Agent,
+            reads,
+            files,
+            writes: role.writes,
+            gives: role.gives,
+            pass: role.pass,
+            commands: role.commands,
+            run: Vec::new(),
+            timeout_minutes: None,
+            on_fail: None,
+            agent,
+            role: Some(role_spec.to_owned()),
+            bind,
+            knowledge,
+        };
+        self.nodes.push(node);
+        self.bodies.insert(id.to_owned(), role.body);
+        self.validate()
+    }
+
+    /// Removes a node and cleans up dangling references in remaining nodes.
+    pub fn remove_node(&mut self, id: &str) -> Result<Vec<String>> {
+        ensure!(self.nodes.len() > 1, "工作流至少需要保留一个节点");
+        let pos = self
+            .nodes
+            .iter()
+            .position(|n| n.id == id)
+            .with_context(|| format!("找不到节点 {id}"))?;
+        self.nodes.remove(pos);
+        self.bodies.remove(id);
+        let prefix = format!("{id}.");
+        let mut affected = Vec::new();
+        for node in &mut self.nodes {
+            let mut touched = false;
+            let before_reads = node.reads.len();
+            node.reads.retain(|r| !r.starts_with(&prefix));
+            if node.reads.len() != before_reads {
+                touched = true;
+            }
+            let before_bind = node.bind.len();
+            node.bind.retain(|_, v| !v.starts_with(&prefix));
+            if node.bind.len() != before_bind {
+                touched = true;
+            }
+            if let Some(back) = &mut node.on_fail {
+                if back.goto == id {
+                    node.on_fail = None;
+                    touched = true;
+                } else {
+                    let before_send = back.send.len();
+                    back.send.retain(|s| !s.starts_with(&prefix));
+                    if back.send.len() != before_send {
+                        touched = true;
+                    }
+                }
+            }
+            if touched {
+                affected.push(node.id.clone());
+            }
+        }
+        self.validate()?;
+        Ok(affected)
+    }
+
+    /// Detaches a shared role reference so the node becomes an inline node whose
+    /// prompt and contract can be freely edited within this workflow only.
+    pub fn detach_role(&mut self, id: &str) -> Result<()> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == id)
+            .with_context(|| format!("找不到节点 {id}"))?;
+        ensure!(node.role.is_some(), "节点 {id} 本身已经是独立节点");
+        node.role = None;
+        node.bind.clear();
+        node.knowledge.clear();
+        self.validate()
+    }
+
+    /// Freely edits node metadata, prompt body, model, permissions and outputs.
+    pub fn edit_node_full(&mut self, id: &str, edit: NodeEdit) -> Result<()> {
+        if let Some(model) = edit.model.as_deref() {
+            self.edit_node(id, None, Some(model))?;
+        }
+        if let Some(body) = edit.body {
+            self.edit_node(id, Some(body), None)?;
+        }
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == id)
+            .with_context(|| format!("找不到节点 {id}"))?;
+        if let Some(title) = edit.title {
+            ensure!(!title.trim().is_empty(), "节点标题不能为空");
+            node.title = title;
+        }
+        if let Some(writes) = edit.writes {
+            node.writes = writes;
+        }
+        if let Some(gives) = edit.gives {
+            node.gives = gives;
+        }
+        if let Some(pass) = edit.pass {
+            node.pass = pass;
+        }
+        if let Some(commands) = edit.commands {
+            node.commands = commands;
+        }
+        if let Some(run) = edit.run {
+            node.run = run;
+        }
+        self.validate()
+    }
+
+    /// Connects an upstream output (`run.requirement` or `<node>.<out>`) to `to_node`.
+    /// When `slot` is given, updates `to_node.bind[slot]` and syncs `reads`.
+    pub fn connect(
+        &mut self,
+        from_output: &str,
+        to_node: &str,
+        slot: Option<&str>,
+    ) -> Result<()> {
+        ensure!(self.resolves(from_output), "找不到上游产出 {from_output}");
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == to_node)
+            .with_context(|| format!("找不到目标节点 {to_node}"))?;
+        if let Some(slot_name) = slot {
+            ensure!(
+                node.role.is_some(),
+                "节点 {to_node} 未引用共享角色，不需要指定 --slot"
+            );
+            if let Some(old_src) = node.bind.insert(slot_name.to_owned(), from_output.to_owned())
+                && old_src != from_output
+                && !node.bind.values().any(|v| v == &old_src)
+            {
+                node.reads.retain(|r| r != &old_src);
+            }
+        }
+        if !node.reads.iter().any(|r| r == from_output) {
+            node.reads.push(from_output.to_owned());
+        }
+        self.validate()
+    }
+
+    /// Disconnects either a specific `<from_node>.<item>` or all edges from `from_node` to `to_node`.
+    pub fn disconnect(
+        &mut self,
+        from_node: &str,
+        to_node: &str,
+        item: Option<&str>,
+    ) -> Result<()> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == to_node)
+            .with_context(|| format!("找不到目标节点 {to_node}"))?;
+        let target = item.map(|out| format!("{from_node}.{out}"));
+        let prefix = format!("{from_node}.");
+        let matches = |r: &str| match &target {
+            Some(exact) => r == exact,
+            None => r.starts_with(&prefix),
+        };
+        let before = node.reads.len();
+        node.reads.retain(|r| !matches(r));
+        node.bind.retain(|_, v| !matches(v));
+        ensure!(
+            node.reads.len() < before,
+            "节点 {to_node} 没有读取来自 {from_node} 的对应产出"
+        );
+        self.validate()
+    }
+
+    /// Sets, replaces, or clears the dashed `on_fail` return edge on `from_node`.
+    pub fn set_on_fail(&mut self, from_node: &str, on_fail: Option<OnFail>) -> Result<()> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == from_node)
+            .with_context(|| format!("找不到节点 {from_node}"))?;
+        node.on_fail = on_fail;
+        self.validate()
+    }
+
     /// Edit the source only. Preserve inherited effort.
     pub fn edit_node(&mut self, id: &str, body: Option<String>, model: Option<&str>) -> Result<()> {
         let node = self.node(id)?;
@@ -505,9 +911,62 @@ impl Workflow {
         self.publish(dir, original, false)
     }
 
+    fn validate_role_bindings(&self, dir: &Path) -> Result<()> {
+        let Some(roles_dir) = super::role::find_roles_dir(dir) else {
+            return Ok(());
+        };
+        for node in &self.nodes {
+            let Some(spec) = &node.role else {
+                continue;
+            };
+            let (role_id, version) = super::role::parse_ref(spec)?;
+            let role = super::role::Role::load_version(&roles_dir, role_id, version)?;
+            for (slot, def) in &role.inputs {
+                if def.required {
+                    ensure!(
+                        node.bind.contains_key(slot),
+                        "节点 {} 引用角色 {} 缺少必填输入绑定：{slot}（{}）",
+                        node.id,
+                        spec,
+                        def.about
+                    );
+                }
+            }
+            for slot in node.bind.keys() {
+                ensure!(
+                    role.inputs.contains_key(slot),
+                    "节点 {} 绑定了角色 {} 未声明的输入槽位：{slot}",
+                    node.id,
+                    spec
+                );
+            }
+            for (slot, def) in &role.knowledge {
+                if def.required {
+                    ensure!(
+                        node.knowledge.contains_key(slot),
+                        "节点 {} 引用角色 {} 缺少必填知识绑定：{slot}（{}）",
+                        node.id,
+                        spec,
+                        def.about
+                    );
+                }
+            }
+            for slot in node.knowledge.keys() {
+                ensure!(
+                    role.knowledge.contains_key(slot),
+                    "节点 {} 绑定了角色 {} 未声明的知识槽位：{slot}",
+                    node.id,
+                    spec
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn publish(&self, dir: &Path, original: Option<&Workflow>, create: bool) -> Result<()> {
         self.validate()?;
         let dir = std::path::absolute(dir)?;
+        self.validate_role_bindings(&dir)?;
         let parent = dir.parent().context("缺少工作流父目录")?;
         fs::create_dir_all(parent)?;
         let stage = tempfile::tempdir_in(parent)?;

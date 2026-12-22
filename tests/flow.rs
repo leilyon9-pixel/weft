@@ -2458,3 +2458,178 @@ fn official_cli_trial_physically_strips_workflow_controls_and_chat_proposes_via_
     assert_eq!(msg["proposal_json"]["status"], "pending");
     Ok(())
 }
+
+#[test]
+fn role_library_crud_free_node_creation_and_free_edge_editing() -> Result<()> {
+    let lab = Lab::new(json!([
+        {
+            "id": "plan",
+            "title": "方案",
+            "kind": "agent",
+            "reads": ["run.requirement"],
+            "gives": {"plan": "方案正文"}
+        }
+    ]))?;
+    let wf = lab.path("product/workflows/demo");
+    fs::create_dir_all(wf.join("nodes"))?;
+    fs::copy(lab.path("workflow/workflow.json"), wf.join("workflow.json"))?;
+    fs::copy(lab.path("workflow/nodes/plan.md"), wf.join("nodes/plan.md"))?;
+
+    // 1. Freely create a new shared role via CLI, edit in place, and publish v1.1.0.
+    let body_v1 = lab.path("sec-v1.md");
+    write(&body_v1, "检查输入是否符合安全基线 v1。\n")?;
+    let created = lab.project_flow(
+        &[
+            "role",
+            "create",
+            "security-audit",
+            "--title",
+            "安全审计",
+            "--body",
+            body_v1.to_str().unwrap(),
+            "--summary",
+            "审计方案与改动安全风险",
+        ],
+        0,
+    )?;
+    assert_eq!(created["role"]["id"], "security-audit");
+    assert_eq!(created["role"]["version"], "1.0.0");
+
+    let body_v2 = lab.path("sec-v2.md");
+    write(&body_v2, "检查输入是否符合安全基线 v2（含权限边界）。\n")?;
+    let published = lab.project_flow(
+        &[
+            "role",
+            "publish",
+            "security-audit",
+            "--version",
+            "1.1.0",
+            "--body",
+            body_v2.to_str().unwrap(),
+        ],
+        0,
+    )?;
+    assert_eq!(published["role"]["version"], "1.1.0");
+    // Archived 1.0.0 is still readable!
+    let old_role = lab.project_flow(&["role", "show", "security-audit@1.0.0"], 0)?;
+    assert!(old_role["body"].as_str().unwrap().contains("安全基线 v1"));
+
+    // 2. Freely add an inline node and a shared-role node to the workflow.
+    let polish_body = lab.path("polish.md");
+    write(&polish_body, "润色方案细节并列出边界。\n")?;
+    let added = lab.project_flow(
+        &[
+            "node",
+            "add",
+            wf.to_str().unwrap(),
+            "polish",
+            "--title",
+            "细化",
+            "--kind",
+            "agent",
+            "--body",
+            polish_body.to_str().unwrap(),
+            "--reads",
+            "plan.plan",
+        ],
+        0,
+    )?;
+    assert!(
+        added["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == "plan" && e["to"] == "polish" && e["back"] == false)
+    );
+
+    let added_role = lab.project_flow(
+        &[
+            "node",
+            "add",
+            wf.to_str().unwrap(),
+            "audit",
+            "--role",
+            "security-audit@1.0.0",
+            "--bind",
+            "requirement=polish.result",
+        ],
+        0,
+    )?;
+    assert!(
+        added_role["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == "polish" && e["to"] == "audit")
+    );
+
+    // 3. Free edge editing: add direct edge plan.plan -> audit, add dashed on_fail audit -> polish,
+    // reject cycle polish -> plan, then disconnect and detach role to freely edit prompt!
+    let connected = lab.project_flow(
+        &["node", "connect", wf.to_str().unwrap(), "plan.plan", "audit"],
+        0,
+    )?;
+    assert!(
+        connected["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == "plan" && e["to"] == "audit")
+    );
+
+    let cycled = lab.project_flow(
+        &["node", "connect", wf.to_str().unwrap(), "polish.result", "plan"],
+        1,
+    )?;
+    assert!(cycled["error"].as_str().unwrap().contains("互相依赖"));
+
+    let back = lab.project_flow(
+        &[
+            "node",
+            "on-fail",
+            wf.to_str().unwrap(),
+            "audit",
+            "--goto",
+            "polish",
+            "--max",
+            "2",
+            "--send",
+            "audit.result",
+        ],
+        0,
+    )?;
+    assert!(
+        back["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == "audit" && e["to"] == "polish" && e["back"] == true)
+    );
+
+    let disconnected = lab.project_flow(
+        &["node", "disconnect", wf.to_str().unwrap(), "plan", "audit"],
+        0,
+    )?;
+    assert!(
+        !disconnected["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == "plan" && e["to"] == "audit")
+    );
+
+    // Detaching shared role turns `audit` into a local node whose prompt can now be edited freely.
+    let _ = lab.project_flow(&["node", "detach-role", wf.to_str().unwrap(), "audit"], 0)?;
+    let custom_body = lab.path("audit-local.md");
+    write(&custom_body, "仅用于本流程的定制安全提示词。\n")?;
+    let edited = lab.project_flow(
+        &["edit", wf.to_str().unwrap(), "audit", "--body", custom_body.to_str().unwrap()],
+        0,
+    )?;
+    assert_eq!(edited["bodies"]["audit"], "仅用于本流程的定制安全提示词。\n");
+
+    // Removing a node cleans up dangling edges cleanly.
+    let removed = lab.project_flow(&["node", "remove", wf.to_str().unwrap(), "audit"], 0)?;
+    assert_eq!(removed["view"]["workflow"]["nodes"].as_array().unwrap().len(), 2);
+    Ok(())
+}
