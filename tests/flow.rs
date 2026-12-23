@@ -18,6 +18,7 @@ use std::{
 use tempfile::TempDir;
 
 mod each_item;
+mod parallel;
 mod real_cli;
 mod run_commit;
 mod run_edit;
@@ -667,7 +668,6 @@ fn killed_and_stopped_runs_end_their_processes_and_can_continue() -> Result<()> 
     let late = lab.path("late.txt");
 
     let mut child = lab.start_slow("1", "slow")?;
-    lab.invoke(&START, 1)?;
     child.kill()?;
     child.wait()?;
     let runs = lab.invoke(&["list"], 0)?;

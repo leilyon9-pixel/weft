@@ -109,16 +109,10 @@ fn a_due_schedule_starts_its_workflow() -> Result<()> {
 }
 
 #[test]
-fn a_trigger_waits_for_the_executing_run_and_queues_once() -> Result<()> {
+fn a_trigger_waits_for_the_triggered_run_and_queues_once() -> Result<()> {
     let lab = quick()?;
     add(&lab, NEVER)?;
-    // What a run being executed holds.
-    let lock = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lab.path("home/flow.lock"))?;
-    lock.lock_exclusive()?;
+    let lock = hold_slot(&lab)?;
     for _ in 0..2 {
         assert_eq!(lab.invoke(&["trigger", "fire", "1"], 0)?["queued"], true);
     }
@@ -135,6 +129,39 @@ fn a_trigger_waits_for_the_executing_run_and_queues_once() -> Result<()> {
     assert_eq!(runs(&lab)?.len(), 1);
     assert_eq!(rule(&lab)?["queued"], false);
     Ok(())
+}
+
+/// Takes what a triggered run being executed holds.
+fn hold_slot(lab: &Lab) -> Result<fs::File> {
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lab.path("home/trigger-run.lock"))?;
+    lock.lock_exclusive()?;
+    Ok(lock)
+}
+
+#[test]
+fn a_triggered_run_holds_back_other_triggers_but_not_the_user() -> Result<()> {
+    let lab = Lab::new(json!([{"id":"slow","title":"慢","kind":"command","run":["slow"]}]))?;
+    add(&lab, NEVER)?;
+    add(&lab, NEVER)?;
+    let spawn = |args: &[&str]| lab.command(args).stdout(Stdio::null()).spawn();
+    let mut triggered = spawn(&["trigger", "fire", "1"])?;
+    wait("触发的运行开始", || Ok(lab.path("home/runs/1/started").exists()))?;
+    assert_eq!(lab.invoke(&["trigger", "fire", "2"], 0)?["queued"], true);
+    // By hand, one starts beside it.
+    let mut manual = spawn(&START)?;
+    wait("手动运行开始", || Ok(lab.path("home/runs/2/started").exists()))?;
+    write(&lab.path("release"), "")?;
+    assert!(triggered.wait()?.success());
+    assert!(manual.wait()?.success());
+    // Now the queued one goes, while a run of the user's would not matter.
+    let _server = Server::start(&lab)?;
+    wait("排队的运行完成", || {
+        Ok(runs(&lab)?.iter().filter(|run| run["status"] == "完成").count() == 3)
+    })
 }
 
 #[test]
@@ -285,13 +312,9 @@ fn requests_that_are_not_admitted_start_nothing() -> Result<()> {
     assert!(runs(&lab)?.is_empty());
     assert_eq!(rule(&lab)?["queued"], false);
 
-    // While a run is executing one request waits and the next is turned away.
-    let lock = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lab.path("home/flow.lock"))?;
-    lock.lock_exclusive()?;
+    // While a triggered run is executing one request waits and the next is
+    // turned away.
+    let lock = hold_slot(&lab)?;
     assert_eq!(post(port, id, &token, "FIRST")?, 202);
     assert_eq!(post(port, id, &token, "SECOND")?, 429);
     FileExt::unlock(&lock)?;

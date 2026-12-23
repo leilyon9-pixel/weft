@@ -339,7 +339,7 @@ impl Flow {
     }
 
     /// The one way a run begins. With an `origin` it comes off the trigger
-    /// queue: if the library is busy or the entry is gone, nothing happens.
+    /// queue: if the entry is gone, nothing happens.
     fn start_from(
         &self,
         workflow: &Path,
@@ -354,16 +354,16 @@ impl Flow {
         let base = git(&product, &["rev-parse", "HEAD"])?;
         let summary = requirement_summary(text)?;
 
-        let _lock = match (self.store.lock(), origin) {
-            (Err(_), Some(_)) => return Ok(None),
-            (lock, _) => lock?,
-        };
+        // Until the run is recorded its number is only spoken for by this.
+        let library = self.store.lock_library()?;
         if let Some(origin) = origin
             && !self.auto_start(origin.trigger)?.queued
         {
             return Ok(None);
         }
         let id = self.store.next_run_id()?;
+        // Taken before anyone can see the run, and kept until it ends.
+        let _lock = self.store.lock_run(id)?;
         let branch = format!("weft/run-{id}");
         git(&product, &["branch", &branch, &base])?;
         let dir = self.run_dir(id);
@@ -386,6 +386,7 @@ impl Flow {
             self.store.set_origin(id, origin)?;
         }
         recorded.commit()?;
+        drop(library);
         report(&format!("运行 #{id} · {}", definition.name));
         if !git(&product, &["status", "--porcelain"])?.is_empty() {
             report("产品仓库有未提交的改动，这次运行看不到它们");
@@ -403,7 +404,7 @@ impl Flow {
         constraints: &str,
         report: &dyn Fn(&str),
     ) -> Result<()> {
-        let _lock = self.store.lock()?;
+        let _lock = self.store.lock_run(id)?;
         let run = self.run(id)?;
         if run.status != RunStatus::Waiting || run.wait != Some(Wait::Confirm) {
             bail!("运行 #{id} 现在没有要确认的事");
@@ -459,7 +460,7 @@ impl Flow {
         allow_extra_usage: bool,
         report: &dyn Fn(&str),
     ) -> Result<()> {
-        let _lock = self.store.lock()?;
+        let _lock = self.store.lock_run(id)?;
         let run = self.run(id)?;
         match (run.status, run.wait) {
             (RunStatus::Waiting, Some(Wait::Confirm)) => {
@@ -502,7 +503,7 @@ impl Flow {
     /// Replay the latest active occurrence in the frozen workflow. Later
     /// steps share the same worktree, including any later independent writers.
     pub fn rerun(&self, id: i64, node: &str, report: &dyn Fn(&str)) -> Result<()> {
-        let _lock = self.store.lock()?;
+        let _lock = self.store.lock_run(id)?;
         self.replay(id, node, None, report)
     }
 
@@ -714,14 +715,31 @@ impl Flow {
         self.store.event(last.id, "mended", json!({}))
     }
 
+    /// The first build cache of this workflow and product that no other run is
+    /// using, and the lock that keeps it this way.
+    fn take_cache(&self, key: &str) -> Result<(PathBuf, File)> {
+        let mut number = 1;
+        loop {
+            let name = match number {
+                1 => key.to_owned(),
+                _ => format!("{key}-{number}"),
+            };
+            let dir = self.home.join("cache").join(name);
+            if let Some(lock) = store::try_acquire(&dir.with_extension("lock"))? {
+                fs::create_dir_all(&dir)?;
+                return Ok((dir, lock));
+            }
+            number += 1;
+        }
+    }
+
     /// Executes nodes until the run finishes or needs the user.
-    /// The caller holds the lock.
+    /// The caller holds the run's lock.
     fn advance(&self, id: i64, start: StartAt, report: &dyn Fn(&str)) -> Result<()> {
         bind_children()?;
         let run = self.run(id)?;
         let key = fingerprint(format!("{}\n{}", run.workflow, run.product).as_bytes())?;
-        let cache = self.home.join("cache").join(&key[..12]);
-        fs::create_dir_all(&cache)?;
+        let (cache, _cache_lock) = self.take_cache(&key[..12])?;
         let mut session = Session {
             run,
             workflow: self.workflow(id)?,

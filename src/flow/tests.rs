@@ -363,10 +363,8 @@ fn old_histories_become_conversations_and_later_old_writes_join_them() -> Result
     assert_eq!((other.len(), db.messages(other[0].id)?.len()), (1, 2));
     drop(db);
 
-    // With nothing to adopt, opening takes no write lock. Holding the run
-    // lock keeps the unrelated recovery of cut-off runs out of the way.
-    let db = Store::open(path)?;
-    let _running = db.lock()?;
+    // With nothing to adopt and nothing cut off, opening takes no write lock.
+    drop(Store::open(path)?);
     old.execute_batch("BEGIN IMMEDIATE")?;
     let started = std::time::Instant::now();
     Store::open(path)?;

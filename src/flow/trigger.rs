@@ -5,12 +5,11 @@
 
 use super::{
     Flow, Origin, check, requirement_summary,
-    store::acquire,
+    store::{acquire, try_acquire},
     webhook::{self, Listener},
 };
 use crate::sys;
 use anyhow::{Context, Result, anyhow, ensure};
-use fs2::FileExt;
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Serialize;
 use std::{
@@ -345,17 +344,28 @@ impl Flow {
         Ok(())
     }
 
-    /// Starts a trigger now, or leaves it queued if another run is executing,
-    /// which is `None`.
+    /// Starts a trigger now, or leaves it queued if another triggered run is
+    /// executing, which is `None`.
     pub fn fire(&self, id: i64, report: &dyn Fn(&str)) -> Result<Option<i64>> {
         self.auto_start(id)?;
         self.enqueue(id)?;
         self.dispatch(id, report)
     }
 
+    /// Held while a run that a trigger started is first executing: one such
+    /// run at a time, whatever the user is running.
+    fn slot_lock(&self) -> PathBuf {
+        self.home.join("trigger-run.lock")
+    }
+
     /// Turns what is queued for a trigger into a run and executes it. `None`
-    /// if nothing is queued or the library is busy, which leaves it queued.
+    /// if nothing is queued or another triggered run is executing, which
+    /// leaves it queued.
     pub fn dispatch(&self, id: i64, report: &dyn Fn(&str)) -> Result<Option<i64>> {
+        // The server holds it for a moment to see whether it is free.
+        let Ok(_slot) = acquire(&self.slot_lock(), Duration::from_secs(2), "") else {
+            return Ok(None);
+        };
         let rule = self.auto_start(id)?;
         if !rule.queued {
             return Ok(None);
@@ -453,18 +463,8 @@ impl Flow {
         self.home.join("trigger.lock")
     }
 
-    /// Whether nobody holds `path`. It is let go again at once.
-    fn unheld(path: &Path) -> Result<bool> {
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        Ok(FileExt::try_lock_exclusive(&file).is_ok())
-    }
-
     pub fn serving(&self) -> Result<bool> {
-        Ok(!Self::unheld(&self.server_lock())?)
+        Ok(try_acquire(&self.server_lock())?.is_none())
     }
 
     fn set_server_stop(&self, stop: bool) -> Result<()> {
@@ -541,7 +541,7 @@ impl Flow {
             {
                 child = None;
             }
-            if child.is_none() && Self::unheld(&self.store.lock)? {
+            if child.is_none() && try_acquire(&self.slot_lock())?.is_some() {
                 let next: Option<i64> = self
                     .store
                     .db

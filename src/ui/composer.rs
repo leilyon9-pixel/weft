@@ -230,7 +230,7 @@ impl Composer {
                             .on_disabled_hover_text(if chat {
                                 "输入消息后发送"
                             } else if self.busy {
-                                "已有运行正在执行"
+                                "上一个运行正在开始"
                             } else {
                                 "输入需求后执行"
                             })

@@ -45,7 +45,7 @@ impl Flow {
     /// Gives a node of this run's plan a new body, as a new version of the plan.
     pub fn set_body(&self, id: i64, node: &str, body: &str) -> Result<Revised> {
         self.idle(id)?;
-        let _lock = self.store.lock()?;
+        let _lock = self.store.lock_run(id)?;
         let run = self.idle(id)?;
         let old = self.workflow(id)?;
         let found = old.node(node)?;
@@ -96,7 +96,7 @@ impl Flow {
     /// Replaces the requirement of this run.
     pub fn set_requirement(&self, id: i64, text: &str) -> Result<Revised> {
         self.idle(id)?;
-        let _lock = self.store.lock()?;
+        let _lock = self.store.lock_run(id)?;
         let run = self.idle(id)?;
         let summary = requirement_summary(text)?;
         let dir = self.run_dir(id);

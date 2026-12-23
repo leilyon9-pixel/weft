@@ -1509,7 +1509,7 @@ impl App {
             self.report(result);
             ui.ctx().request_repaint();
         }
-        let busy = self.job.is_some() || self.work.busy();
+        let busy = self.work.starting.is_some();
         let requirement = self.composer.as_mut().filter(|_| composer);
         if let Some(composer) = requirement
             && composer.show(ui.ctx(), content, busy, None)
@@ -1547,16 +1547,14 @@ impl App {
     /// What the menus may offer for what is on show.
     fn offer(&mut self) {
         let editable = self.editable();
+        let run_idle = self.work.run_id.is_some_and(|id| self.run_idle(id));
         let offers = &mut self.canvas.offers;
         offers.edit = editable;
         // An earlier version is only there to be read.
         let current = self.work.shown.is_none();
         offers.workflow = self.work.dir.is_some() && current;
         offers.roles = self.work.addable.clone();
-        let idle = self.job.is_none()
-            && current
-            && self.work.run_id.is_some()
-            && !self.work.busy();
+        let idle = current && run_idle;
         offers.rerun = self
             .work
             .steps

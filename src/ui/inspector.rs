@@ -107,6 +107,7 @@ impl App {
     }
 
     fn controls(&mut self, ui: &mut Ui) {
+        let idle = self.work.run_id.is_some_and(|id| self.run_idle(id));
         let Some(view) = &self.work.view else { return };
         let inspect = &mut self.work.inspect;
         let Ok(node) = view.workflow.node(&inspect.node) else {
@@ -194,12 +195,6 @@ impl App {
         let mut action = None;
         let latest = self.work.steps.iter().rev().find(|s| !s.superseded);
         let current = latest.is_some_and(|s| Some(s.id) == inspect.step);
-        let idle = self.job.is_none()
-            && !self
-                .work
-                .runs
-                .iter()
-                .any(|r| r.status == RunStatus::Running);
         let stop = run.status == RunStatus::Running;
         let resume = idle
             && current
@@ -271,7 +266,7 @@ impl App {
         let Some((run, step)) = self.waiting_step() else {
             return;
         };
-        let idle = self.job.is_none() && !self.work.busy();
+        let idle = self.run_idle(run);
         let text = self.work.notes.entry(step).or_default();
         let mut pass = None;
         egui::TopBottomPanel::bottom("approval")
@@ -760,6 +755,34 @@ mod tests {
         ui.settle(&mut app);
         assert_eq!(app.canvas.selected_id(), Some("approve"), "{:?}", app.last_error);
         Ok((temp, dir, engine, app, ui))
+    }
+
+    #[test]
+    fn a_run_is_approved_while_another_executes() -> Result<()> {
+        let (temp, dir, engine, mut app, mut ui) = waiting()?;
+        let other = engine.start_text(&dir, &temp.path().join("repo"), "另一个", &|_| {})?;
+        // As one executing elsewhere looks: running, with its lock held.
+        let home = temp.path().join("home");
+        let lock = fs::File::options()
+            .write(true)
+            .open(home.join(format!("runs/{other}.lock")))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        rusqlite::Connection::open(home.join("flow.sqlite"))?.execute(
+            "UPDATE runs SET status='运行中', wait=NULL WHERE id=?",
+            [other],
+        )?;
+        ui.settle(&mut app);
+        assert!(app.work.busy() && app.run_idle(1) && !app.run_idle(other));
+        let pass = ui.find(|text, _| text == "通过");
+        ui.click(&mut app, pass);
+        // It reached the command line, which a test does not have.
+        assert!(
+            !app.jobs.is_empty()
+                || app.last_error.as_ref().is_some_and(|e| e.contains("启动失败")),
+            "{:?}",
+            app.last_error
+        );
+        Ok(())
     }
 
     #[test]

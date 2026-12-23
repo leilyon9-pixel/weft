@@ -12,7 +12,7 @@ impl Flow {
     pub fn commit(&self, id: i64, message: Option<&str>) -> Result<Option<String>> {
         // Said before waiting for the lock, which the run itself would hold.
         self.idle(id)?;
-        let _lock = self.store.lock()?;
+        let _lock = self.store.lock_run(id)?;
         let run = self.idle(id)?;
         self.mend(&run)?;
         let last = self.active_steps(id)?.pop().context("运行没有记录")?;

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use fs2::FileExt;
 use rusqlite::{
-    Connection, OptionalExtension, Row, ToSql, params,
+    Connection, ErrorCode, OptionalExtension, Row, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
     Transaction, TransactionBehavior,
 };
@@ -277,6 +277,9 @@ pub struct StepEvent {
 }
 
 fn lock_file(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     Ok(File::options()
         .create(true)
         .truncate(false)
@@ -284,23 +287,33 @@ fn lock_file(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-/// Locks `path`, waiting up to `wait` for whoever holds it.
-pub(super) fn acquire(path: &Path, wait: Duration, busy: &'static str) -> Result<File> {
+/// Locks `path` if nobody holds it.
+pub(super) fn try_acquire(path: &Path) -> Result<Option<File>> {
     let file = lock_file(path)?;
+    Ok(FileExt::try_lock_exclusive(&file).is_ok().then_some(file))
+}
+
+/// Locks `path`, waiting up to `wait` for whoever holds it.
+pub(super) fn acquire(path: &Path, wait: Duration, busy: &str) -> Result<File> {
     let deadline = Instant::now() + wait;
-    while FileExt::try_lock_exclusive(&file).is_err() {
+    loop {
+        if let Some(file) = try_acquire(path)? {
+            return Ok(file);
+        }
         if Instant::now() > deadline {
-            return Err(anyhow!(busy));
+            return Err(anyhow!(busy.to_owned()));
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Ok(file)
 }
+
+/// How long a write waits for another process's.
+const BUSY_WAIT: Duration = Duration::from_secs(5);
 
 pub struct Store {
     pub(super) db: Connection,
     file: PathBuf,
-    pub(super) lock: PathBuf,
+    pub(super) home: PathBuf,
 }
 
 const SCHEMA: &str = "
@@ -358,13 +371,23 @@ impl Store {
         fs::create_dir_all(home)?;
         let file = home.join("flow.sqlite");
         let db = Connection::open(&file)?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+        db.busy_timeout(BUSY_WAIT)?;
+        db.execute_batch("PRAGMA foreign_keys=ON;")?;
+        // Turning a new library to WAL does not wait by itself for another
+        // process that is doing the same.
+        let deadline = Instant::now() + BUSY_WAIT;
+        while let Err(error) = db.execute_batch("PRAGMA journal_mode=WAL;") {
+            if error.sqlite_error_code() != Some(ErrorCode::DatabaseBusy) || Instant::now() > deadline
+            {
+                return Err(error.into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
         db.execute_batch(SCHEMA)?;
         let store = Self {
             db,
             file,
-            lock: home.join("flow.lock"),
+            home: home.to_owned(),
         };
         store.migrate_run_definitions()?;
         store.open_conversations()?;
@@ -451,7 +474,7 @@ impl Store {
         }
         // Another process may be opening the same library: look again once
         // nobody else can write.
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let tx = self.write()?;
         if old()? {
             self.db.execute_batch(
                 "INSERT INTO revisions(run,version,parent,source,verdict,reason,view_json)
@@ -488,7 +511,7 @@ impl Store {
                 continue;
             }
             // As above: another process may be doing the same.
-            let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+            let tx = self.write()?;
             if missing(table, column)? {
                 self.db
                     .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
@@ -590,7 +613,7 @@ impl Store {
     /// Records a review of the failed step. A new plan takes effect with it,
     /// and a call for help leaves the run waiting with it.
     pub fn conclude(&self, new: &NewRevision) -> Result<Option<i64>> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = self.write()?;
         let version = self.add_revision(new, self.plan_version(new.run)?)?;
         if let Some(step) = new.step {
             self.event(
@@ -606,45 +629,74 @@ impl Store {
         Ok(version)
     }
 
-    /// Held by the process that executes a run, for as long as it does.
-    pub fn lock(&self) -> Result<File> {
+    /// A transaction that holds the write lock from the start. One that reads
+    /// first and writes later fails outright, without waiting, if another
+    /// process wrote in between.
+    pub(super) fn write(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.db,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
+    fn run_lock(&self, run: i64) -> PathBuf {
+        self.home.join("runs").join(format!("{run}.lock"))
+    }
+
+    /// Held by the process that executes or changes a run, for as long as it
+    /// does.
+    pub fn lock_run(&self, run: i64) -> Result<File> {
         // Another command may hold it for a moment while it checks for
         // abandoned runs.
         acquire(
-            &self.lock,
+            &self.run_lock(run),
             Duration::from_secs(2),
-            "另一个运行正在执行，等它结束或先停止它",
+            &format!("运行 #{run} 正在执行，等它结束或先停止它"),
         )
     }
 
-    /// A run marked as running while nobody holds the lock was cut off.
+    /// For what all runs share, such as taking the next run number. Held only
+    /// briefly, so whoever finds it taken waits.
+    pub fn lock_library(&self) -> Result<File> {
+        let file = lock_file(&self.home.join("flow.lock"))?;
+        FileExt::lock_exclusive(&file)?;
+        Ok(file)
+    }
+
+    /// A run marked as running while nobody holds its lock was cut off.
     pub(super) fn recover(&self) -> Result<()> {
-        let file = lock_file(&self.lock)?;
-        if FileExt::try_lock_exclusive(&file).is_err() {
-            return Ok(());
-        }
-        let tx = self.db.unchecked_transaction()?;
-        for step in self.query(
-            "SELECT id FROM steps WHERE status=?",
-            [StepStatus::Running],
+        let running: Vec<i64> = self.query(
+            "SELECT id FROM runs WHERE status=?1 UNION SELECT run FROM steps WHERE status=?2",
+            params![RunStatus::Running, StepStatus::Running],
             |r| r.get(0),
-        )? {
-            self.event(
-                step,
-                "step_end",
-                json!({"status":StepStatus::Interrupted,"reason":"执行进程已退出"}),
+        )?;
+        for run in running {
+            let Some(_lock) = try_acquire(&self.run_lock(run))? else {
+                continue;
+            };
+            let tx = self.write()?;
+            for step in self.query(
+                "SELECT id FROM steps WHERE run=? AND status=?",
+                params![run, StepStatus::Running],
+                |r| r.get(0),
+            )? {
+                self.event(
+                    step,
+                    "step_end",
+                    json!({"status":StepStatus::Interrupted,"reason":"执行进程已退出"}),
+                )?;
+            }
+            self.db.execute(
+                "UPDATE steps SET status=?1, reason='执行进程已退出', finished=datetime('now','localtime')
+                 WHERE run=?2 AND status=?3",
+                params![StepStatus::Interrupted, run, StepStatus::Running],
             )?;
+            self.db.execute(
+                "UPDATE runs SET status=?1, wait=?2 WHERE id=?3 AND status=?4",
+                params![RunStatus::Waiting, Wait::Interrupted, run, RunStatus::Running],
+            )?;
+            tx.commit()?;
         }
-        self.db.execute(
-            "UPDATE steps SET status=?1, reason='执行进程已退出', finished=datetime('now','localtime')
-             WHERE status=?2",
-            params![StepStatus::Interrupted, StepStatus::Running],
-        )?;
-        self.db.execute(
-            "UPDATE runs SET status=?1, wait=?2 WHERE status=?3",
-            params![RunStatus::Waiting, Wait::Interrupted, RunStatus::Running],
-        )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -733,7 +785,7 @@ impl Store {
         from: i64,
         change: Option<(i64, &super::Workflow, &Value)>,
     ) -> Result<()> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = self.write()?;
         let parent = self.plan_version(run)?;
         tx.execute(
             "UPDATE revisions SET withdrawn=1 WHERE run=? AND source=? AND step>=?",
@@ -779,7 +831,7 @@ impl Store {
     /// when nothing else holds `cancel`.
     pub fn watch_stop(&self, id: i64, cancel: &Arc<AtomicBool>) -> Result<()> {
         let db = Connection::open(&self.file)?;
-        db.busy_timeout(Duration::from_secs(5))?;
+        db.busy_timeout(BUSY_WAIT)?;
         let cancel = Arc::downgrade(cancel);
         thread::spawn(move || {
             while let Some(cancel) = cancel.upgrade() {

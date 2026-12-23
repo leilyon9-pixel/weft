@@ -57,7 +57,9 @@ pub struct App {
     _isolated: tempfile::TempDir,
     work: workspace::Workspace,
     chat: chat::Panel,
-    job: Option<background::Job>,
+    /// The commands executing runs, each with its run's number; one that is
+    /// starting a run has none. The newest of those is the pending start.
+    jobs: Vec<(Option<i64>, background::Job)>,
     stop_job: Option<background::Job>,
     view_control: Option<Server>,
     automation: view_control::Automation,
@@ -113,7 +115,7 @@ impl App {
             recent,
             work: Default::default(),
             chat: Default::default(),
-            job: None,
+            jobs: Vec::new(),
             stop_job: None,
             project: None,
             view_control: None,

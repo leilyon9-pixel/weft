@@ -318,6 +318,17 @@ impl App {
         }
     }
 
+    /// Whether a run can be acted on: nothing is executing it, here or
+    /// elsewhere. Other runs do not matter.
+    pub(super) fn run_idle(&self, id: i64) -> bool {
+        self.jobs.iter().all(|(run, _)| *run != Some(id))
+            && !self
+                .work
+                .runs
+                .iter()
+                .any(|r| r.id == id && r.status == RunStatus::Running)
+    }
+
     pub(super) fn launch(&mut self, action: Action) -> Result<()> {
         let project = self.project.as_deref().context("请先打开工程")?;
         ensure!(self.db.is_some(), "运行库不可用");
@@ -326,7 +337,11 @@ impl App {
             self.stop_job = Some(Job::launch(project, action)?);
             return Ok(());
         }
-        ensure!(self.job.is_none(), "已有后台任务正在执行");
+        let run = action.run();
+        match run {
+            Some(id) => ensure!(self.run_idle(id), "运行 #{id} 正在执行"),
+            None => ensure!(self.work.starting.is_none(), "上一个运行还在开始"),
+        }
         // What is about to run is the plan in effect.
         if self.work.shown.is_some() {
             self.show_version(None)?;
@@ -335,7 +350,7 @@ impl App {
         // A run reads the definition from disk, typed text included.
         self.settle_typing();
         let project = self.project.as_deref().context("请先打开工程")?;
-        self.job = Some(Job::launch(project, action)?);
+        self.jobs.push((run, Job::launch(project, action)?));
         if start {
             self.work.starting = Some(self.work.runs.first().map_or(0, |r| r.id));
         } else {
@@ -377,21 +392,32 @@ impl App {
         }
         self.work.poll_at = Some(now + interval);
         let mut finished = false;
-        for slot in [&mut self.job, &mut self.stop_job] {
-            if let Some(job) = slot {
-                match job.finished() {
-                    Ok(false) => {}
-                    result => {
-                        *slot = None;
-                        finished = true;
-                        if let Err(e) = result {
-                            self.work.starting = None;
-                            self.last_error = Some(format!("{e:#}"));
-                        }
-                    }
+        // `None` while the job goes on, else whether it went wrong.
+        let mut ended = |job: &mut Job| match job.finished() {
+            Ok(false) => None,
+            result => {
+                finished = true;
+                let failed = result.is_err();
+                if let Err(e) = result {
+                    self.last_error = Some(format!("{e:#}"));
+                }
+                Some(failed)
+            }
+        };
+        self.stop_job.take_if(|job| ended(job).is_some());
+        let pending = self.jobs.iter().rposition(|(run, _)| run.is_none());
+        let (mut start_ended, mut index) = (false, 0);
+        self.jobs.retain_mut(|(_, job)| {
+            let result = ended(job);
+            if Some(index) == pending {
+                start_ended = result.is_some();
+                if result == Some(true) {
+                    self.work.starting = None;
                 }
             }
-        }
+            index += 1;
+            result.is_none()
+        });
         let version = db.data_version()?;
         let tick = self.work.busy()
             && self
@@ -406,19 +432,27 @@ impl App {
             self.work.last_tick = Some(now);
         }
         self.work.reload_runs(db, project)?;
-        if let Some(previous) = self.work.starting {
-            if let Some(run) = self.work.runs.iter().find(|r| {
-                r.id > previous && self.work.dir.as_deref() == Some(Path::new(&r.workflow))
-            }) {
-                let id = run.id;
-                if let Some(c) = &mut self.composer {
-                    c.clear();
-                }
-                self.show_run(id)?;
-            } else if finished {
-                self.work.starting = None;
+        // The run that was asked for here, not one a trigger started meanwhile.
+        let started = self.work.starting.and_then(|previous| {
+            let dir = self.work.dir.as_deref();
+            self.work
+                .runs
+                .iter()
+                .find(|r| {
+                    r.id > previous && r.origin.is_none() && dir == Some(Path::new(&r.workflow))
+                })
+                .map(|r| r.id)
+        });
+        if start_ended && started.is_none() {
+            self.work.starting = None;
+        }
+        if let Some(id) = started {
+            if let Some(c) = &mut self.composer {
+                c.clear();
             }
+            self.show_run(id)?;
         } else if let Some(id) = self.work.run_id {
+            // The run on show goes on being followed while another one starts.
             let steps = db.steps(id)?;
             let plan = db.plan_version(id)?;
             let mut redraw = steps.len() != self.work.steps.len() || plan != self.work.plan;

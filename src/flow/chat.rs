@@ -607,10 +607,18 @@ impl Flow {
         mode: Apply,
         report: &dyn Fn(&str),
     ) -> Result<Applied> {
-        let _lock = matches!(mode, Apply::Rerun)
-            .then(|| self.store.lock())
-            .transpose()?;
-        let (scope, p) = self.store.proposal(id)?;
+        let (scope, mut p) = self.store.proposal(id)?;
+        let _lock = match scope {
+            Scope::Node {
+                run_id: Some(run), ..
+            } if matches!(mode, Apply::Rerun) => {
+                let lock = self.store.lock_run(run)?;
+                // It may have been handled while this waited.
+                p = self.store.proposal(id)?.1;
+                Some(lock)
+            }
+            _ => None,
+        };
         ensure!(
             project.canonicalize()? == scope.project().canonicalize()?,
             "提案不属于当前项目"

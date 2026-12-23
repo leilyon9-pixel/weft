@@ -21,7 +21,7 @@ pub enum Action {
         workflow: Option<PathBuf>,
         text: String,
     },
-    ApplyRerun(i64),
+    ApplyRerun { message: i64, run: i64 },
     Decide {
         run: i64,
         step: i64,
@@ -32,6 +32,20 @@ pub enum Action {
     Rerun(i64, String),
     Resume(i64, bool),
     Stop(i64),
+}
+
+impl Action {
+    /// The run it works on. One that starts a run has none yet.
+    pub fn run(&self) -> Option<i64> {
+        match self {
+            Action::Start(..) | Action::Chat { .. } => None,
+            Action::ApplyRerun { run, .. }
+            | Action::Decide { run, .. }
+            | Action::Rerun(run, _)
+            | Action::Resume(run, _)
+            | Action::Stop(run) => Some(*run),
+        }
+    }
 }
 
 pub struct Job {
@@ -82,7 +96,7 @@ impl Job {
                 }
                 cmd.args(["--message", "-"]).stdin(input(text)?);
             }
-            Action::ApplyRerun(message) => {
+            Action::ApplyRerun { message, .. } => {
                 cmd.arg("apply").arg(message.to_string()).arg("rerun");
             }
             Action::Start(dir, text) => {

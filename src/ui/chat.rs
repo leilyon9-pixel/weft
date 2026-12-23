@@ -632,7 +632,8 @@ impl App {
             Some(_) => self.chat.origin.as_ref().and_then(|(_, run)| *run),
             None => self.work.run_id,
         };
-        let can_replay = shown_run.is_some() && self.job.is_none() && !self.work.busy();
+        let can_replay = shown_run.is_some()
+            && matches!(&scope, Scope::Node { run_id: Some(run), .. } if self.run_idle(*run));
         let idle = !saved.is_some_and(|id| self.chat.replying(id));
         let Some(editor) = self.chat.composer.as_mut() else {
             return;
@@ -844,9 +845,15 @@ impl App {
     fn handle_proposal(&mut self, id: i64, mode: Apply) -> Result<()> {
         self.chat.confirm = None;
         if matches!(mode, Apply::Rerun) {
+            let Some(Scope::Node {
+                run_id: Some(run), ..
+            }) = self.chat.scope
+            else {
+                anyhow::bail!("请从运行记录中打开节点对话后再应用到本次");
+            };
             // The run goes back on the canvas to be watched.
             self.end_preview()?;
-            return self.launch(Action::ApplyRerun(id));
+            return self.launch(Action::ApplyRerun { message: id, run });
         }
         self.settle_typing();
         let project = self.project.clone().context("请选择工程")?;

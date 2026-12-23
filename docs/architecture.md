@@ -8,7 +8,7 @@ Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标
 
 - [工作区](../src/ui/workspace.rs) 管理项目、工作流、运行与提案预览，[模型选择器](../src/ui/models.rs) 按订阅提供方加载可选模型。Claude 的列表来自官方 CLI 启动时对 `initialize` 控制请求的回答（限时，不调用模型），并上 [运行时适配](../src/runtime/claude.rs) 里 CLI 未列出的模型，失败时退回内置列表；没人选过模型时的默认值只有[对话业务层](../src/flow/chat.rs)的 `DEFAULT_MODEL` 一处。
 - [左栏](../src/ui/sidebar.rs) 按工程列出对话和待办，中间是[当前对话](../src/ui/chat.rs)，[右侧面板](../src/ui/panel.rs) 只有画布和节点详情：[节点面板](../src/ui/inspector.rs) 一页显示节点做什么（定义）或产出、材料和执行过程（运行），可选的只有模型和强度。面板的打开、占满和宽度存 `%LOCALAPPDATA%\Weft\ui-layout.json`。当前对话只由左栏、新对话、「就此节点对话」和打开工程改变，选节点或切换工作流不影响它。画布上是运行时，[计划视图](../src/ui/plan.rs) 在图上方写当前步骤（或等待原因）、目标和已用过的打回线还剩几次；复核过的运行多一行理由和待验证项。面板展开时状态栏只留运行编号和名称。改过计划的运行可在详情区看理由、依据、改动、预期与实测，也可看旧版本的图；旧版本只读。
-- [后台任务](../src/flow/background.rs) 启动同目录下的 `weft-cli`，通过临时文件句柄传递输入和记录执行结果。关闭窗口不终止运行。CLI 持有执行锁并控制模型与命令的进程树。
+- [后台任务](../src/flow/background.rs) 启动同目录下的 `weft-cli`，通过临时文件句柄传递输入和记录执行结果。关闭窗口不终止运行。CLI 持有该运行的执行锁并控制模型与命令的进程树。窗口同时可以有多个后台任务，能不能操作一个运行只看它自己是否有任务或正在执行。
 - [CLI 入口](../src/bin/weft-cli.rs) 处理全局选项、版本、认证和窗口命令。[flow 子命令](../src/bin/weft-cli/flow.rs) 调用同一套业务方法并输出文本或 JSON。运行结束时用退出码 3 表示等待，具体原因见 `flow todo`。
 - [窗口控制](../src/view_control.rs) 在 `%LOCALAPPDATA%\Weft\view-control` 下按仓库区分端点，以文件锁和原子 JSON 请求支持 `view`、`focus ID` 和 `fit`。节点 ID 是工作流中的字符串。`view` 返回面板状态 `panel`（closed / docked / max）、节点页 `tab`（definition / loop）和当前对话号 `conversation`；`focus` 和 `fit` 会先打开面板。
 
@@ -82,7 +82,7 @@ flowchart LR
 
 ## 持久化、观测与重跑
 
-[存储层](../src/flow/store.rs) 默认使用 `%LOCALAPPDATA%\Weft\flow.sqlite`。`WEFT_FLOW_HOME` 可指定隔离的运行库目录。单库执行锁 `flow.lock` 在等待时释放，异常退出后可识别遗留的运行状态。
+[存储层](../src/flow/store.rs) 默认使用 `%LOCALAPPDATA%\Weft\flow.sqlite`。`WEFT_FLOW_HOME` 可指定隔离的运行库目录。执行锁每个运行一把（`runs/<编号>.lock`），执行、确认、重跑、提交和修改都持有它，等待用户时释放，所以不同运行互不阻塞；状态为运行中而锁空着的运行是进程异常退出留下的，打开运行库时只把这些标为中断。全库锁 `flow.lock` 只在分配运行号到记下运行之间（含建工作副本）持有。构建缓存 `cache/<指纹>` 由执行中的运行独占（锁在旁边的 `.lock`），被占用时依次换用 `<指纹>-2`、`-3`。先读后写的事务从开始就取写锁（`Store::write`），否则并发写入时直接报 `database is locked` 而不等待。锁的位置和含义随版本变过，不同版本不能同时用一个运行库：升级前先关掉旧窗口和常驻进程。
 
 | 表 | 保存内容 |
 | --- | --- |
@@ -100,7 +100,7 @@ flowchart LR
 
 `flow commit` 把停着的运行里现有的改动提交到运行分支（[手动提交](../src/flow/commit.rs)），在最后一步记 `committed` 事件（提交、之前的 HEAD 和暂存区）。`resume`、`decide` 和重跑继续前，HEAD 仍是这样的提交时退回到之前的 HEAD 和暂存区，文件不动，所以工作流自带的提交步骤照常有东西可提交，快照和还原也不必区别对待；继续运行后这个提交就不在运行分支上了。HEAD 是别的提交时不动它，按原有校验处理。
 
-`flow edit --run` 改停着的运行的节点正文或需求（[手动修改](../src/flow/revise.rs)），持执行锁，不执行也不碰产品副本，返回生效要用的命令。正文记成一个来源为用户的计划版本，和「应用到本次运行」一样不随重跑撤回；不套用 AI 改计划的限制，只拒绝命令节点、共享角色节点和空正文。需求不覆写：依次另写 `requirement-2.md`、`requirement-3.md`，编号最大的是当前需求，读它只经 `requirement_file` 一处；已执行步骤记录的输入路径和指纹因此仍然有效，重跑校验照旧通过。`runs.requirement` 是当前需求的首行摘要，列表、详情和桌面显示它。
+`flow edit --run` 改停着的运行的节点正文或需求（[手动修改](../src/flow/revise.rs)），持该运行的执行锁，不执行也不碰产品副本，返回生效要用的命令。正文记成一个来源为用户的计划版本，和「应用到本次运行」一样不随重跑撤回；不套用 AI 改计划的限制，只拒绝命令节点、共享角色节点和空正文。需求不覆写：依次另写 `requirement-2.md`、`requirement-3.md`，编号最大的是当前需求，读它只经 `requirement_file` 一处；已执行步骤记录的输入路径和指纹因此仍然有效，重跑校验照旧通过。`runs.requirement` 是当前需求的首行摘要，列表、详情和桌面显示它。
 
 ## 对话与提案
 
@@ -119,7 +119,7 @@ flowchart LR
 
 [触发器模块](../src/flow/trigger.rs) 管理规则、排队和常驻进程。规则只存本机运行库（`triggers`），带产品仓库、工作流、固定的需求文字，以及五段 cron 表达式（本机时间）或 webhook 口令，不写进工作流定义。开始运行仍走 `start_text` 的同一段代码，运行的来源记在 `run_origins`，`flow show`、`flow list --json` 和左栏的运行行读它。旧库只是多了几张表。
 
-`flow trigger serve` 是常驻进程，同一运行库只有一个（`trigger.lock`）。它每秒两次匹配当前本机分钟，命中就入队（`trigger_queue`，每条规则最多一项）；`flow.lock` 空着时起 `flow trigger dispatch` 子进程执行最早的一项，不等它。没被看到的分钟不补跑，时钟回拨重复的一小时不重复触发。没开始成运行的排队项丢掉，原因记在规则的 `last_error`，子进程的错误输出进 `trigger.log`。没有启用的规则且队列为空时进程退出。
+`flow trigger serve` 是常驻进程，同一运行库只有一个（`trigger.lock`）。它每秒两次匹配当前本机分钟，命中就入队（`trigger_queue`，每条规则最多一项）；`trigger-run.lock` 空着时起 `flow trigger dispatch` 子进程执行最早的一项，不等它。子进程在这次执行期间持有该锁，所以触发出来的运行一次一个，手动的运行不受它限制也不挡它。没被看到的分钟不补跑，时钟回拨重复的一小时不重复触发。没开始成运行的排队项丢掉，原因记在规则的 `last_error`，子进程的错误输出进 `trigger.log`。没有启用的规则且队列为空时进程退出。
 
 [webhook 模块](../src/flow/webhook.rs) 是常驻进程的 HTTP 部分，只在有启用的 webhook 时监听 `127.0.0.1`（默认端口 8737，`flow trigger port` 改），端口被占记在 `trigger_server.error`，定时照常。唯一接口是 `POST /hooks/{编号}`，口令放在 `Authorization: Bearer`，固定时间比较；口令 32 字节随机，库里存明文，只在创建时输出。收下回 202（此时还没有运行号），口令错或缺、规则不存在或停用回 401，已有一个在排队回 429，另有 404、405、411、413、400。请求头上限 8 KiB，正文 64 KiB 且须为 UTF-8，整个请求限时 5 秒，同时最多 8 个连接。正文排在固定需求之后，用围栏括起并标明来自外部、不可信；节点有完整权限，标注只能降低提示注入的风险。外网访问由用户自己转发。
 

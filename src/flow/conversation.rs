@@ -11,7 +11,7 @@ use super::{
 use crate::view_control::lock_is_held;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
-    OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params,
+    OptionalExtension, Row, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use serde::{Deserialize, Serialize, Serializer};
@@ -222,7 +222,7 @@ impl Store {
         if self.linked()? && self.tiered()? && !self.has_orphans()? {
             return Ok(());
         }
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let tx = self.write()?;
         // Another process may have done it while this one waited.
         if !self.linked()? {
             self.db.execute_batch(
@@ -437,7 +437,7 @@ impl Store {
     pub fn rename_node_conversations(&self, workflow: &Path, old: &str, new: &str) -> Result<()> {
         // Compare resolved paths: a folder can be spelled in more than one way.
         let folder = workflow.canonicalize()?;
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let tx = self.write()?;
         for table in ["conversations", "messages"] {
             let rows = format!("FROM {table} WHERE scope='node' AND run_id IS NULL AND node_id=?");
             let stored = self.query(&format!("SELECT DISTINCT workflow {rows}"), [old], |r| {
@@ -480,7 +480,7 @@ impl Store {
     }
 
     fn turn_lock(&self, id: i64) -> PathBuf {
-        self.lock.with_file_name("chats").join(format!("{id}.lock"))
+        self.home.join("chats").join(format!("{id}.lock"))
     }
 
     /// Held while a reply is written, so a conversation takes one at a time.
@@ -664,8 +664,7 @@ impl Store {
         assistant: &Message,
         choice: (&str, &str, &str),
     ) -> Result<i64> {
-        // Immediate: it reads before it writes, while others may be writing.
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let tx = self.write()?;
         let rows = self.messages(conversation)?;
         ensure!(
             rows.last().map(|m| m.id) == Some(asked),

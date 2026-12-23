@@ -148,7 +148,7 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<Output> {
                 Some(run) => finished(&flow, run),
                 None => Ok(Output::new(
                     json!({"queued": flow.auto_start(id)?.queued, "serving": flow.serving()?}),
-                    "另一个运行正在执行，已排队，由常驻进程稍后开始".into(),
+                    "另一个触发的运行正在执行，已排队，由常驻进程稍后开始".into(),
                 )),
             }
         }
