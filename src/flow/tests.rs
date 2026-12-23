@@ -1053,6 +1053,45 @@ fn loop_nodes() -> Value {
 }
 
 #[test]
+fn a_copy_or_removal_that_strands_the_current_item_says_why() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut original = load(dir.path(), loop_nodes())?;
+    // check is in the loop and passes the item to its command.
+    original
+        .commands
+        .insert("use".into(), vec!["echo".into(), "{run.item}".into()]);
+    let mut view = original.view();
+    let check = view.workflow.nodes.iter_mut().find(|n| n.id == "check");
+    let check = check.context("check")?;
+    check.run = vec!["use".into()];
+    check.reads.push("run.item".into());
+    let original = view.into_workflow()?;
+
+    let error = original.clone().copy_node("check", "again").unwrap_err().to_string();
+    for why in ["复制件在循环外", "读不到当前项", "use"] {
+        assert!(error.contains(why), "缺 {why}：{error}");
+    }
+    // The middle, the list and, for a step before it, the end of the loop.
+    for gone in ["make", "plan"] {
+        let error = original.clone().remove_node(gone).unwrap_err().to_string();
+        for why in ["逐项循环断开", "还在用当前项", "「检查」"] {
+            assert!(error.contains(why), "{gone} 缺 {why}：{error}");
+        }
+    }
+    let mut nodes = json!(original.view().workflow.nodes);
+    nodes[1] = json!({"id":"make","title":"做","kind":"command","reads":["run.item"],"run":["use"]});
+    nodes[2]["run"] = json!(["ok"]);
+    nodes[2]["reads"] = json!(["make.log"]);
+    let mut view = original.view();
+    view.workflow.nodes = serde_json::from_value(nodes)?;
+    view.bodies = original.view().bodies;
+    let ends = view.into_workflow()?;
+    let error = ends.clone().remove_node("check").unwrap_err().to_string();
+    assert!(error.contains("「做」"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn loops_that_cannot_work_are_refused_with_the_reason() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let checked = load(dir.path(), loop_nodes())?;

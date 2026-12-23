@@ -932,6 +932,17 @@ impl Workflow {
             .filter(|n| n.reads.iter().any(|r| r == ITEM) && self.each_of(&n.id).is_none())
             .map(|n| n.id.clone())
             .collect();
+        let using: Vec<String> = outside
+            .iter()
+            .filter_map(|name| self.node(name).ok())
+            .filter(|n| self.item_command(n).is_some())
+            .map(|n| format!("「{}」", n.title))
+            .collect();
+        ensure!(
+            using.is_empty(),
+            "不能删除节点 {id}：删掉后逐项循环断开，这些步骤的命令还在用当前项（{{{ITEM}}}）：{}",
+            using.join("、")
+        );
         for name in &outside {
             self.node_mut(name)?.reads.retain(|r| r != ITEM);
         }
@@ -945,6 +956,19 @@ impl Workflow {
             affected,
             cleared_back_edges,
         })
+    }
+
+    /// The first command of `node` that takes the current item.
+    fn item_command<'a>(&self, node: &'a Node) -> Option<&'a str> {
+        node.run
+            .iter()
+            .chain(&node.commands)
+            .find(|name| {
+                self.commands.get(name.as_str()).is_some_and(|argv| {
+                    argv.iter().flat_map(|a| placeholders(a)).any(|p| p == ITEM)
+                })
+            })
+            .map(String::as_str)
     }
 
     /// Rewrites every output reference `map` gives a new name: reads, bindings,
@@ -1076,6 +1100,11 @@ impl Workflow {
         match &mut node.each {
             Some(each) if each.goto == id => each.goto = new.into(),
             _ => {
+                if let Some(command) = self.item_command(&node) {
+                    bail!(
+                        "不能复制节点 {id}：复制件在循环外，读不到当前项，而它的命令 {command} 在用 {{{ITEM}}}"
+                    );
+                }
                 node.each = None;
                 node.reads.retain(|r| r != ITEM);
             }

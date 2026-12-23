@@ -278,6 +278,34 @@ fn sending_the_run_back_above_the_loop_starts_the_list_over() -> Result<()> {
 }
 
 #[test]
+fn a_run_ended_inside_the_list_is_rerun_on_that_item() -> Result<()> {
+    let mut all = nodes();
+    all[3] = json!({"id":"commit","title":"commit","kind":"agent","reads":["run.item","check.log"],
+        "gives":{"go":{"choices":["next","stop"],"about":"去留"},"why":"理由"},
+        "end":{"when":"go","is":["stop"],"reason":"why"},
+        "each":{"list":"plan.items","goto":"make"}});
+    all[4] = step("done", &["commit.why"], "finish");
+    let lab = lab(all)?;
+    let said = |go: &str| Reply::Call("deliver", json!({"go": go, "why": "好"}));
+    lab.script([said("next"), said("stop")]);
+    assert_eq!(lab.start(0)?["run"]["status"], "完成");
+    let ended = format!("plan {}{}", passed(1), passed(2));
+    assert_eq!(trail(&lab)?, words(&ended));
+
+    lab.script([said("stop")]);
+    lab.invoke(&["rerun", "1", "commit"], 0)?;
+    let again = format!("{ended} commit:2");
+    assert_eq!(trail(&lab)?, words(&again));
+
+    // No longer ending, the list goes on.
+    lab.script([said("next"), said("next")]);
+    lab.invoke(&["rerun", "1", "make"], 0)?;
+    let all = format!("{again} {}{}done", passed(2), passed(3));
+    assert_eq!(trail(&lab)?, words(&all));
+    Ok(())
+}
+
+#[test]
 fn a_person_confirms_each_item() -> Result<()> {
     let mut all = nodes();
     all[3] = json!({"id":"commit","title":"commit","kind":"human","reads":["run.item","check.log"],

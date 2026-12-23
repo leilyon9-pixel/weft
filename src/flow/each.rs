@@ -72,9 +72,15 @@ impl Flow {
         };
         let text = fs::read_to_string(&found.path).context("无法读取清单")?;
         let list = items(&text);
+        // A pass that finished the run did not move the loop on.
         let done = steps
             .iter()
-            .filter(|s| !s.superseded && s.node == end.id && s.status == StepStatus::Passed)
+            .filter(|s| {
+                !s.superseded
+                    && s.node == end.id
+                    && s.status == StepStatus::Passed
+                    && s.ending.is_none()
+            })
             .filter_map(|s| s.item.as_ref())
             .filter(|item| item.each == end.id && item.since == since)
             .map(|item| item.index)
