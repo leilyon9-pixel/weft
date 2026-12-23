@@ -6,6 +6,7 @@ use super::{
     service_tier,
 };
 use crate::{
+    flow::{Task, TaskStatus},
     runner::{Pipe, client_env, probe_combined},
     sys::{command, runtime_dir},
 };
@@ -163,6 +164,27 @@ const SUBSCRIPTION_CONFIG: [&str; 4] = [
     r#"chatgpt_base_url="https://chatgpt.com/backend-api/""#,
 ];
 
+/// Codex only says what is done, so while the turn goes on the first of the
+/// rest is taken to be what it is on.
+fn todo_tasks(items: &Value, ended: bool) -> Vec<Task> {
+    let mut doing = !ended;
+    items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| Task {
+            text: item["text"].as_str().unwrap_or_default().to_owned(),
+            status: if item["completed"] == true {
+                TaskStatus::Done
+            } else if std::mem::take(&mut doing) {
+                TaskStatus::Doing
+            } else {
+                TaskStatus::Todo
+            },
+        })
+        .collect()
+}
+
 pub(crate) fn run(
     req: &Request<'_>,
     outcome: &mut Outcome,
@@ -186,6 +208,9 @@ pub(crate) fn run(
         "project_doc_max_bytes=0",
         "-c",
         "memories.use_memories=false",
+        // Not on by default here; the step's task list comes from it.
+        "-c",
+        "tools.update_plan.enabled=true",
     ]);
     for setting in SUBSCRIPTION_CONFIG {
         cmd.args(["-c", setting]);
@@ -228,26 +253,37 @@ pub(crate) fn run(
         let Ok(event) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        // The task list is reported whole each time it changes.
+        if event["item"]["type"] == "todo_list" {
+            let ended = event["type"] == "item.completed";
+            let tasks = todo_tasks(&event["item"]["items"], ended);
+            (req.emit)(crate::flow::TASKS, crate::flow::tasks_event(&tasks))?;
+            continue;
+        }
         match event["type"].as_str() {
             Some("item.started") => {
                 let item = &event["item"];
                 let id = item["id"].as_str().unwrap_or_default();
                 match item["type"].as_str() {
                     Some("command_execution") => {
-                        let text = item["command"].as_str().unwrap_or_default();
-                        activity(format!("exec {text}").trim_end());
+                        let args = json!({"command": item["command"].as_str().unwrap_or_default()});
+                        activity(&crate::flow::call_label(
+                            "command_execution",
+                            &args,
+                            req.product,
+                        ));
                         (req.emit)(
                             "tool_start",
                             json!({
                                 "toolCallId": id,
                                 "toolName": "command_execution",
-                                "args": {"command": text},
+                                "args": args,
                             }),
                         )?;
                     }
                     Some("mcp_tool_call") => {
                         let tool = item["tool"].as_str().unwrap_or("mcp");
-                        activity(tool);
+                        activity(&crate::flow::call_label(tool, &item["arguments"], req.product));
                         (req.emit)(
                             "tool_start",
                             json!({
@@ -289,14 +325,14 @@ pub(crate) fn run(
                         )?;
                     }
                     Some("web_search") => {
-                        let query = item["query"].as_str().unwrap_or_default();
-                        activity(format!("web_search {query}").trim_end());
+                        let args = json!({"query": item["query"].as_str().unwrap_or_default()});
+                        activity(&crate::flow::call_label("web_search", &args, req.product));
                         (req.emit)(
                             "tool_start",
                             json!({
                                 "toolCallId": id,
                                 "toolName": "web_search",
-                                "args": {"query": query},
+                                "args": args,
                             }),
                         )?;
                     }

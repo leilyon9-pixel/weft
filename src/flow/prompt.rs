@@ -3,10 +3,11 @@
 
 use super::{
     code::fingerprint,
-    definition::{CONSTRAINTS, Node, Workflow},
+    definition::{Agent, CONSTRAINTS, Node, Workflow},
     picture::picture,
     store::{Input, Item, Step},
 };
+use crate::runtime::executor::{self, ExecutorKind};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::json;
@@ -24,7 +25,17 @@ pub struct PromptLayers {
 }
 
 /// `commands` are the node's declared ones by name, as far as they are known.
-pub fn system_for(node: &Node, executor: &str, commands: &BTreeMap<&str, Vec<String>>) -> String {
+pub fn system_for(
+    node: &Node,
+    agent: Option<&Agent>,
+    commands: &BTreeMap<&str, Vec<String>>,
+) -> String {
+    let executor = agent.map_or("auto", |a| a.executor.as_str());
+    let task_list = match agent.map(|a| executor::resolve(&a.executor, &a.model)) {
+        Some(Ok((ExecutorKind::Claude, _))) => Some("TodoWrite"),
+        Some(Ok((ExecutorKind::Codex, _))) => Some("update_plan"),
+        _ => None,
+    };
     let mut text = format!(
         "你执行一条工作流中的一个节点：{}。\n\n\
          - 当前目录是产品代码的一份独立副本。\n\
@@ -41,6 +52,13 @@ pub fn system_for(node: &Node, executor: &str, commands: &BTreeMap<&str, Vec<Str
             for (name, argv) in commands {
                 let _ = writeln!(text, "  - {name}：{}", json!(argv));
             }
+        }
+        if let Some(tool) = task_list {
+            let _ = writeln!(
+                text,
+                "- 用户靠任务清单看进展：开工先用 {tool} 列出这一步要交的每样东西，\
+                 做完一项就更新一项；换到下一件事时说一句话。"
+            );
         }
         text.push_str(
             "- 完成后严格按指定的 JSON Schema 输出全部产出字段（不要输出未声明的多余字段）。\n",
@@ -141,12 +159,8 @@ pub fn layers(
         }
     }
     let task = format!("{role}{bindings}");
-    let executor = workflow
-        .agent(node)
-        .map(|a| a.executor.as_str())
-        .unwrap_or("auto");
     Ok(PromptLayers {
-        system: system_for(node, executor, &declared(workflow, node)),
+        system: system_for(node, workflow.agent(node).ok(), &declared(workflow, node)),
         role,
         bindings,
         task,
@@ -196,12 +210,8 @@ pub fn preview_definition(
         }
     }
     let task = format!("{role}{bindings}");
-    let executor = workflow
-        .agent(node)
-        .map(|a| a.executor.as_str())
-        .unwrap_or("auto");
     Ok(PromptLayers {
-        system: system_for(node, executor, &declared(workflow, node)),
+        system: system_for(node, workflow.agent(node).ok(), &declared(workflow, node)),
         role,
         bindings,
         task,

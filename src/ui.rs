@@ -12,6 +12,7 @@ mod markdown;
 mod models;
 mod panel;
 mod plan;
+mod progress;
 #[cfg(test)]
 mod probe;
 mod route;

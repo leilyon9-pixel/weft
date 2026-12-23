@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
@@ -35,7 +36,14 @@ pub mod layout;
 mod picture;
 pub use picture::{Picture, picture_at};
 mod process;
-pub use process::{Activity, summary};
+pub(crate) use process::label as call_label;
+pub use process::{Activity, is_structured, summary, tool_event};
+mod progress;
+pub(crate) use progress::{TASKS, tasks_event};
+pub use progress::{
+    FileScan, Progress, StepFile, Task, TaskStatus, by_directory, listed_tasks, progress_line,
+    step_path,
+};
 mod prompt;
 mod proposal;
 pub use proposal::preview;
@@ -1046,9 +1054,20 @@ impl Flow {
             .map(|name| Ok((name.as_str(), session.argv(name, inputs, &BTreeMap::new())?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let setup = session.workflow.agent(node)?;
+        // A card tells the list's current item, or failing one the latest call.
+        let doing = RefCell::new(None::<String>);
         agent::run(
             &agent::Job {
-                emit: &|kind, payload| self.store.event(step, kind, payload),
+                emit: &|kind, payload| {
+                    if kind == TASKS {
+                        let task = progress::current_task(&payload);
+                        if let Some(task) = &task {
+                            let _ = self.store.set_activity(step, task);
+                        }
+                        doing.replace(task);
+                    }
+                    self.store.event(step, kind, payload)
+                },
                 executor: &setup.executor,
                 model: &setup.model,
                 effort: &setup.effort,
@@ -1057,7 +1076,7 @@ impl Flow {
                 schema: agent::schema(node),
                 product: &session.product,
                 dir: &dir,
-                system: &prompt::system_for(node, &setup.executor, &commands),
+                system: &prompt::system_for(node, Some(&setup), &commands),
                 prompt,
                 commands,
                 env: &session.env()?,
@@ -1072,7 +1091,9 @@ impl Flow {
                 report(&format!("{} · {text}", node.title));
                 // Progress is only for display, so failing to save it must
                 // not end the step.
-                let _ = self.store.set_activity(step, text);
+                let _ = self
+                    .store
+                    .set_activity(step, doing.borrow().as_deref().unwrap_or(text));
             },
         )?;
         let Some(outputs) = &agent.outputs else {

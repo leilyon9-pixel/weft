@@ -247,11 +247,11 @@ pub(crate) fn run(
                         let info = &u["tool_info"];
                         let state = u["state"].as_str().unwrap_or_default();
                         if state == "ACTIVE" {
-                            let detail = ["Path", "path", "Query", "CommandLine"]
-                                .iter()
-                                .find_map(|k| info["parameters"][*k].as_str())
-                                .unwrap_or_default();
-                            activity(format!("{name} {detail}").trim_end());
+                            activity(&crate::flow::call_label(
+                                name,
+                                &info["parameters"],
+                                req.product,
+                            ));
                             (req.emit)(
                                 "tool_start",
                                 json!({

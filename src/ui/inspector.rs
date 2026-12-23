@@ -472,9 +472,12 @@ impl App {
                 if let Some(index) = clicked {
                     self.gallery.open(shots, index);
                 }
+                if node.kind != Kind::Human {
+                    info.progress.render(ui, &mut self.gallery, &mut self.detail);
+                }
                 ui.add_space(6.);
                 ui.label(title(t, "执行过程", 12.));
-                info.render(ui, &mut self.detail);
+                info.render(ui);
             }
         }
         if node.kind == Kind::Human {
@@ -836,6 +839,114 @@ mod tests {
         assert_eq!(handed_over(&engine, step, COMMENT)?, "版本太旧");
         let outputs = engine.outputs(step)?;
         assert!(!outputs.iter().any(|o| o.name == CONSTRAINTS));
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_is_one_line_that_opens_to_the_whole_of_it() -> Result<()> {
+        let (temp, _dir, _engine, mut app, mut ui) = waiting()?;
+        // Only an agent step calls tools and none can run here, so the record
+        // it would leave is written directly.
+        let db = rusqlite::Connection::open(temp.path().join("home/flow.sqlite"))?;
+        let long = "很长".repeat(3000);
+        for (seq, kind, payload) in [
+            (
+                100,
+                "tool_start",
+                serde_json::json!({"toolCallId":"1","toolName":"Read",
+                    "args":{"file_path":"notes.md"}}),
+            ),
+            (
+                101,
+                "tool_end",
+                serde_json::json!({"toolCallId":"1","toolName":"tool",
+                    "result":{"content":format!("第一行内容\n{long}末尾")}}),
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO step_events(step,seq,kind,payload)
+                 SELECT id, ?1, ?2, ?3 FROM steps WHERE node='check'",
+                rusqlite::params![seq, kind, payload.to_string()],
+            )?;
+        }
+        app.choose_node("check", false)?;
+        ui.settle(&mut app);
+        assert!(ui.shows("读取 notes.md"), "{:?}", ui.labels());
+        assert!(!ui.shows("第一行内容"), "{:?}", ui.labels());
+        let line = ui.find(|text, _| text.contains("读取 notes.md"));
+        ui.click(&mut app, line);
+        assert!(ui.shows("file_path: notes.md"), "{:?}", ui.labels());
+        assert!(ui.shows("第一行内容") && ui.shows("末尾"), "{:?}", ui.labels());
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_step_shows_its_list_and_what_it_has_written() -> Result<()> {
+        let (temp, _dir, _engine, mut app, mut ui) = waiting()?;
+        let db = rusqlite::Connection::open(temp.path().join("home/flow.sqlite"))?;
+        // Only an agent step keeps a list, and none can run here: the command
+        // step is put back into running and given the record one would leave.
+        db.execute(
+            "UPDATE steps SET status=?1, finished=NULL, after='' WHERE node='check'",
+            [weft::flow::StepStatus::Running.as_str()],
+        )?;
+        db.execute(
+            "DELETE FROM step_events WHERE kind='step_end'
+             AND step IN (SELECT id FROM steps WHERE node='check')",
+            [],
+        )?;
+        let tell = |seq: i64, states: [&str; 3]| {
+            let items: Vec<_> = ["读现状", "写方案", "列风险"]
+                .into_iter()
+                .zip(states)
+                .map(|(text, status)| serde_json::json!({"text":text,"status":status}))
+                .collect();
+            db.execute(
+                "INSERT INTO step_events(step,seq,kind,payload)
+                 SELECT id, ?1, 'tasks', ?2 FROM steps WHERE node='check'",
+                rusqlite::params![seq, serde_json::json!({"items":items}).to_string()],
+            )
+        };
+        tell(100, ["doing", "todo", "todo"])?;
+        let product = temp.path().join("home/runs/1/product");
+        fs::write(product.join(".gitignore"), ".scene/\nnode_modules/\n")?;
+        for dir in [".scene/before", "node_modules"] {
+            fs::create_dir_all(product.join(dir))?;
+        }
+        image::RgbaImage::new(4, 4).save(product.join(".scene/before/room.png"))?;
+        fs::write(product.join("node_modules/dependency.js"), "")?;
+        app.choose_node("check", false)?;
+
+        // The files are listed on another thread.
+        let await_shown = |app: &mut App, ui: &mut Probe, wanted: &str| -> Result<()> {
+            let since = std::time::Instant::now();
+            while !ui.shows(wanted) {
+                anyhow::ensure!(
+                    since.elapsed().as_secs() < 30,
+                    "{wanted} {:?}",
+                    ui.labels()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                app.sync_inspector()?;
+                ui.settle(app);
+            }
+            Ok(())
+        };
+        await_shown(&mut app, &mut ui, "文件 · 2 个")?;
+        for shown in ["进展", "第 1 次", "限时 60 分钟", ".scene/before/", "room.png", ".gitignore"] {
+            assert!(ui.shows(shown), "{shown} {:?}", ui.labels());
+        }
+        assert!(!ui.shows("dependency.js"), "{:?}", ui.labels());
+        let mark = |ui: &Probe, icon: &str, task: &str| ui.shows(&format!("{icon}  {task}"));
+        assert!(mark(&ui, icon::CIRCLE_NOTCH, "读现状"), "{:?}", ui.labels());
+        assert!(mark(&ui, icon::CIRCLE_DASHED, "写方案"), "{:?}", ui.labels());
+
+        tell(101, ["done", "doing", "todo"])?;
+        app.sync_inspector()?;
+        ui.settle(&mut app);
+        assert!(mark(&ui, icon::CHECK_CIRCLE, "读现状"), "{:?}", ui.labels());
+        assert!(mark(&ui, icon::CIRCLE_NOTCH, "写方案"), "{:?}", ui.labels());
+        assert!(mark(&ui, icon::CIRCLE_DASHED, "列风险"), "{:?}", ui.labels());
         Ok(())
     }
 

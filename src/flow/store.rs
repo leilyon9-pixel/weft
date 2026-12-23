@@ -385,6 +385,36 @@ impl Store {
         )
     }
 
+    /// The payload of a step's newest event of one kind.
+    pub fn last_event(&self, step: i64, kind: &str) -> Result<Option<Value>> {
+        let payload: Option<String> = self
+            .db
+            .query_row(
+                "SELECT payload FROM step_events WHERE step=? AND kind=? ORDER BY seq DESC LIMIT 1",
+                params![step, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
+    }
+
+    /// When a step started and, once it has, ended, in seconds since 1970. The
+    /// step's own row keeps whole seconds; its first and closing events tell
+    /// them apart more finely. The library keeps local time.
+    pub fn step_times(&self, step: i64) -> Result<(f64, Option<f64>)> {
+        Ok(self.db.query_row(
+            "SELECT unixepoch(COALESCE(
+                 (SELECT created FROM step_events WHERE step=steps.id ORDER BY seq LIMIT 1),
+                 started), 'utc', 'subsec'),
+             CASE WHEN finished IS NOT NULL THEN unixepoch(COALESCE(
+                 (SELECT created FROM step_events WHERE step=steps.id AND kind='step_end'
+                  ORDER BY seq DESC LIMIT 1), finished), 'utc', 'subsec') END
+             FROM steps WHERE id=?",
+            [step],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     /// Moves the single override an older Weft kept for a run into its
     /// versions. Looked for on every open, as an older one brings the table back.
     fn migrate_run_definitions(&self) -> Result<()> {

@@ -10,6 +10,8 @@ use std::{
 };
 
 const PREVIEW_BYTES: usize = 2000;
+/// How many of a directory's files a step lists in text.
+const SHOWN_FILES: usize = 20;
 /// Exit code for a run that now needs the user.
 const WAITING: u8 = 3;
 
@@ -1060,6 +1062,41 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
         for call in step.denied.as_array().into_iter().flatten() {
             let _ = writeln!(text, "被拦 {}", call.as_str().unwrap_or_default());
         }
+        let definition = workflow.node(node).ok();
+        let progress = flow.progress(step, definition)?;
+        // Told apart from the step's own times, which a person's wait has too.
+        let works = definition.is_none_or(|n| n.kind != flow::Kind::Human);
+        let files = match works {
+            // A run whose copy is gone still shows the rest.
+            true => flow.file_scan(run, step)?.run().ok(),
+            false => None,
+        };
+        if works {
+            let _ = writeln!(
+                text,
+                "进展 {}",
+                flow::progress_line(&progress, progress.elapsed_seconds)
+            );
+            for task in &progress.tasks {
+                let state = match task.status {
+                    flow::TaskStatus::Done => "已完成",
+                    flow::TaskStatus::Doing => "进行中",
+                    flow::TaskStatus::Todo => "未开始",
+                };
+                let _ = writeln!(text, "  [{state}] {}", task.text);
+            }
+            for (directory, files) in flow::by_directory(files.as_deref().unwrap_or_default()) {
+                let place = if directory.is_empty() { "." } else { directory };
+                let _ = writeln!(text, "  文件 {place}/ · {} 个", files.len());
+                for file in files.iter().take(SHOWN_FILES) {
+                    let mark = if file.new { "新增" } else { "修改" };
+                    let _ = writeln!(text, "    {mark} {}", file.path);
+                }
+                if files.len() > SHOWN_FILES {
+                    let _ = writeln!(text, "    … 全部见 --json");
+                }
+            }
+        }
         let inputs = flow.inputs(step.id)?;
         let mut shown_inputs = Vec::new();
         for input in &inputs {
@@ -1119,6 +1156,10 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
         }
         let mut value: Value = json!(step);
         value["dir"] = json!(dir);
+        if works {
+            value["progress"] = json!(progress);
+            value["progress"]["files"] = json!(files);
+        }
         value["inputs"] = json!(shown_inputs);
         value["outputs"] = json!(outputs);
         shown.push(value);

@@ -438,6 +438,7 @@ impl App {
     pub(super) fn sync_inspector(&mut self) -> Result<()> {
         self.work.inspect.sync(
             self.db.as_ref(),
+            self.work.run_id,
             self.canvas.selected_id(),
             self.work.view.as_ref(),
             // How the run went says nothing about an earlier version.
