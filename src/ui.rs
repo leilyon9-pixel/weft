@@ -6,6 +6,7 @@ mod chrome;
 mod composer;
 mod design;
 mod edit;
+mod gallery;
 mod inspector;
 mod markdown;
 mod models;
@@ -76,6 +77,8 @@ pub struct App {
     last_error: Option<String>,
     /// A title and monospace text being read in a window.
     detail: Option<(String, String)>,
+    /// Thumbnails of pictures and the large view of them.
+    gallery: gallery::Gallery,
     /// A title and Markdown being read in a window.
     document: Option<(String, String)>,
 }
@@ -128,6 +131,7 @@ impl App {
             status_open: false,
             last_error: None,
             detail: None,
+            gallery: Default::default(),
             document: None,
         };
         if let Ok(dir) = app.layout_dir() {
@@ -333,6 +337,7 @@ impl App {
             self.layout.open = !self.layout.open;
         }
 
+        self.gallery.close_on_escape(ctx);
         self.stop_on_escape(ctx);
         if !ctx.wants_keyboard_input() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -400,6 +405,7 @@ impl App {
             prose_block(ui, "document", body)
         });
         reader(ctx, &mut self.detail, egui::ScrollArea::both(), monospace);
+        self.gallery.show(ctx);
     }
 }
 

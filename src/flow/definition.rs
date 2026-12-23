@@ -147,6 +147,15 @@ pub struct Node {
 pub enum Give {
     Text(String),
     Choice { choices: Vec<String>, about: String },
+    Image { image: String },
+}
+
+impl Give {
+    pub fn about(&self) -> &str {
+        match self {
+            Give::Text(about) | Give::Choice { about, .. } | Give::Image { image: about } => about,
+        }
+    }
 }
 
 /// Finishes the run, as done, when the choice `when` is one of `is`. The text
@@ -955,6 +964,35 @@ impl Workflow {
                     *name = format!("{new}.{output}");
                 }
             }
+        }
+        // A command that writes the node's own outputs names the node, so the
+        // copy takes a copy of it.
+        fn output_of<'a>(node: &str, name: &'a str) -> Option<&'a str> {
+            let (from, output) = split_ref(name)?;
+            (from == node).then_some(output)
+        }
+        for command in &mut node.run {
+            let Some(argv) = self.commands.get(command.as_str()) else {
+                continue;
+            };
+            if !argv.iter().flat_map(|a| placeholders(a)).any(|p| output_of(id, p).is_some()) {
+                continue;
+            }
+            let argv = argv
+                .iter()
+                .map(|arg| {
+                    fill(arg, |name| {
+                        Ok(output_of(id, name)
+                            .map_or_else(|| format!("{{{name}}}"), |out| format!("{{{new}.{out}}}")))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut copy = format!("{command}-{new}");
+            while self.commands.contains_key(&copy) {
+                copy.push('-');
+            }
+            self.commands.insert(copy.clone(), argv);
+            *command = copy;
         }
         self.nodes.push(node);
         self.bodies.insert(new.into(), body);
@@ -1791,6 +1829,13 @@ impl Workflow {
                 if used == CACHE {
                     continue;
                 }
+                // Where a command is to write what its node hands over.
+                if node.kind == Kind::Command
+                    && split_ref(used)
+                        .is_some_and(|(id, out)| id == node.id && node.gives.contains_key(out))
+                {
+                    continue;
+                }
                 if node.kind == Kind::Agent {
                     report(Part::Commands, format!("命令 {name} 引用了 {used}，不能授权给 agent"));
                 } else if !node.reads.iter().any(|r| r == used) {
@@ -1830,14 +1875,19 @@ impl Workflow {
                 }
             }
             Kind::Command | Kind::Human => {
-                if !node.gives.is_empty()
+                if (node.kind == Kind::Human && !node.gives.is_empty())
                     || !node.pass.is_empty()
                     || node.end.is_some()
                     || !node.commands.is_empty()
                     || !node.files.is_empty()
                     || node.agent.is_some()
                 {
-                    report(Part::Node, "gives、pass、end、commands、files 和 agent 只用于 agent 节点".into());
+                    report(Part::Node, "pass、end、commands、files 和 agent 只用于 agent 节点，人工节点没有 gives".into());
+                }
+                if node.kind == Kind::Command
+                    && node.gives.values().any(|give| !matches!(give, Give::Image { .. }))
+                {
+                    report(Part::Gives, "命令节点只能交出图片".into());
                 }
                 if node.kind == Kind::Command && node.run.is_empty() {
                     report(Part::Commands, "没有写要运行的命令".into());
@@ -1850,7 +1900,7 @@ impl Workflow {
             }
         }
         for (name, give) in &node.gives {
-            if !valid_id(name) || name == CHANGES {
+            if !valid_id(name) || name == CHANGES || (node.kind == Kind::Command && name == LOG) {
                 report(Part::Gives, format!("产出不能叫 {name}"));
             }
             if matches!(give, Give::Choice { choices, .. } if choices.is_empty()) {
@@ -1862,6 +1912,9 @@ impl Workflow {
                 None => report(Part::Pass, format!("通过条件用到的 {name} 不在产出里")),
                 Some(Give::Choice { choices, .. }) if !choices.contains(value) => {
                     report(Part::Pass, format!("通过条件 {name} 不可能等于 {value}"));
+                }
+                Some(Give::Image { .. }) => {
+                    report(Part::Pass, format!("通过条件不能用图片产出 {name}"));
                 }
                 Some(_) => {}
             }

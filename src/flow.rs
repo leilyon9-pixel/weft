@@ -31,6 +31,8 @@ mod conversation;
 pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
 mod definition;
 pub mod layout;
+mod picture;
+pub use picture::{Picture, picture_at};
 mod process;
 pub use process::{Activity, summary};
 mod prompt;
@@ -922,7 +924,7 @@ impl Flow {
         let commands = node
             .commands
             .iter()
-            .map(|name| Ok((name.as_str(), session.argv(name, inputs)?)))
+            .map(|name| Ok((name.as_str(), session.argv(name, inputs, &BTreeMap::new())?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let setup = session.workflow.agent(node)?;
         agent::run(
@@ -957,11 +959,27 @@ impl Flow {
         let Some(outputs) = &agent.outputs else {
             return Ok(Verdict::failed("没有交出产出".into()));
         };
-        for name in node.gives.keys() {
+        let dir = dir.join("outputs");
+        let mut refused = None;
+        for (name, give) in &node.gives {
             let text = outputs[name].as_str().context("交付的内容格式有误")?;
-            let file = dir.join("outputs").join(format!("{name}.md"));
-            fs::write(&file, text)?;
+            let file = if let Give::Image { .. } = give {
+                match picture::deliver(&session.product, text, &dir, name) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        refused.get_or_insert(format!("产出 {name}：{error:#}"));
+                        continue;
+                    }
+                }
+            } else {
+                let file = dir.join(format!("{name}.md"));
+                fs::write(&file, text)?;
+                file
+            };
             self.output(step, name, &file)?;
+        }
+        if let Some(reason) = refused {
+            return Ok(Verdict::failed(reason));
         }
         Ok(Verdict::of(node, |name| {
             outputs.get(name).and_then(Value::as_str).unwrap_or_default()
@@ -976,15 +994,19 @@ impl Flow {
         inputs: &[Input],
         report: &dyn Fn(&str),
     ) -> Result<Verdict> {
-        let path = self
-            .step_dir(session.run.id, step)
-            .join("outputs")
-            .join(format!("{LOG}.txt"));
+        let dir = self.step_dir(session.run.id, step).join("outputs");
+        let path = dir.join(format!("{LOG}.txt"));
+        // Where the commands are told to write what the node hands over.
+        let own: BTreeMap<String, PathBuf> = node
+            .gives
+            .keys()
+            .map(|name| (format!("{}.{name}", node.id), dir.join(format!("{name}.png"))))
+            .collect();
         let mut log = File::create(&path)?;
         let env = session.env()?;
         let mut verdict = Ok(Verdict::passed());
         for name in &node.run {
-            let argv = session.argv(name, inputs)?;
+            let argv = session.argv(name, inputs, &own)?;
             report(&format!("{} · {name}", node.title));
             self.store.set_activity(step, name)?;
             writeln!(log, "$ {}", argv.join(" "))?;
@@ -1020,6 +1042,18 @@ impl Flow {
             }
         }
         self.output(step, LOG, &path)?;
+        for name in node.gives.keys() {
+            match picture::keep(&own[&format!("{}.{name}", node.id)]) {
+                Ok(file) => self.output(step, name, &file)?,
+                // Passing without it means the test did not happen. A command
+                // that already failed owes nothing.
+                Err(error) => {
+                    if matches!(&verdict, Ok(v) if v.passed) {
+                        verdict = Err(error.context(format!("产出 {name} 没测成")));
+                    }
+                }
+            }
+        }
         verdict
     }
 
@@ -1099,23 +1133,34 @@ impl Session {
         self.workflow
             .env
             .iter()
-            .map(|(name, value)| Ok((name.clone(), fill(value, |r| self.value(r, &[]))?)))
+            .map(|(name, value)| {
+                Ok((name.clone(), fill(value, |r| self.value(r, &[], &BTreeMap::new()))?))
+            })
             .collect()
     }
 
-    fn argv(&self, name: &str, inputs: &[Input]) -> Result<Vec<String>> {
+    /// `own` are the files the node's commands are to write.
+    fn argv(
+        &self,
+        name: &str,
+        inputs: &[Input],
+        own: &BTreeMap<String, PathBuf>,
+    ) -> Result<Vec<String>> {
         self.workflow.commands[name]
             .iter()
-            .map(|arg| fill(arg, |r| self.value(r, inputs)))
+            .map(|arg| fill(arg, |r| self.value(r, inputs, own)))
             .collect()
     }
 
     /// What a `{reference}` in a command stands for: always a path.
-    fn value(&self, name: &str, inputs: &[Input]) -> Result<String> {
-        let path = match inputs.iter().find(|i| i.name == name) {
-            Some(input) => &input.path,
-            None => &self.cache,
-        };
+    fn value(
+        &self,
+        name: &str,
+        inputs: &[Input],
+        own: &BTreeMap<String, PathBuf>,
+    ) -> Result<String> {
+        let input = inputs.iter().find(|i| i.name == name).map(|i| &i.path);
+        let path = own.get(name).or(input).unwrap_or(&self.cache);
         Ok(path.to_str().context("路径编码错误")?.to_owned())
     }
 }

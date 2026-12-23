@@ -4,12 +4,13 @@
 use super::{
     code::fingerprint,
     definition::{CONSTRAINTS, Node, Workflow},
+    picture::picture,
     store::{Input, Step},
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::json;
-use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write, fs, path::Path};
 
 const CONTENT_LIMIT: usize = 30_000;
 
@@ -229,6 +230,18 @@ fn slot_for_knowledge<'a>(node: &'a Node, file: &str) -> Option<&'a str> {
         .map(|(slot, _)| slot.as_str())
 }
 
+/// What of a file goes into a prompt: its text, or for a picture how to see it.
+fn body(bytes: &[u8]) -> Cow<'_, str> {
+    match picture(bytes) {
+        Some(found) => format!(
+            "（图片，{}。内容不在这里，用看图工具打开上面 path 的文件查看。）",
+            found.mime
+        )
+        .into(),
+        None => String::from_utf8_lossy(bytes),
+    }
+}
+
 pub(super) fn append_input(
     text: &mut String,
     tag: &str,
@@ -250,7 +263,7 @@ fn append_input_slot(
     path: &Path,
 ) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
-    let content = String::from_utf8_lossy(&bytes);
+    let content = body(&bytes);
     let slot_attr = slot.map(|s| format!(" slot=\"{s}\"")).unwrap_or_default();
     let _ = writeln!(
         text,
@@ -285,7 +298,7 @@ fn append_file_slot(
     let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
     let fp = fingerprint(&bytes).unwrap_or_default();
     let short_fp = short_fingerprint(&fp);
-    let content = String::from_utf8_lossy(&bytes);
+    let content = body(&bytes);
     let slot_attr = slot
         .map(|s| format!(" knowledge=\"{s}\""))
         .unwrap_or_default();

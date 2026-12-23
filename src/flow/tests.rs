@@ -953,3 +953,41 @@ fn an_old_single_override_becomes_a_version_and_still_applies() -> Result<()> {
     assert_eq!(flow.plan_version(1)?, 3);
     Ok(())
 }
+
+#[test]
+fn a_command_hands_over_pictures_it_writes_under_its_own_name() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("workflow.json"),
+        json!({"format":1,"name":"图","commands":{"shoot":["shot","{check.shot}"]},
+            "nodes":[{"id":"check","title":"检查","kind":"command","run":["shoot"],
+                "gives":{"shot":{"image":"截图"}}}]})
+        .to_string(),
+    )?;
+    fs::create_dir_all(dir.path().join("nodes"))?;
+    fs::write(dir.path().join("nodes/check.md"), "做事")?;
+    let mut checked = Workflow::load(dir.path())?;
+    checked.copy_node("check", "again")?;
+    checked.validate()?;
+    let copied = &checked.node("again")?.run[0];
+    assert_eq!(checked.commands[copied], ["shot", "{again.shot}"]);
+    checked.rename_output("check", "shot", "screen")?;
+    assert_eq!(checked.commands["shoot"], ["shot", "{check.screen}"]);
+    checked.rename_node("check", "look")?;
+    assert_eq!(checked.commands["shoot"], ["shot", "{look.screen}"]);
+    checked.validate()?;
+
+    let error = load(dir.path(), json!([
+        {"id":"check","title":"检查","kind":"command","run":["commit"],
+         "gives":{"note":"说明","log":{"image":"日志图"}}},
+        {"id":"ask","title":"问","kind":"human","gives":{"shot":{"image":"图"}}},
+        {"id":"make","title":"做","kind":"agent","gives":{"art":{"image":"画"}},"pass":{"art":"x"}},
+    ]))
+    .err()
+    .context("应当被拒绝")?
+    .to_string();
+    for why in ["命令节点只能交出图片", "产出不能叫 log", "人工节点没有 gives", "通过条件不能用图片产出 art"] {
+        assert!(error.contains(why), "缺 {why}：{error}");
+    }
+    Ok(())
+}

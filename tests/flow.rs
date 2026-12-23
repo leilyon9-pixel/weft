@@ -4547,3 +4547,156 @@ fn a_killed_review_is_put_back_as_it_began_and_what_it_found_is_kept() -> Result
     git(&copy, &["rev-parse", "--verify", &format!("{found}-index")])?;
     Ok(())
 }
+
+fn picture_file(path: &Path) -> Result<Vec<u8>> {
+    image::RgbImage::from_pixel(8, 6, image::Rgb([20, 120, 220])).save(path)?;
+    Ok(fs::read(path)?)
+}
+
+#[test]
+fn pictures_reach_the_next_agent_as_the_same_file_and_never_as_text() -> Result<()> {
+    let lab = Lab::new(json!([
+        {"id":"shot","title":"截图","kind":"command","run":["shot"],
+         "gives":{"screen":{"image":"本轮截图"}}},
+        {"id":"draw","title":"作图","kind":"agent","reads":["shot.screen"],
+         "gives":{"target":{"image":"目标图"},"reference":{"image":"参考图"}}},
+        {"id":"look","title":"看图","kind":"agent",
+         "reads":["shot.screen","draw.target","draw.reference"],"gives":{"seen":"看到什么"}},
+    ]))?;
+    lab.redefine(|w| {
+        w["commands"]["shot"] = json!(["node", "-e",
+            "require('fs').copyFileSync('../../../../screen.png', process.argv[1])",
+            "{shot.screen}"]);
+    })?;
+    let screen = picture_file(&lab.path("screen.png"))?;
+    let target = picture_file(&lab.path("target.jpg"))?;
+    let reference = picture_file(&lab.path("reference.webp"))?;
+    lab.script([
+        // Outside the product copy, once absolute and once relative to it.
+        Reply::Call("deliver", json!({"target": lab.path("target.jpg"),
+            "reference": "../../../../reference.webp"})),
+        Reply::Call("deliver", json!({"seen": "蓝色"})),
+    ]);
+    lab.start(0)?;
+
+    let output = |node: &str, name: &str| -> Result<Value> {
+        let shown = lab.invoke(&["show", "1", node], 0)?;
+        shown["steps"][0]["outputs"]
+            .as_array()
+            .context("outputs")?
+            .iter()
+            .find(|o| o["name"] == name)
+            .cloned()
+            .context("没有产出")
+    };
+    let given = [
+        (output("shot", "screen")?, "image/png", "screen.png", &screen),
+        (output("draw", "target")?, "image/jpeg", "target.jpg", &target),
+        (output("draw", "reference")?, "image/webp", "reference.webp", &reference),
+    ];
+    let received = lab.invoke(&["show", "1", "look"], 0)?;
+    let asked = lab.requests.lock().unwrap()[1]["messages"].to_string();
+    for (index, (output, mime, file, bytes)) in given.iter().enumerate() {
+        assert_eq!(output["image"], *mime);
+        assert!(output.get("text").is_none(), "{output}");
+        let path = output["path"].as_str().context("path")?;
+        assert!(path.ends_with(file), "{path}");
+        assert_eq!(fs::read(path)?, **bytes);
+        let input = &received["steps"][0]["inputs"][index];
+        assert_eq!(input["path"], output["path"]);
+        assert_eq!(input["fingerprint"], output["fingerprint"]);
+        assert_eq!(input["image"], *mime);
+        assert!(asked.contains(&format!("（图片，{mime}。")), "{asked}");
+    }
+    assert!(!asked.contains("IHDR") && !asked.contains("JFIF") && !asked.contains('\u{fffd}'));
+    let listed = lab.text(&["show", "1", "shot"])?;
+    assert!(listed.contains("图片 image/png") && !listed.contains("IHDR"), "{listed}");
+
+    // A conversation about the node is told of the pictures the same way.
+    lab.script([Reply::Call("reply", json!({"text": "看到了"}))]);
+    lab.project_flow(
+        &["chat", "workflow", "look", "--run", "1", "--message", "看了什么",
+          "--model", "local/scripted"],
+        0,
+    )?;
+    let asked = lab.requests.lock().unwrap().last().unwrap().to_string();
+    assert!(asked.contains("图片（image/png）") && !asked.contains("IHDR"), "{asked}");
+
+    // A trial takes the pictures along and judges what is delivered.
+    lab.invoke(&["export-case", "1", "look", "--out", "case"], 0)?;
+    for name in ["0-shot.screen.png", "1-draw.target.jpg", "2-draw.reference.webp"] {
+        assert!(lab.path("case/inputs").join(name).is_file(), "{name}");
+    }
+    lab.invoke(&["export-case", "1", "draw", "--out", "drawing"], 0)?;
+    assert!(lab.path("drawing/baseline/target.jpg").is_file());
+    lab.script([Reply::Call("deliver", json!({"target": lab.path("target.jpg"),
+        "reference": "none.png"}))]);
+    let report = lab.invoke(&["try", "--case", "drawing"], 0)?;
+    assert_eq!(report["trial"]["status"], "不通过", "{report}");
+    assert!(report["trial"]["reason"].as_str().unwrap().starts_with("产出 reference：图片文件不存在"));
+    assert!(report["trial"]["outputs"]["target"].as_str().unwrap().starts_with("图片 image/jpeg"));
+    assert!(report["baseline"]["outputs"]["target"].as_str().unwrap().starts_with("图片 image/jpeg"));
+    Ok(())
+}
+
+#[test]
+fn a_missing_or_wrong_picture_says_why() -> Result<()> {
+    let lab = Lab::new(json!([
+        {"id":"shot","title":"截图","kind":"command","run":["shot"],
+         "gives":{"screen":{"image":"本轮截图"}}},
+    ]))?;
+    lab.redefine(|w| {
+        w["commands"]["shot"] = json!(["node", "-e", r#"
+            const fs = require('fs'), lab = '../../../../';
+            const mode = fs.readFileSync(lab + 'mode.txt', 'utf8');
+            if (mode === 'text') fs.writeFileSync(process.argv[1], 'not a picture');
+            if (mode === 'half') fs.copyFileSync(lab + 'screen.png', process.argv[1]);
+            process.exit(mode === 'fail' || mode === 'half' ? 1 : 0);
+        "#, "{shot.screen}"]);
+    })?;
+    picture_file(&lab.path("screen.png"))?;
+    let latest = |mode: &str| -> Result<(Value, bool)> {
+        write(&lab.path("mode.txt"), mode)?;
+        let run = lab.start(3)?;
+        let id = run["run"]["id"].to_string();
+        let step = lab.invoke(&["show", &id, "shot"], 0)?["steps"][0].clone();
+        let kept = step["outputs"].as_array().unwrap().iter().any(|o| o["name"] == "screen");
+        Ok((step, kept))
+    };
+    // Passing without the picture means nothing was tested.
+    for (mode, why) in [("none", "图片文件不存在"), ("text", "不是 PNG、JPEG 或 WebP 图片")] {
+        let (step, kept) = latest(mode)?;
+        assert_eq!(step["status"], "中断");
+        let reason = step["reason"].as_str().unwrap();
+        assert!(reason.starts_with("产出 screen 没测成") && reason.contains(why), "{reason}");
+        assert!(!kept);
+    }
+    // A failing command owes nothing, and what it wrote is still kept.
+    for (mode, written) in [("fail", false), ("half", true)] {
+        let (step, kept) = latest(mode)?;
+        assert_eq!(step["status"], "不通过");
+        assert_eq!(step["reason"], "shot 退出码 1");
+        assert_eq!(kept, written);
+    }
+
+    let lab = Lab::new(json!([
+        {"id":"draw","title":"作图","kind":"agent","reads":["run.requirement"],
+         "gives":{"note":"说明","art":{"image":"画"}}},
+    ]))?;
+    write(&lab.path("note.png"), "text")?;
+    for (run, given, why) in [
+        ("1", "gone.png".to_owned(), "图片文件不存在"),
+        ("2", lab.path("note.png").display().to_string(), "不是 PNG、JPEG 或 WebP 图片"),
+        ("3", String::new(), "没有填图片路径"),
+    ] {
+        lab.script([Reply::Call("deliver", json!({"note": "画好了", "art": given}))]);
+        lab.start(3)?;
+        let step = lab.invoke(&["show", run, "draw"], 0)?["steps"][0].clone();
+        assert_eq!(step["status"], "不通过");
+        let reason = step["reason"].as_str().unwrap();
+        assert!(reason.starts_with("产出 art：") && reason.contains(why), "{reason}");
+        assert_eq!(step["outputs"][0]["name"], "note");
+        assert_eq!(step["outputs"].as_array().unwrap().len(), 1);
+    }
+    Ok(())
+}

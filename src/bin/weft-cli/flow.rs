@@ -1068,10 +1068,29 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
             );
             let mut item = json!(input);
             item["from"] = json!(from);
+            if let Some(found) = flow::picture_at(&input.path) {
+                item["image"] = json!(found.mime);
+            }
             shown_inputs.push(item);
         }
         let mut outputs = Vec::new();
         for output in flow.outputs(step.id)? {
+            let fp = flow::short_fingerprint(&output.fingerprint);
+            // A picture is told by where it is and what it is, not printed.
+            if let Some(found) = flow::picture_at(&output.path) {
+                let _ = writeln!(
+                    text,
+                    "产出 {} · 指纹 {fp} · {}\n图片 {}",
+                    output.name,
+                    output.path.display(),
+                    found.mime
+                );
+                outputs.push(json!({
+                    "name": output.name, "path": output.path, "fingerprint": output.fingerprint,
+                    "image": found.mime,
+                }));
+                continue;
+            }
             let content = fs::read(&output.path)?;
             let content = String::from_utf8_lossy(&content);
             let content = content.trim_end();
@@ -1081,7 +1100,6 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
             } else {
                 ""
             };
-            let fp = flow::short_fingerprint(&output.fingerprint);
             let _ = writeln!(
                 text,
                 "产出 {} · 指纹 {fp} · {}\n{cut}{preview}",

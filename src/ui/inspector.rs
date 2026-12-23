@@ -1,4 +1,5 @@
 use super::*;
+use super::gallery;
 use egui::{Sense, Ui};
 
 use super::background::Action;
@@ -391,10 +392,21 @@ impl App {
                     .iter()
                     .filter(|o| std::fs::metadata(&o.path).map_or(true, |m| m.len() > 0))
                     .collect();
+                // Pictures of both lists, to be compared together.
+                let mut shots = Vec::new();
+                let mut clicked = None;
                 if !outputs.is_empty() {
                     ui.label(title(t, "产出", 12.));
                     for output in outputs {
                         let label = material(&view.workflow, &node.id, &output.name);
+                        if self.gallery.is_picture(&output.path, &output.fingerprint) {
+                            shots.push(gallery::Shot {
+                                caption: label,
+                                path: output.path.clone(),
+                                fingerprint: output.fingerprint.clone(),
+                            });
+                            continue;
+                        }
                         let hover = format!(
                             "{}\n指纹：{}\n路径：{}",
                             output.name,
@@ -408,7 +420,9 @@ impl App {
                         };
                         file_button(ui, &label, &output.path, &hover, open);
                     }
+                    clicked = self.gallery.thumbnails(ui, &shots);
                 }
+                let made = shots.len();
                 if !info.inputs.is_empty() {
                     ui.add_space(6.);
                     ui.label(title(t, "收到的材料", 12.));
@@ -419,6 +433,14 @@ impl App {
                         };
                         let from = weft::flow::source_label(input, &self.work.steps);
                         let suffix = if input.feedback { " · 打回" } else { "" };
+                        if self.gallery.is_picture(&input.path, &input.fingerprint) {
+                            shots.push(gallery::Shot {
+                                caption: format!("{what}{suffix} · {from}"),
+                                path: input.path.clone(),
+                                fingerprint: input.fingerprint.clone(),
+                            });
+                            continue;
+                        }
                         let hover = format!(
                             "{}\n来源：{from}{suffix}\n指纹：{}\n路径：{}",
                             input.name,
@@ -434,6 +456,11 @@ impl App {
                         };
                         file_button(ui, &label, &input.path, &hover, open);
                     }
+                    let received = self.gallery.thumbnails(ui, &shots[made..]);
+                    clicked = clicked.or(received.map(|index| made + index));
+                }
+                if let Some(index) = clicked {
+                    self.gallery.open(shots, index);
                 }
                 ui.add_space(6.);
                 ui.label(title(t, "执行过程", 12.));
@@ -552,9 +579,7 @@ fn material(workflow: &Workflow, node: &str, output: &str) -> String {
         .node(node)
         .ok()
         .and_then(|n| n.gives.get(output))
-        .map(|give| match give {
-            Give::Text(about) | Give::Choice { about, .. } => about.as_str(),
-        })
+        .map(Give::about)
         .filter(|about| !about.is_empty());
     match (about, output) {
         (Some(about), _) => about.to_owned(),

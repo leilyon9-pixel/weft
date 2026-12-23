@@ -7,7 +7,8 @@ use super::{
     Verdict,
     Flow, agent,
     code::{export_tree, fingerprint},
-    definition::{Agent, Kind, Node, Workflow},
+    definition::{Agent, Give, Kind, Node, Workflow},
+    picture::{self, picture_at},
     prompt,
     store::{Input, StepStatus},
 };
@@ -200,9 +201,9 @@ impl Flow {
         let mut case_inputs = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
             let safe_name = sanitize_filename(&input.name);
-            let rel = format!("inputs/{index}-{safe_name}.md");
             let bytes = fs::read(&input.path)
                 .with_context(|| format!("无法读取输入原件 {}", input.path.display()))?;
+            let rel = format!("inputs/{index}-{safe_name}.{}", extension(&bytes));
             let actual_fp = fingerprint(&bytes)?;
             ensure!(
                 actual_fp == input.fingerprint,
@@ -222,9 +223,9 @@ impl Flow {
         let mut baseline_outputs = BTreeMap::new();
         for output in &outputs {
             let safe_name = sanitize_filename(&output.name);
-            let rel = format!("baseline/{safe_name}.md");
             let bytes = fs::read(&output.path)
                 .with_context(|| format!("无法读取产出原件 {}", output.path.display()))?;
+            let rel = format!("baseline/{safe_name}.{}", extension(&bytes));
             fs::write(stage_root.join(&rel), &bytes)?;
             baseline_outputs.insert(output.name.clone(), rel);
         }
@@ -366,7 +367,12 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
     let mut inputs = Vec::new();
     let mut from_labels = BTreeMap::new();
     for (index, item) in case.inputs.iter().enumerate() {
-        let dest = sandbox_inputs.join(format!("{index}-{}.md", sanitize_filename(&item.name)));
+        // The case file's own name keeps the extension that says what it is.
+        let kind = Path::new(&item.file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("md");
+        let dest = sandbox_inputs.join(format!("{index}-{}.{kind}", sanitize_filename(&item.name)));
         fs::copy(options.case_dir.join(&item.file), &dest)?;
         let synthetic_id = (index as i64) + 1;
         from_labels.insert(synthetic_id, item.from.clone());
@@ -437,7 +443,11 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
 
     let mut baseline_outputs = BTreeMap::new();
     for (name, rel) in &case.baseline.outputs {
-        let text = fs::read_to_string(options.case_dir.join(rel)).unwrap_or_default();
+        let path = options.case_dir.join(rel);
+        let text = match picture_at(&path) {
+            Some(found) => format!("图片 {} · {}", found.mime, path.display()),
+            None => fs::read_to_string(&path).unwrap_or_default(),
+        };
         baseline_outputs.insert(name.clone(), text);
     }
     let baseline = BaselineSummary {
@@ -474,17 +484,40 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
             },
             Some(delivered) => {
                 let mut outs = BTreeMap::new();
-                for name in trial_node.gives.keys() {
-                    let value = delivered
+                let mut refused = None;
+                for (name, give) in &trial_node.gives {
+                    let mut value = delivered
                         .get(name)
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    // The sandbox goes away, so a picture is told by what it
+                    // is rather than where it was.
+                    if let Give::Image { .. } = give {
+                        match picture::deliver(&sandbox_product, &value, &sandbox_step, name)
+                            .and_then(|file| Ok(fs::read(file)?))
+                        {
+                            Ok(bytes) => {
+                                let print = fingerprint(&bytes)?;
+                                value = format!(
+                                    "图片 {} · 指纹 {}",
+                                    picture::picture(&bytes).map_or("", |p| p.mime),
+                                    prompt::short_fingerprint(&print)
+                                );
+                            }
+                            Err(error) => {
+                                refused.get_or_insert(format!("产出 {name}：{error:#}"));
+                            }
+                        }
+                    }
                     outs.insert(name.clone(), value);
                 }
-                let verdict = Verdict::of(&trial_node, |name| {
-                    outs.get(name).map(String::as_str).unwrap_or_default()
-                });
+                let verdict = match refused {
+                    Some(reason) => Verdict::failed(reason),
+                    None => Verdict::of(&trial_node, |name| {
+                        outs.get(name).map(String::as_str).unwrap_or_default()
+                    }),
+                };
                 TrialOutcome {
                     status: if verdict.passed {
                         StepStatus::Passed
@@ -588,6 +621,10 @@ fn is_side_effect_command(name: &str, argv: &[String]) -> bool {
         return tokens.iter().skip(1).any(|arg| arg == "publish");
     }
     false
+}
+
+fn extension(content: &[u8]) -> &'static str {
+    picture::picture(content).map_or("md", |found| found.extension)
 }
 
 fn sanitize_filename(name: &str) -> String {

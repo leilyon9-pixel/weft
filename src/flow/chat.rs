@@ -51,6 +51,7 @@ const INSTRUCTIONS: &str = concat!(
     default_model!(),
     r#"","effort":"medium"},"nodes":[{"id":"plan","title":"方案","kind":"agent","reads":["run.requirement"],"gives":{"plan":"方案正文"}},{"id":"approve","title":"确认","kind":"human","reads":["plan.plan"],"on_fail":{"goto":"plan","max":2,"send":["approve.comment"]}},{"id":"check","title":"检查","kind":"command","reads":["approve.constraints"],"run":["version"]}],"commands":{"version":["git","--version"]}}。
 reads 推导依赖，节点 ID 只用英文字母数字及 - _。agent 用 gives 描述交付字段，writes 表示这一步交付代码改动并产生 changes，commands 是写进提示词的项目常用命令，只能引用工作流已定义的命令。human 输出 constraints（通过时生效的补充约束）和 comment（备注或打回意见），command 输出 log。command 节点的命令以退出码 75 结束表示“没测成”（如测试环境崩溃）：运行停下等人，不打回、不计次数；其他非零退出码才是没通过。
+gives 里写成 {"image":"这是什么图"} 的字段交出一张图片（PNG、JPEG 或 WebP）：agent 节点交付时填图片文件的路径；command 节点可以有 gives，但只能是图片，在它的命令参数里用 {本节点ID.产出名} 拿到要写图的路径（不写进 reads），例如节点 check 的命令 ["python","shot.py","{check.shot}"]。下游照常用 节点ID.产出名 读取。
 agent 节点可选 end，让运行提前以某个结论正常结束：{"when":"decision","is":["搁置","不做"],"reason":"why"}。when 是本节点的选项类产出（{"choices":[...],"about":...}），is 是其中会结束运行的取值，reason 是本节点的文字类产出。命中时本步算通过、运行完成、后面的步骤不执行，先于 pass 判断。不要猜测新命令，优先查阅工程文件。
 顶层可选字段 replan（默认 false）：打开后，运行中同一步连续不通过时，默认 agent 先复核，可以只为这次运行改计划；需要有默认 agent。"#
 );
@@ -108,6 +109,9 @@ pub fn chat_choice(
 }
 
 fn snippet(path: &Path) -> String {
+    if let Some(found) = picture_at(path) {
+        return format!("图片（{}）：{}", found.mime, path.display());
+    }
     let read = || -> Result<String> {
         let mut f = File::open(path)?;
         let start = f.metadata()?.len().saturating_sub(3000);

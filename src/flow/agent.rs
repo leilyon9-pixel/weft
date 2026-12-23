@@ -353,6 +353,8 @@ pub(super) fn schema(node: &Node) -> Value {
                 Give::Choice { choices, about } => {
                     json!({"type":"string","enum":choices,"description":about})
                 }
+                Give::Image { image } => json!({"type":"string","description":
+                    format!("{image}（填图片文件的路径：绝对路径，或相对当前目录）")}),
             };
             (name.clone(), field)
         })
