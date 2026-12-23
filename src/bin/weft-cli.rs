@@ -14,6 +14,8 @@ use std::{
 // Kept out of src/bin itself, where Cargo would build it as another program.
 #[path = "weft-cli/flow.rs"]
 mod flow;
+#[path = "weft-cli/trigger.rs"]
+mod trigger;
 
 const HELP: &str = "Weft 命令行
 
@@ -78,6 +80,15 @@ const HELP: &str = "Weft 命令行
   flow resume RUN [--more N] [--allow-extra-usage]
                                  中断、停止或回边用完后继续
   flow stop RUN                    停止运行，之后可用 resume 继续
+
+定时触发 · 规则存在本机运行库，由常驻进程执行
+  flow trigger add WORKFLOW --product PATH --requirement FILE --cron \"分 时 日 月 周\" [--name T]
+                                 按本机时间定时开始，错过的不补跑；FILE 为 - 时读取标准输入
+  flow trigger list                触发器、上次没能开始的原因和常驻进程状态
+  flow trigger enable|disable|delete ID
+  flow trigger fire ID             立即试触发一次
+  flow trigger serve               常驻进程，打开的 Weft 窗口会自动启动它
+  flow trigger stop                让常驻进程退出，已开始的运行照常执行
 
 订阅登录
   auth status [claude|gpt|gemini]  检查订阅 OAuth 状态

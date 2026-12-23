@@ -37,6 +37,8 @@ pub(super) struct Workspace {
     pub preview: Option<i64>,
     pub version: Option<u64>,
     pub poll_at: Option<Instant>,
+    /// When the trigger server was last looked for.
+    served_at: Option<Instant>,
     last_tick: Option<Instant>,
     pub starting: Option<i64>,
     pub follow: bool,
@@ -346,7 +348,21 @@ impl App {
         Ok(())
     }
 
+    /// Starts the server behind the triggers if there are any and it is gone.
+    fn keep_triggers_served(&mut self) -> Result<()> {
+        const EVERY: Duration = Duration::from_secs(10);
+        let Some(db) = self.db.as_ref() else {
+            return Ok(());
+        };
+        if self.work.served_at.is_some_and(|at| at.elapsed() < EVERY) {
+            return Ok(());
+        }
+        self.work.served_at = Some(Instant::now());
+        db.start_server_if_needed()
+    }
+
     pub(super) fn poll_workspace(&mut self, ctx: &egui::Context) -> Result<()> {
+        self.keep_triggers_served()?;
         let Some(project) = self.project.as_deref() else {
             return Ok(());
         };

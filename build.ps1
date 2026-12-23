@@ -12,6 +12,11 @@ try {
     }
     $cargo = (Get-Command cargo.exe -ErrorAction SilentlyContinue).Source
     if (!$cargo) { $cargo = Join-Path $cargoBin 'cargo.exe' }
+    # A trigger server left running holds the program about to be replaced.
+    $built = Join-Path $PSScriptRoot 'target\release\weft-cli.exe'
+    if (Test-Path -LiteralPath $built) {
+        try { & $built flow trigger stop *> $null } catch {}
+    }
     if ($Test) {
         & $cargo @toolchain test --locked --release
     } else {

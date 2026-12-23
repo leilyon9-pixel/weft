@@ -52,6 +52,8 @@ mod role;
 mod score;
 mod store;
 mod trial;
+mod trigger;
+pub use trigger::AutoStart;
 #[cfg(test)]
 mod tests;
 
@@ -70,7 +72,7 @@ pub use role::{
     Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node, find_roles_dir,
 };
 pub use store::{
-    Author, Conclusion, Ending, Input, Item, Outcome, Output, Revision, Run, RunStatus, Step,
+    Author, Conclusion, Ending, Input, Item, Origin, Outcome, Output, Revision, Run, RunStatus, Step,
     StepEvent, StepStatus, Trigger, Wait,
 };
 pub use trial::{Case, TrialOptions, TrialReport, run_trial};
@@ -328,17 +330,35 @@ impl Flow {
         text: &str,
         report: &dyn Fn(&str),
     ) -> Result<i64> {
+        self.start_from(workflow, product, text, None, report)?
+            .context("运行没有开始")
+    }
+
+    /// The one way a run begins. With an `origin` it comes off the trigger
+    /// queue: if the library is busy or the entry is gone, nothing happens.
+    fn start_from(
+        &self,
+        workflow: &Path,
+        product: &Path,
+        text: &str,
+        origin: Option<&Origin>,
+        report: &dyn Fn(&str),
+    ) -> Result<Option<i64>> {
         let source = std::path::absolute(workflow)?;
         let definition = check(&source, Some(product))?;
         let product = crate::sys::git_root(product)?;
         let base = git(&product, &["rev-parse", "HEAD"])?;
-        let summary = text
-            .lines()
-            .map(|line| line.trim_start_matches('#').trim())
-            .find(|line| !line.is_empty())
-            .context("需求是空的")?;
+        let summary = requirement_summary(text)?;
 
-        let _lock = self.store.lock()?;
+        let _lock = match (self.store.lock(), origin) {
+            (Err(_), Some(_)) => return Ok(None),
+            (lock, _) => lock?,
+        };
+        if let Some(origin) = origin
+            && !self.auto_start(origin.trigger)?.queued
+        {
+            return Ok(None);
+        }
         let id = self.store.next_run_id()?;
         let branch = format!("weft/run-{id}");
         git(&product, &["branch", &branch, &base])?;
@@ -347,6 +367,8 @@ impl Flow {
         fs::write(dir.join("requirement.md"), text)?;
         create_worktree(&product, &self.product(id), &base)?;
         git(&self.product(id), &["switch", "--quiet", &branch])?;
+        // Taking the entry off the queue and recording the run go together.
+        let recorded = self.store.db.unchecked_transaction()?;
         self.store.add_run(
             id,
             &definition.name,
@@ -356,12 +378,16 @@ impl Flow {
             &base,
             &branch,
         )?;
+        if let Some(origin) = origin {
+            self.store.set_origin(id, origin)?;
+        }
+        recorded.commit()?;
         report(&format!("运行 #{id} · {}", definition.name));
         if !git(&product, &["status", "--porcelain"])?.is_empty() {
             report("产品仓库有未提交的改动，这次运行看不到它们");
         }
         self.advance(id, StartAt::Next, report)?;
-        Ok(id)
+        Ok(Some(id))
     }
 
     pub fn decide_step(
@@ -1290,6 +1316,14 @@ impl Session {
         let path = own.get(name).or(input).unwrap_or(&self.cache);
         Ok(path.to_str().context("路径编码错误")?.to_owned())
     }
+}
+
+/// The first line of a requirement, enough to recognise a run.
+fn requirement_summary(text: &str) -> Result<&str> {
+    text.lines()
+        .map(|line| line.trim_start_matches('#').trim())
+        .find(|line| !line.is_empty())
+        .context("需求是空的")
 }
 
 /// Loads a workflow and makes sure it could run now. Everything missing is

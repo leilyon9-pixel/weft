@@ -292,11 +292,14 @@ pub(super) fn run_row(ui: &mut Ui, item: &Run, selected: bool, todo: bool) -> eg
         format!("{}:{:02}", secs / 60, secs % 60)
     };
     let state = run_state(item);
-    let trailing = if todo {
+    let mut trailing = if todo {
         state.to_owned()
     } else {
         format!("{state}  {elapsed}")
     };
+    if let Some(origin) = &item.origin {
+        trailing = format!("{} · {trailing}", origin.kind);
+    }
     let dot = match item.status {
         RunStatus::Done => "通过",
         RunStatus::Waiting if item.wait != Some(Wait::Confirm) => "中断",
@@ -306,6 +309,9 @@ pub(super) fn run_row(ui: &mut Ui, item: &Run, selected: bool, todo: bool) -> eg
         "#{} · {}\n{}\n{} · {}\n{}",
         item.id, item.name, item.requirement, item.created, state, item.branch
     );
+    if let Some(origin) = &item.origin {
+        tip = format!("{tip}\n触发器 #{} {}", origin.trigger, origin.name);
+    }
     if let Some(ending) = &item.ending {
         tip = format!("{tip}\n{}", ending.reason);
     }

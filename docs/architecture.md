@@ -111,6 +111,14 @@ flowchart LR
 - 旧版存下的节点提案（`propose_node`）仍能显示，只能忽略；旧版建图提案仍可应用。
 - 写回源定义影响新运行。只应用到一次运行时，运行库记录有效定义并从该节点重跑，初始快照和源文件保持不变。
 
+## 定时触发
+
+[触发器模块](../src/flow/trigger.rs) 管理规则、排队和常驻进程。规则只存本机运行库（`triggers`），带产品仓库、工作流、固定的需求文字和五段 cron 表达式（本机时间），不写进工作流定义。开始运行仍走 `start_text` 的同一段代码，运行的来源记在 `run_origins`，`flow show`、`flow list --json` 和左栏的运行行读它。旧库只是多了几张表。
+
+`flow trigger serve` 是常驻进程，同一运行库只有一个（`trigger.lock`）。它每秒两次匹配当前本机分钟，命中就入队（`trigger_queue`，每条规则最多一项）；`flow.lock` 空着时起 `flow trigger dispatch` 子进程执行最早的一项，不等它。没被看到的分钟不补跑，时钟回拨重复的一小时不重复触发。没开始成运行的排队项丢掉，原因记在规则的 `last_error`，子进程的错误输出进 `trigger.log`。没有启用的规则且队列为空时进程退出。
+
+打开的桌面窗口每 10 秒查一次，需要而没有常驻进程时启动它；进程比窗口活得久。节点和对话里起的进程可能随它们结束被回收，所以 CLI 的 `add` 和 `enable` 不启动它。常驻进程占着 `weft-cli`，`build.ps1` 构建前先 `flow trigger stop`。
+
 ## 验证入口
 
 `./build.ps1` 构建发布程序，`./build.ps1 -Test` 跑完整离线套件。[集成测试](../tests/flow.rs) 使用临时 Git 仓库、回环模型与模拟官方 CLI，断言三家的启动参数。[官方 CLI 实测](../tests/real_cli/mod.rs) 是忽略测试，按需运行 `cargo test --release --test flow -- --ignored real_cli::claude`（或 `real_cli::codex`），分三类，只有第一类能写进实测记录：
