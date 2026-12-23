@@ -39,6 +39,12 @@ flowchart LR
   review -. 失败/report .-> implement
 ```
 
+### 运行中改计划
+
+工作流顶层的 `replan: true`（需要默认 `agent`）让调度器在一处多做一步：非人工节点打回过至少一次、又不通过且还有次数时，先复核计划（[复核模块](../src/flow/replan.rs)），再走回边。结论是沿用、改计划或求助（运行进入「求助」等待，`flow resume` 后直接打回），都要带理由、真实存在的具名产出和预期。改法由引擎校验：定义检查沿用提案模块，另外只允许增加取证步骤、改打回目标和带回材料、给原打回目标及下游的 AI 步骤增加读取和改正文；删步骤、动人工节点、改上限或工作流级字段、新步骤用失败节点及上游没用过的命令都被拒绝，退回模型改一次，仍不过就按原计划走。改道后原来负责修复的节点仍收到这次失败的说明和材料。
+
+复核用默认 agent，以完整权限运行；它对运行副本的改动在结束时还原到失败步骤结束时的状态。过程记在失败步骤的事件里，用量计入运行总量。新计划只用于本次运行，`flow versions RUN [VERSION]` 查看各版本、复核、理由和差异。
+
 ## 节点 Loop 与认证
 
 [认证服务](../src/auth.rs) 负责登录、状态查询、模型列表查询（`auth models`）和复检，并向 CLI、流程预检与模型选择器暴露统一的能力矩阵（文本、图片、工具、命令、结构化交付、取消、用量事件、限流、登录过期、额外用量的 `verified` / `declared` / `unsupported` / `untested` 状态，名称与字段只在运行时适配的一张表里定义）。Codex 的 `exec --json` 不给额度信号，额外用量固定为 `unsupported`。[运行时适配](../src/runtime/mod.rs) 按节点的 `executor` 与模型解析出实际运行时（`claude-cli`、`codex-cli`、`antigravity-cli` 或过渡期的 `pi`），`flow check` 按解析结果报告。`verified` 只来自 [实测记录](../src/runtime/verified.json)：记录含运行时、CLI 版本、日期和通过项，与本机 `--version` 一致才生效，否则为 `untested`。OAuth 准备就绪并不保证请求有剩余额度。
@@ -72,11 +78,11 @@ flowchart LR
 | `conversations` | 对话的范围、标题、模型、强度、更新时间和删除标记 |
 | `messages`、`chat_proposals` | 按对话（`messages.conversation`）保存历史及经过引擎校验的提案标识 |
 | `turn_events` | 对话里每个提问下按序记录的中间说明、工具调用与结果、停止标记 |
-| `run_definitions`、`superseded` | 仅本次生效的定义和被重跑替代的步骤 |
+| `revisions`、`superseded` | 本次运行的计划版本与复核记录（启动时的快照是 v1，不另存）；被重跑替代的步骤 |
 
 工作区轮询 SQLite `data_version`，按步骤序号增量加载事件。[时间线](../src/ui/timeline.rs) 合并连续片段。`flow show RUN NODE --events` 可独立检查同一批事件。
 
-[系统工具](../src/sys.rs) 负责创建 Git worktree。每次运行从产品 HEAD 建立 `weft/run-<编号>` 分支，`runs/<编号>/` 下保存需求、初始工作流、`product` 副本与 `steps` 文件。[代码快照](../src/flow/code.rs) 用独立 Git 索引和 `refs/weft/` 保留树。重跑前校验分支、工作副本和复用材料，恢复目标步骤前的代码与索引，保留此前产出，重新执行后续步骤。外部系统的变更无法由 Git 撤销。
+[系统工具](../src/sys.rs) 负责创建 Git worktree。每次运行从产品 HEAD 建立 `weft/run-<编号>` 分支，`runs/<编号>/` 下保存需求、初始工作流、`product` 副本与 `steps` 文件。[代码快照](../src/flow/code.rs) 用独立 Git 索引和 `refs/weft/` 保留树。重跑前校验分支、工作副本和复用材料，恢复目标步骤前的代码与索引，保留此前产出，重新执行后续步骤。重跑起点之后 AI 做的计划版本一并撤回（保留记录），用户「应用到本次运行」的版本不撤。外部系统的变更无法由 Git 撤销。升级前的 `run_definitions` 在打开运行库时搬进 `revisions` 并删表。
 
 ## 对话与提案
 

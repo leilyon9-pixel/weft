@@ -26,6 +26,8 @@ enum Reply {
     Extra(&'static str, Value),
     Stream,
     Refuse,
+    /// No answer for a long while.
+    Hang,
     /// An HTTP error: status line and body.
     Status(&'static str, Value),
 }
@@ -280,6 +282,7 @@ fn answer(
             false,
         ),
         Some(Reply::Status(status, body)) => error(status, &body.to_string()),
+        Some(Reply::Hang) => return thread::sleep(Duration::from_secs(60)),
         Some(Reply::Refuse) | None => error(
             "400 Bad Request",
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"scripted refusal"}}"#,
@@ -4008,5 +4011,352 @@ fn a_reply_shows_its_process_and_stopping_it_ends_the_model() -> Result<()> {
     let messages = db.messages(id)?;
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[2].message.content, "知道停过");
+    Ok(())
+}
+
+/// Plan, implement, and a check that sends the work back until the greeting is
+/// there, in a workflow that may revise its own plan.
+fn replan_lab(max: u64) -> Result<Lab> {
+    let mut work = implement();
+    work["reads"] = json!(["run.requirement", "plan.log"]);
+    let lab = Lab::new(json!([
+        {"id":"plan","title":"方案","kind":"command","run":["version"]},
+        work,
+        {"id":"check","title":"检查","kind":"command","reads":["implement.changes"],"run":["version","has-hello"],
+         "on_fail":{"goto":"implement","max":max,"send":["check.log"]}},
+    ]))?;
+    lab.redefine(|w| w["replan"] = json!(true))?;
+    Ok(lab)
+}
+
+/// One attempt of the implement node.
+fn greet(text: &str) -> [Reply; 2] {
+    [
+        Reply::Call("write", json!({"path":"greeting.txt","content":text})),
+        deliver(),
+    ]
+}
+
+fn verdict(verdict: &str, evidence: &str, change: Option<&Value>) -> Reply {
+    Reply::Call(
+        "deliver",
+        json!({"verdict":verdict,"reason":"两次都没有写出 hello","evidence":evidence,
+            "expected":"检查通过","change":change.map(Value::to_string).unwrap_or_default()}),
+    )
+}
+
+/// A plan that looks into the failure before fixing it again.
+fn add_diagnosis(workflow: &mut Value) {
+    let nodes = workflow["nodes"].as_array_mut().unwrap();
+    nodes[1]["reads"].as_array_mut().unwrap().push(json!("diagnose.finding"));
+    nodes[2]["on_fail"]["goto"] = json!("diagnose");
+    nodes.push(json!({"id":"diagnose","title":"取证","kind":"agent","reads":["run.requirement"],
+        "gives":{"finding":"失败原因"}}));
+}
+
+fn finding() -> Reply {
+    Reply::Call("deliver", json!({"finding":"写的不是 hello"}))
+}
+
+impl Lab {
+    fn redefine(&self, edit: impl FnOnce(&mut Value)) -> Result<()> {
+        let file = self.path("workflow/workflow.json");
+        let mut workflow: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        edit(&mut workflow);
+        write(&file, &workflow.to_string())
+    }
+
+    fn diagnosis(&self) -> Result<Value> {
+        self.proposal(add_diagnosis, json!({"diagnose":"看日志找原因"}))
+    }
+
+    /// What the reviews of run 1 and the versions from them look like.
+    fn revisions(&self) -> Result<Vec<Value>> {
+        let shown = self.invoke(&["versions", "1"], 0)?;
+        Ok(shown["revisions"].as_array().context("revisions")?.clone())
+    }
+
+    fn asked(&self, index: usize) -> String {
+        self.requests.lock().unwrap()[index].to_string()
+    }
+}
+
+#[test]
+fn repeated_failure_makes_the_run_gather_evidence_and_pass() -> Result<()> {
+    let lab = replan_lab(3)?;
+    let source = fs::read(lab.path("workflow/workflow.json"))?;
+    let change = lab.diagnosis()?;
+    lab.script(greet("hi"));
+    lab.script(greet("hey"));
+    lab.script([verdict("revise", "check.log", Some(&change)), finding()]);
+    lab.script(greet("hello"));
+    let run = lab.start(0)?;
+    assert_eq!(run["run"]["status"], "完成");
+    assert_eq!(run["version"], 2);
+    assert_eq!(lab.requests.lock().unwrap().len(), 8);
+    // The node that used to get the failure still does, and it counts once.
+    let fixed = lab.invoke(&["show", "1", "implement"], 0)?["steps"][2].clone();
+    let cause = lab.invoke(&["show", "1", "diagnose"], 0)?["steps"][0]["cause"].clone();
+    assert_eq!(fixed["cause"], cause);
+    assert!(fixed["inputs"].as_array().unwrap().iter().any(|i| i["name"] == "check.log" && i["feedback"] == true));
+    for index in [5, 6] {
+        assert!(lab.asked(index).contains("没有通过") && lab.asked(index).contains("has-hello 退出码 1"), "{index}");
+    }
+    let check = run["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "check").unwrap();
+    assert_eq!(check["loops"], json!({"used":2,"allowed":3}));
+    // The review's usage is part of the run's.
+    let listed = lab.invoke(&["list"], 0)?;
+    assert_eq!(listed["runs"][0]["usage"]["input"], 8000);
+
+    let revisions = lab.revisions()?;
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0]["verdict"], "改计划");
+    assert_eq!(revisions[0]["source"], "AI");
+    assert_eq!(revisions[0]["version"], 2);
+    let text = lab.text(&["versions", "1"])?;
+    for part in ["v2（基于 v1） · AI · 改计划 · 起于 check#2", "理由 两次都没有写出 hello", "依据 check.log", "预期 检查通过", "改动 新增"] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    assert!(lab.invoke(&["versions", "1", "2"], 0)?["revision"]["diff"].as_str().unwrap().contains("diagnose"));
+    let first = lab.invoke(&["versions", "1", "1"], 0)?;
+    assert_eq!(first["definition"]["workflow"]["nodes"].as_array().unwrap().len(), 3);
+    let events = lab.invoke(&["show", "1", "check", "--events"], 0)?["events"].to_string();
+    assert!(events.contains("review_start") && events.contains("review_end"));
+
+    // The source is untouched and a new run starts from it, with no review.
+    assert_eq!(fs::read(lab.path("workflow/workflow.json"))?, source);
+    lab.script(greet("hello"));
+    let again = lab.start(0)?;
+    assert_eq!(again["version"], 1);
+    assert_eq!(again["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(lab.invoke(&["versions", "2"], 0)?["revisions"], json!([]));
+
+    // Going back to before the change withdraws it and keeps the history.
+    lab.script(greet("hello"));
+    let rerun = lab.invoke(&["rerun", "1", "plan"], 0)?;
+    assert_eq!(rerun["version"], 1);
+    assert_eq!(rerun["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(lab.revisions()?[0]["withdrawn"], true);
+    assert_eq!(lab.invoke(&["show", "1", "diagnose"], 0)?["steps"][0]["superseded"], true);
+    Ok(())
+}
+
+#[test]
+fn changes_a_run_may_not_make_are_refused_and_the_plan_goes_on() -> Result<()> {
+    let mut work = implement();
+    work["reads"] = json!(["run.requirement", "approve.constraints"]);
+    let lab = Lab::new(json!([
+        {"id":"approve","title":"确认","kind":"human","reads":["run.requirement"]},
+        work,
+        {"id":"check","title":"检查","kind":"command","reads":["implement.changes"],"run":["version","has-hello"],
+         "on_fail":{"goto":"implement","max":8,"send":["check.log"]}},
+    ]))?;
+    lab.redefine(|w| w["replan"] = json!(true))?;
+    let edit = |edit: fn(&mut Vec<Value>), bodies: Value| {
+        lab.proposal(|w| edit(w["nodes"].as_array_mut().unwrap()), bodies)
+    };
+    let refused = [
+        // A required step goes.
+        (edit(|n| { n.remove(2); }, json!({}))?, "check.log", "不能删除步骤"),
+        // The approval no longer binds.
+        (edit(|n| n[1]["reads"] = json!(["run.requirement"]), json!({}))?, "check.log", "原有的读取不能减少"),
+        (edit(|n| n[2]["on_fail"]["max"] = json!(99), json!({}))?, "check.log", "只能改打回到哪里"),
+        (edit(|n| n[1]["reads"] = json!(["run.requirement", "approve.constraints", "ghost.text"]), json!({}))?,
+         "check.log", "ghost.text"),
+        // A command neither the failed node nor anything before it has used.
+        (edit(|n| {
+            n[1]["reads"] = json!(["run.requirement", "approve.constraints", "early.log"]);
+            n.push(json!({"id":"early","title":"提前","kind":"command","run":["slow"]}));
+        }, json!({"early":"提前运行"}))?, "check.log", "不能用命令 slow"),
+        // Evidence that is not there.
+        (edit(|_| {}, json!({}))?, "ghost.text", "ghost.text"),
+    ];
+    assert_eq!(lab.start(3)?["run"]["wait"], "确认");
+    lab.script(greet("hi"));
+    for (change, evidence, _) in &refused {
+        lab.script(greet("hi"));
+        // Sent back once, then refused for good.
+        lab.script([verdict("revise", evidence, Some(change)), verdict("revise", evidence, Some(change))]);
+    }
+    lab.script(greet("hello"));
+    let run = lab.invoke(&["decide", "1", "pass"], 0)?;
+    assert_eq!(run["run"]["status"], "完成");
+    assert_eq!(run["version"], 1);
+    let revisions = lab.revisions()?;
+    assert_eq!(revisions.len(), refused.len());
+    for (revision, (_, _, why)) in revisions.iter().zip(&refused) {
+        assert_eq!(revision["verdict"], "拒绝", "{revision}");
+        assert!(revision["version"].is_null());
+        assert!(revision["reason"].as_str().unwrap().contains(why), "{why}: {revision}");
+    }
+    // The second answer was asked for with the reason the first was refused.
+    assert!(lab.asked(5).contains("没有通过校验") && lab.asked(5).contains("不能删除步骤"));
+    Ok(())
+}
+
+#[test]
+fn a_cut_review_and_a_cut_new_step_continue_without_doing_things_twice() -> Result<()> {
+    let lab = replan_lab(3)?;
+    let change = lab.diagnosis()?;
+    lab.script(greet("hi"));
+    lab.script(greet("hey"));
+    lab.script([Reply::Refuse]);
+    assert_eq!(lab.start(3)?["run"]["wait"], "中断");
+    let todo = lab.invoke(&["todo"], 0)?;
+    assert_eq!(todo["items"][0]["review"]["verdict"], "中断", "{todo}");
+
+    // The review is done again, and then the new step is cut short.
+    lab.script([verdict("revise", "check.log", Some(&change)), Reply::Refuse]);
+    let run = lab.invoke(&["resume", "1"], 3)?;
+    assert_eq!(run["run"]["wait"], "中断");
+    assert_eq!(run["version"], 2);
+
+    lab.script([finding()]);
+    lab.script(greet("hello"));
+    let run = lab.invoke(&["resume", "1"], 0)?;
+    let verdicts: Vec<_> = lab.revisions()?.iter().map(|r| r["verdict"].clone()).collect();
+    assert_eq!(verdicts, ["中断", "改计划"]);
+    assert_eq!(run["version"], 2);
+    let attempts = |node: &str| -> Result<usize> {
+        Ok(lab.invoke(&["show", "1", node], 0)?["steps"].as_array().unwrap().len())
+    };
+    assert_eq!((attempts("check")?, attempts("implement")?, attempts("diagnose")?), (3, 3, 2));
+    Ok(())
+}
+
+#[test]
+fn a_stopped_review_is_redone_help_waits_and_no_progress_stops_with_evidence() -> Result<()> {
+    let lab = replan_lab(3)?;
+    lab.script(greet("hi"));
+    lab.script(greet("hey"));
+    lab.script([Reply::Hang]);
+    let mut child = lab.command(&START).stdout(Stdio::null()).spawn()?;
+    let started = Instant::now();
+    while lab.requests.lock().unwrap().len() < 5 {
+        ensure!(started.elapsed() < Duration::from_secs(30), "复核没有开始");
+        thread::sleep(Duration::from_millis(50));
+    }
+    lab.invoke(&["stop", "1"], 0)?;
+    assert_eq!(child.wait()?.code(), Some(1));
+    assert_eq!(lab.invoke(&["show", "1"], 0)?["run"]["status"], "已停止");
+
+    lab.script([verdict("help", "check.log", None)]);
+    let run = lab.invoke(&["resume", "1"], 3)?;
+    assert_eq!(run["run"]["wait"], "求助");
+    let todo = lab.invoke(&["todo"], 0)?;
+    assert_eq!(todo["items"][0]["action"], "处理后 flow resume 1，按当前计划打回");
+    assert_eq!(todo["items"][0]["review"]["evidence"][0]["name"], "check.log");
+
+    // Resuming goes straight back: the next request is the fix itself. The
+    // failure after it is reviewed anew.
+    lab.script(greet("hi"));
+    lab.script([verdict("continue", "check.log", None)]);
+    lab.script(greet("hi"));
+    let run = lab.invoke(&["resume", "1"], 3)?;
+    assert_eq!(run["run"]["wait"], "回边用完");
+    let verdicts: Vec<_> = lab.revisions()?.iter().map(|r| r["verdict"].clone()).collect();
+    assert_eq!(verdicts, ["中断", "求助", "沿用"]);
+    let todo = lab.invoke(&["todo"], 0)?;
+    assert_eq!(todo["items"][0]["review"]["reason"], "两次都没有写出 hello");
+    assert!(todo["items"][0]["review"]["evidence"][0]["path"].is_string());
+    Ok(())
+}
+
+#[test]
+fn a_rerun_withdraws_the_ai_plan_and_keeps_what_the_user_applied() -> Result<()> {
+    let lab = replan_lab(3)?;
+    let change = lab.diagnosis()?;
+    lab.script(greet("hi"));
+    lab.script(greet("hey"));
+    lab.script([verdict("revise", "check.log", Some(&change)), finding()]);
+    lab.script(greet("hello"));
+    lab.start(0)?;
+    lab.script([Reply::Call(
+        "propose_workflow",
+        lab.proposal(add_diagnosis, json!({"diagnose":"看日志找原因","implement":"用户改过的说明"}))?,
+    )]);
+    let draft = lab.project_flow(
+        &["chat", "workflow", "implement", "--run", "1", "--model", "local/scripted", "--message", "改说明"],
+        0,
+    )?;
+    lab.script(greet("hello"));
+    let applied = lab.project_flow(&["apply", &draft["id"].to_string(), "rerun"], 0)?;
+    assert_eq!(applied["version"], 3);
+
+    lab.script([finding()]);
+    lab.script(greet("hello"));
+    let rerun = lab.invoke(&["rerun", "1", "plan"], 0)?;
+    assert_eq!(rerun["version"], 3);
+    let revisions = lab.revisions()?;
+    assert_eq!((&revisions[0]["source"], &revisions[0]["withdrawn"]), (&json!("AI"), &json!(true)));
+    assert_eq!((&revisions[1]["source"], &revisions[1]["withdrawn"]), (&json!("用户"), &json!(false)));
+    assert_eq!(revisions[1]["parent"], 2);
+    Ok(())
+}
+
+#[test]
+fn what_a_review_changes_in_the_copy_is_put_back() -> Result<()> {
+    let lab = replan_lab(2)?;
+    lab.redefine(|w| {
+        w["agent"] = json!({"executor":"claude","model":"anthropic/claude-haiku-5-5","effort":"high"});
+        for node in w["nodes"].as_array_mut().unwrap() {
+            if node["kind"] == "agent" {
+                node["agent"] = json!({"executor":"pi","model":"local/scripted","effort":"off"});
+            }
+        }
+    })?;
+    let claude = lab.path("reviewer.mjs");
+    write(
+        &claude,
+        r#"
+        import { readFileSync, writeFileSync, existsSync } from "node:fs";
+        import { execFileSync } from "node:child_process";
+        const args = process.argv.slice(2);
+        if (args[0] === "auth") {
+            console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty"}));
+            process.exit(0);
+        }
+        readFileSync(0, "utf8");
+        const git = (...a) => execFileSync("git", ["-c","user.name=r","-c","user.email=r@localhost","-c","commit.gpgsign=false", ...a]);
+        writeFileSync("greeting.txt", "hello from the reviewer\n");
+        writeFileSync("extra.txt", "x\n");
+        git("add", "-A");
+        git("commit", "-qm", "review");
+        writeFileSync("unstaged.txt", "y\n");
+        const failed = new URL("failed", import.meta.url);
+        if (!existsSync(failed)) {
+            writeFileSync(failed, "");
+            console.log(JSON.stringify({type:"result", is_error:true, result:"boom"}));
+            process.exit(1);
+        }
+        console.log(JSON.stringify({type:"system", subtype:"init", apiKeySource:"none"}));
+        console.log(JSON.stringify({type:"result", is_error:false, stop_reason:"end_turn", total_cost_usd:0,
+            usage:{input_tokens:1, output_tokens:1},
+            structured_output:{verdict:"continue", reason:"r", evidence:"check.log", expected:"e", change:""}}));
+    "#,
+    )?;
+    let flow = |args: &[&str], code: i32| -> Result<Value> {
+        let output = lab.command(args).env("WEFT_CLAUDE", &claude).output()?;
+        ensure!(output.status.code() == Some(code), "{}", String::from_utf8_lossy(&output.stdout));
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let copy = lab.path("home/runs/1/product");
+    let untouched = || -> Result<()> {
+        assert_eq!(fs::read_to_string(copy.join("greeting.txt"))?, "hey");
+        assert!(!copy.join("extra.txt").exists() && !copy.join("unstaged.txt").exists());
+        assert_eq!(git(&copy, &["rev-parse", "HEAD"])?, git(&lab.path("product"), &["rev-parse", "HEAD"])?);
+        assert_eq!(git(&copy, &["diff", "--cached", "--name-only"])?, "");
+        Ok(())
+    };
+    lab.script(greet("hi"));
+    lab.script(greet("hey"));
+    assert_eq!(flow(&START, 3)?["run"]["wait"], "中断");
+    untouched()?;
+    // Fixing nothing leaves the check failing until the attempts run out.
+    lab.script([deliver()]);
+    assert_eq!(flow(&["resume", "1"], 3)?["run"]["wait"], "回边用完");
+    untouched()?;
+    let events = lab.invoke(&["show", "1", "check", "--events"], 0)?["events"].to_string();
+    assert!(events.contains("review_reverted") && events.contains("extra.txt"), "{events}");
     Ok(())
 }

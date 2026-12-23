@@ -895,3 +895,53 @@ fn conversations_saved_before_service_tiers_are_upgraded() -> Result<()> {
     assert_eq!(new.service_tier, "fast");
     Ok(())
 }
+
+#[test]
+fn an_old_single_override_becomes_a_version_and_still_applies() -> Result<()> {
+    use super::Flow;
+    use super::store::*;
+    let home = tempfile::tempdir()?;
+    let path = home.path();
+    let db = Store::open(path)?;
+    db.add_run(1, "old", path, path, "task", "base", "branch")?;
+    db.set_run(1, RunStatus::Done, None)?;
+    drop(db);
+    let snapshot = path.join("runs/1/workflow");
+    let workflow = load(
+        &snapshot,
+        json!([{"id":"a","title":"A","kind":"human"}]),
+    )?;
+    let mut view = workflow.view();
+    view.workflow.nodes[0].title = "改过".into();
+    // As an older Weft keeps it.
+    let old = |view: &super::WorkflowView| -> Result<()> {
+        let db = rusqlite::Connection::open(path.join("flow.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE run_definitions(run INTEGER PRIMARY KEY REFERENCES runs(id),view_json TEXT NOT NULL);",
+        )?;
+        db.execute(
+            "INSERT INTO run_definitions VALUES(1,?)",
+            [serde_json::to_string(view)?],
+        )?;
+        Ok(())
+    };
+    old(&view)?;
+    // Two processes opening at once move it only once.
+    std::thread::scope(|scope| {
+        let opening = [(); 2].map(|_| scope.spawn(|| Flow::open_in(path.into()).map(drop)));
+        opening.map(|t| t.join().unwrap()).into_iter().collect::<Result<Vec<_>>>()
+    })?;
+    let flow = Flow::open_in(path.into())?;
+    assert_eq!(flow.workflow(1)?.nodes[0].title, "改过");
+    assert_eq!(flow.definition(1, 1)?.nodes[0].title, "A");
+    assert_eq!(flow.revisions(1)?.len(), 1);
+    assert_eq!(flow.plan_version(1)?, 2);
+    drop(flow);
+
+    view.workflow.nodes[0].title = "又改".into();
+    old(&view)?;
+    let flow = Flow::open_in(path.into())?;
+    assert_eq!(flow.workflow(1)?.nodes[0].title, "又改");
+    assert_eq!(flow.plan_version(1)?, 3);
+    Ok(())
+}
