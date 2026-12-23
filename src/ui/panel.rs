@@ -155,8 +155,10 @@ impl App {
         let t = theme(ui.ctx());
         // A proposal not yet saved has nothing to inspect or edit.
         let editable = self.work.dir.is_some();
-        let chosen =
-            editable && (self.canvas.selected_edge.is_some() || self.canvas.selected.is_some());
+        let chosen = editable
+            && (self.canvas.selected_edge.is_some()
+                || self.canvas.selected.is_some()
+                || self.work.change_open);
         // A docked panel cannot hold a node or a wire and the new-run box both.
         let composer = self.layout.max || !chosen;
         if chosen || editable && self.work.run_id.is_some() {
@@ -194,6 +196,10 @@ impl App {
 
     fn detail_area(&mut self, ui: &mut Ui) {
         ui.set_min_size(ui.available_size());
+        let nothing = self.canvas.selected_edge.is_none() && self.canvas.selected.is_none();
+        if self.work.change_open || self.work.shown.is_some() && nothing {
+            return self.plan_changes(ui);
+        }
         match self.canvas.selected_edge.clone() {
             Some(edge) => self.edge_editor(ui, edge),
             None => self.node_detail(ui),

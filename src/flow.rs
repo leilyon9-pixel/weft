@@ -52,11 +52,12 @@ pub use definition::{
     Part, REQUIREMENT, Removal, Workflow, WorkflowEntry, WorkflowView, discover,
 };
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
+pub use replan::changed_nodes;
 pub use role::{
     Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node, find_roles_dir,
 };
 pub use store::{
-    Author, Conclusion, Input, Output, Revision, Run, RunStatus, Step, StepEvent, StepStatus,
+    Author, Conclusion, Input, Outcome, Output, Revision, Run, RunStatus, Step, StepEvent, StepStatus,
     Trigger, Wait,
 };
 pub use trial::{Case, TrialOptions, TrialReport, run_trial};
@@ -231,7 +232,12 @@ impl Flow {
 
     /// Reviews of the run's plan and the versions it has had, oldest first.
     pub fn revisions(&self, run: i64) -> Result<Vec<Revision>> {
-        self.store.revisions(run)
+        let mut revisions = self.store.revisions(run)?;
+        let steps = self.steps(run)?;
+        for revision in &mut revisions {
+            revision.outcome = replan::outcome(revision, &steps);
+        }
+        Ok(revisions)
     }
 
     /// What the run has used, on its steps and on reviewing its plan.

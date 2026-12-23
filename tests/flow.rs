@@ -4113,8 +4113,9 @@ fn repeated_failure_makes_the_run_gather_evidence_and_pass() -> Result<()> {
     assert_eq!(revisions[0]["verdict"], "改计划");
     assert_eq!(revisions[0]["source"], "AI");
     assert_eq!(revisions[0]["version"], 2);
+    assert_eq!(revisions[0]["outcome"], "通过");
     let text = lab.text(&["versions", "1"])?;
-    for part in ["v2（基于 v1） · AI · 改计划 · 起于 check#2", "理由 两次都没有写出 hello", "依据 check.log", "预期 检查通过", "改动 新增"] {
+    for part in ["v2（基于 v1） · AI · 改计划 · 起于 check#2", "理由 两次都没有写出 hello", "依据 check.log", "预期 检查通过", "实测 通过", "改动 新增"] {
         assert!(text.contains(part), "{part}\n{text}");
     }
     assert!(lab.invoke(&["versions", "1", "2"], 0)?["revision"]["diff"].as_str().unwrap().contains("diagnose"));
@@ -4137,6 +4138,7 @@ fn repeated_failure_makes_the_run_gather_evidence_and_pass() -> Result<()> {
     assert_eq!(rerun["version"], 1);
     assert_eq!(rerun["nodes"].as_array().unwrap().len(), 3);
     assert_eq!(lab.revisions()?[0]["withdrawn"], true);
+    assert!(lab.revisions()?[0]["outcome"].is_null());
     assert_eq!(lab.invoke(&["show", "1", "diagnose"], 0)?["steps"][0]["superseded"], true);
     Ok(())
 }
@@ -4210,6 +4212,8 @@ fn a_cut_review_and_a_cut_new_step_continue_without_doing_things_twice() -> Resu
     let run = lab.invoke(&["resume", "1"], 3)?;
     assert_eq!(run["run"]["wait"], "中断");
     assert_eq!(run["version"], 2);
+    // The failed node has not run again yet.
+    assert_eq!(lab.revisions()?[1]["outcome"], "待验证");
 
     lab.script([finding()]);
     lab.script(greet("hello"));
@@ -4358,6 +4362,23 @@ fn what_a_review_changes_in_the_copy_is_put_back() -> Result<()> {
     untouched()?;
     let events = lab.invoke(&["show", "1", "check", "--events"], 0)?["events"].to_string();
     assert!(events.contains("review_reverted") && events.contains("extra.txt"), "{events}");
+    Ok(())
+}
+
+#[test]
+fn a_new_plan_that_does_not_help_is_reported_as_still_failing() -> Result<()> {
+    let lab = replan_lab(3)?;
+    let change = lab.diagnosis()?;
+    lab.script(greet("hi"));
+    lab.script(greet("hey"));
+    lab.script([verdict("revise", "check.log", Some(&change)), finding()]);
+    lab.script(greet("hi"));
+    lab.script([verdict("help", "check.log", None)]);
+    assert_eq!(lab.start(3)?["run"]["wait"], "求助");
+    let revisions = lab.revisions()?;
+    assert_eq!(revisions[0]["outcome"], "仍不通过");
+    // A look that changed nothing has nothing to verify.
+    assert!(revisions[1]["outcome"].is_null());
     Ok(())
 }
 

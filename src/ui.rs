@@ -10,6 +10,7 @@ mod inspector;
 mod markdown;
 mod models;
 mod panel;
+mod plan;
 #[cfg(test)]
 mod probe;
 mod route;
@@ -70,6 +71,8 @@ pub struct App {
     /// The layout as last written to disk.
     saved_layout: panel::Layout,
     status: String,
+    /// Whether the panel was open when `status` was last worked out for it.
+    status_open: bool,
     last_error: Option<String>,
     /// A title and monospace text being read in a window.
     detail: Option<(String, String)>,
@@ -122,6 +125,7 @@ impl App {
             layout: Default::default(),
             saved_layout: Default::default(),
             status: "未加载工作流".into(),
+            status_open: false,
             last_error: None,
             detail: None,
             document: None,
@@ -129,6 +133,7 @@ impl App {
         if let Ok(dir) = app.layout_dir() {
             app.layout = panel::Layout::load(&dir);
             app.saved_layout = app.layout.clone();
+            app.status_open = app.layout.open;
         }
         if let Some(path) = start {
             if let Err(error) = app.open(&path) {
@@ -338,6 +343,7 @@ impl App {
                 self.canvas.selected = None;
                 self.canvas.selected_edge = None;
                 self.canvas.connect_from = None;
+                self.work.change_open = false;
                 self.work.follow = false;
                 self.work.inspect = Default::default();
             }
@@ -348,6 +354,11 @@ impl App {
             if self.layout.open {
                 self.editing_keys(ctx);
             }
+        }
+        // With the canvas out, the run is described there.
+        if self.status_open != self.layout.open {
+            self.status_open = self.layout.open;
+            self.update_status();
         }
         self.status_bar(ctx);
         if self.show_left {

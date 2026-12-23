@@ -45,6 +45,8 @@ struct Card {
     status: String,
     caption: String,
     activity: String,
+    /// How the node differs from the plan's version before, if it does.
+    mark: &'static str,
     origin: Pos2,
 }
 
@@ -188,6 +190,7 @@ impl Canvas {
                 kind: node.kind,
                 caption,
                 activity: String::new(),
+                mark: "",
                 status: "未运行".into(),
                 origin: Pos2::ZERO,
             });
@@ -208,10 +211,7 @@ impl Canvas {
                     continue;
                 }
                 let x = (column as f32 - (layer.len() - 1) as f32 / 2.) * COLUMN;
-                card.origin = pos2(x, row as f32 * ROW);
-                while taken.iter().any(|r| r.intersects(card.rect().expand(8.))) {
-                    card.origin.x += COLUMN;
-                }
+                card.origin = clear_of(pos2(x, row as f32 * ROW), &taken);
                 taken.push(card.rect());
             }
         }
@@ -237,6 +237,24 @@ impl Canvas {
         }
         canvas.fit = true;
         canvas
+    }
+
+    /// Marks the nodes that are new (true) or changed (false).
+    pub(super) fn mark(&mut self, changed: &std::collections::BTreeMap<String, bool>) {
+        for card in &mut self.cards {
+            card.mark = match changed.get(&card.id) {
+                Some(true) => "新增",
+                Some(false) => "改动",
+                None => "",
+            };
+        }
+    }
+
+    /// Cards of an earlier version say nothing about how the run stands.
+    pub(super) fn historic(&mut self) {
+        for card in &mut self.cards {
+            card.status.clear();
+        }
     }
 
     pub(super) fn update_steps(&mut self, view: &WorkflowView, steps: &[Step]) {
@@ -1079,6 +1097,70 @@ impl Canvas {
     }
 }
 
+/// The first place from `origin` rightwards where a card meets none of the
+/// taken ones.
+fn clear_of(mut origin: Pos2, taken: &[Rect]) -> Pos2 {
+    let card = |at| Rect::from_min_size(at, CARD).expand(8.);
+    while taken.iter().any(|r| r.intersects(card(origin))) {
+        origin.x += COLUMN;
+    }
+    origin
+}
+
+/// Where the nodes of the last of `chain`, a plan's versions from the first,
+/// go. Each version keeps the places of the one before and only finds room for
+/// its new nodes, next to what reads them. What the user placed always holds.
+pub(super) fn versions_layout(chain: &[WorkflowView], saved: &layout::Layout) -> layout::Layout {
+    let Some((first, later)) = chain.split_first().filter(|(_, later)| !later.is_empty()) else {
+        return saved.clone();
+    };
+    let mut first = first.clone();
+    first.layout = saved.clone();
+    let mut places = Canvas::from_view(&first).positions();
+    let point = |&[x, y]: &[i32; 2]| pos2(x as f32, y as f32);
+    for view in later {
+        let workflow = &view.workflow;
+        places.extend(saved.iter().map(|(id, at)| (id.clone(), *at)));
+        let mut taken: Vec<_> = workflow
+            .nodes
+            .iter()
+            .filter_map(|node| places.get(&node.id))
+            .map(|at| Rect::from_min_size(point(at), CARD))
+            .collect();
+        // Last first, so that what reads a new node already has its place.
+        let order = workflow.order();
+        for node in order.iter().rev() {
+            if places.contains_key(&node.id) {
+                continue;
+            }
+            let reader = order
+                .iter()
+                .filter(|n| workflow.sources(n).contains(node.id.as_str()))
+                .find_map(|n| places.get(&n.id));
+            let source = workflow
+                .sources(node)
+                .into_iter()
+                .filter_map(|id| places.get(id))
+                .max_by_key(|at| at[1]);
+            // The row above the reader, but never above what the new node reads.
+            let near = match (reader, source) {
+                (Some(to), Some(from)) => {
+                    let mut at = point(to);
+                    at.y = (at.y - ROW).max(point(from).y);
+                    at
+                }
+                (Some(to), None) => point(to) - vec2(0., ROW),
+                (None, Some(from)) => point(from) + vec2(0., ROW),
+                (None, None) => Pos2::ZERO,
+            };
+            let at = clear_of(near, &taken);
+            taken.push(Rect::from_min_size(at, CARD));
+            places.insert(node.id.clone(), [at.x as i32, at.y as i32]);
+        }
+    }
+    places
+}
+
 fn draw_card(
     paint: &egui::Painter,
     r: Rect,
@@ -1113,6 +1195,15 @@ fn draw_card(
             0.
         }
     };
+    // Whether the plan's latest version added or changed this node.
+    let tag = |right: Pos2, size: f32| {
+        if node.mark.is_empty() || r.width() < 76. {
+            return 0.;
+        }
+        let font = FontId::proportional(size.max(10.));
+        let said = clipped.text(right, Align2::RIGHT_CENTER, node.mark, font, t.accent);
+        said.width() + 4.
+    };
     // Overview cards are a different composition, not tiny versions of the
     // reading card. Keep one legible line, then hide text at map scale.
     if zoom < 0.90 {
@@ -1120,6 +1211,7 @@ fn draw_card(
         let dot = pos2(r.left() + 10., center);
         status_dot(&clipped, dot, t, &node.status, 3.);
         let taken = mark(pos2(r.right() - 10., center), 11.);
+        let taken = taken + tag(pos2(r.right() - 6. - taken, center), 10.);
         if r.width() >= 76. {
             line(
                 &clipped,
@@ -1150,6 +1242,7 @@ fn draw_card(
     glyph(&clipped, at(16., 17.), symbol, 16. * zoom, t.fg2, false);
     let size = 13. * zoom;
     let taken = mark(pos2(r.right() - 14. * zoom, at(0., 17.).y), 14. * zoom);
+    let taken = taken + tag(pos2(r.right() - 8. * zoom - taken, at(0., 17.).y), 11. * zoom);
     line(
         &clipped,
         at(30., 17.),
@@ -1167,7 +1260,11 @@ fn draw_card(
     line(
         &clipped,
         at(30., 35.),
-        &format!("{} · {}", node.status, info),
+        &if node.status.is_empty() {
+            info.clone()
+        } else {
+            format!("{} · {}", node.status, info)
+        },
         FontId::proportional((11.5 * zoom).max(11.)),
         t.fg2,
         r.width() - 40. * zoom,
@@ -1186,9 +1283,12 @@ impl App {
             Stroke::new(1.0_f32, t.groove),
             egui::StrokeKind::Inside,
         );
-        let header = Rect::from_min_size(well.min, vec2(well.width(), PANEL_HEADER));
+        let facts = self.facts();
+        let tools = Rect::from_min_size(well.min, vec2(well.width(), PANEL_HEADER));
+        let below = facts.as_ref().map_or(0., |f| f.rows() as f32 * plan::FACT_ROW + 4.);
+        let header = Rect::from_min_size(well.min, tools.size() + vec2(0., below));
         ui.scope_builder(
-            egui::UiBuilder::new().max_rect(header.shrink2(vec2(10., 0.))),
+            egui::UiBuilder::new().max_rect(tools.shrink2(vec2(10., 0.))),
             |ui| {
                 ui.horizontal_centered(|ui| {
                     if self.work.preview.is_some() {
@@ -1196,10 +1296,20 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.canvas_tools(ui);
+                        if let Some(facts) = &facts {
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| self.fact_lead(ui, facts),
+                            );
+                        }
                     });
                 });
             },
         );
+        if let Some(facts) = &facts {
+            let lines = Rect::from_min_max(pos2(well.left(), tools.bottom()), header.max);
+            self.fact_lines(ui, facts, lines);
+        }
         ui.painter().hline(
             header.x_range(),
             header.bottom(),
@@ -1239,10 +1349,12 @@ impl App {
         }
         if self.canvas.selected_edge != prev_edge && self.canvas.selected_edge.is_some() {
             self.work.follow = false;
+            self.work.change_open = false;
             ui.ctx().request_repaint();
         }
         if self.canvas.selected != previous || self.canvas.clicked {
             self.work.follow = false;
+            self.work.change_open = false;
             let result = self.sync_inspector();
             self.report(result);
             ui.ctx().request_repaint();
@@ -1287,9 +1399,12 @@ impl App {
         let editable = self.editable();
         let offers = &mut self.canvas.offers;
         offers.edit = editable;
-        offers.workflow = self.work.dir.is_some();
+        // An earlier version is only there to be read.
+        let current = self.work.shown.is_none();
+        offers.workflow = self.work.dir.is_some() && current;
         offers.roles = self.work.addable.clone();
         let idle = self.job.is_none()
+            && current
             && self.work.run_id.is_some()
             && !self.work.busy();
         offers.rerun = self
@@ -1332,6 +1447,48 @@ pub(super) mod tests {
     use super::super::probe::Probe;
     use super::*;
     use anyhow::Context as _;
+
+    #[test]
+    fn a_new_plan_moves_no_node_and_marks_what_changed() -> Result<()> {
+        let node = |id: &str, reads: &[&str]| {
+            serde_json::json!({"id":id,"title":id,"kind":"command","run":["v"],"reads":reads})
+        };
+        let view = |nodes: Vec<serde_json::Value>| -> Result<WorkflowView> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "workflow": {"format":1,"name":"t","commands":{"v":["v"]},"nodes":nodes},
+                "bodies": {},
+            }))?)
+        };
+        let before = view(vec![
+            node("plan", &[]),
+            node("implement", &["plan.log"]),
+            node("check", &["implement.log"]),
+        ])?;
+        let after = view(vec![
+            node("plan", &[]),
+            node("diagnose", &["plan.log"]),
+            node("implement", &["plan.log", "diagnose.log"]),
+            node("check", &["implement.log"]),
+        ])?;
+        let saved = layout::Layout::from([("check".into(), [500, 300])]);
+        let mut placed = before.clone();
+        placed.layout = saved.clone();
+        let old = Canvas::from_view(&placed).positions();
+        let chain = [before, after];
+        let new = versions_layout(&chain, &saved);
+        let card = |at: [i32; 2]| Rect::from_min_size(pos2(at[0] as f32, at[1] as f32), CARD);
+        for (id, at) in &old {
+            assert_eq!(new[id], *at, "{id}");
+            assert!(!card(new["diagnose"]).intersects(card(*at)), "{id}");
+        }
+        // In the row above what reads it.
+        assert_eq!(new["diagnose"][1], old["plan"][1]);
+        assert_eq!(
+            flow::changed_nodes(&chain[0], &chain[1]),
+            [("diagnose".into(), true), ("implement".into(), false)].into()
+        );
+        Ok(())
+    }
 
     #[test]
     fn zoom_keeps_pointer_anchor_and_limits() {
@@ -1596,6 +1753,7 @@ pub(super) mod tests {
                 status: "未运行".into(),
                 caption: String::new(),
                 activity: String::new(),
+                mark: "",
                 origin: pos2(x, 32.),
             });
         }

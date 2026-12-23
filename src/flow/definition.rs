@@ -238,7 +238,7 @@ fn valid_id(text: &str) -> bool {
 }
 
 /// A complete, editable bundle. Edges are display data, never an input to scheduling.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowView {
     pub workflow: Workflow,

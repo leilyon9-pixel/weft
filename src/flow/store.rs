@@ -71,6 +71,11 @@ text_enum!(Conclusion {
     Rejected = "拒绝",
     Cut = "中断",
 });
+text_enum!(Outcome {
+    Pending = "待验证",
+    Passed = "通过",
+    Failed = "仍不通过",
+});
 text_enum!(Author {
     Ai = "AI",
     User = "用户",
@@ -129,6 +134,9 @@ pub struct Revision {
     /// A rerun went back to before it.
     pub withdrawn: bool,
     pub created: String,
+    /// Whether the step that led to this version passes now. Read from the
+    /// steps, not stored.
+    pub outcome: Option<Outcome>,
 }
 
 pub struct NewRevision<'a> {
@@ -407,6 +415,7 @@ impl Store {
                     usage: decode(r.get("usage")?)?,
                     withdrawn: r.get("withdrawn")?,
                     created: r.get("created")?,
+                    outcome: None,
                 })
             },
         )

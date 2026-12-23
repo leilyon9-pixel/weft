@@ -650,6 +650,10 @@ impl App {
     /// Remembers where a drag set a node down. A run writes to the workflow it
     /// came from; a proposal preview only keeps it on screen.
     pub(super) fn keep_position(&mut self, id: &str, start: [i32; 2]) {
+        // Moving a card of an earlier version changes nothing.
+        if self.work.shown.is_some() {
+            return;
+        }
         let positions = self.canvas.positions();
         let (Some(view), Some(&position)) = (&mut self.work.view, positions.get(id)) else {
             return;
@@ -690,8 +694,14 @@ impl App {
             self.work.layout_error = session.arrange();
         }
         view.layout.clear();
-        let mut canvas = canvas::Canvas::from_view(view);
-        canvas.update_steps(view, &self.work.steps);
+        let (view, mut canvas) = match self.work.run_id {
+            Some(id) => match self.draw_run(id, &Layout::new()) {
+                Ok(drawn) => drawn,
+                Err(e) => return self.report(Err(e)),
+            },
+            None => (view.clone(), canvas::Canvas::from_view(view)),
+        };
+        self.work.view = Some(view);
         canvas.keep_view(&self.canvas);
         canvas.fit();
         self.canvas = canvas;

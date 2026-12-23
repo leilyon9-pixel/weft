@@ -15,7 +15,9 @@ impl App {
     /// What the chosen node does and how it went, or the run's progress.
     pub(super) fn node_detail(&mut self, ui: &mut Ui) {
         let chosen = self.canvas.selected.is_some();
-        if chosen {
+        // An earlier version: what the node was, and nothing to do with it.
+        let old = self.work.shown.is_some();
+        if chosen && !old {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(9, 4))
                 .show(ui, |ui| {
@@ -45,9 +47,16 @@ impl App {
                         ui.set_width(ui.available_width());
                         if !chosen {
                             self.overview(ui);
-                        } else if self.work.run_id.is_some() {
+                        } else if self.work.run_id.is_some() && !old {
                             self.process(ui);
                         } else {
+                            if old
+                                && let Some(view) = &self.work.view
+                                && let Ok(node) = view.workflow.node(&self.work.inspect.node)
+                            {
+                                ui.label(title(theme(ui.ctx()), &node.title, 14.));
+                                ui.add_space(6.);
+                            }
                             self.definition(ui);
                         }
                     });
@@ -63,7 +72,6 @@ impl App {
         };
         ui.label(title(t, &view.workflow.name, 15.));
         if let Some(run) = self.work.active() {
-            ui.label(format!("#{} · {}", run.id, run.status.as_str()));
             prose_block(ui, run.id, &run.requirement);
             ui.weak(&run.branch);
         } else {

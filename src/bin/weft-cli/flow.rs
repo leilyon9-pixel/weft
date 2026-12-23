@@ -818,6 +818,9 @@ fn versions(flow: &Flow, id: i64) -> Result<Output> {
                 let _ = writeln!(text, "  {label} {value}");
             }
         }
+        if let Some(outcome) = revision.outcome {
+            let _ = writeln!(text, "  实测 {}", outcome.as_str());
+        }
         text.push_str(&evidence_lines(revision));
         for change in revision.changes.as_array().into_iter().flatten() {
             let _ = writeln!(text, "  改动 {}", change.as_str().unwrap_or_default());

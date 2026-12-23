@@ -15,7 +15,13 @@ pub(super) struct Workspace {
     pub view: Option<WorkflowView>,
     pub run_id: Option<i64>,
     /// The version of the run's plan that `view` shows.
-    plan: i64,
+    pub plan: i64,
+    /// The reviews of the run's plan and the versions that came of them.
+    pub revisions: Vec<flow::Revision>,
+    /// An earlier version of the plan, on the canvas to be read.
+    pub shown: Option<i64>,
+    /// The detail area tells how the plan changed.
+    pub change_open: bool,
     pub steps: Vec<Step>,
     pub inspect: timeline::Inspection,
     /// What is being typed for a waiting step, by step.
@@ -97,7 +103,9 @@ impl App {
             None => Vec::new(),
         };
         if let Some(id) = run {
-            self.work.plan = self.db.as_ref().unwrap().plan_version(id)?;
+            let db = self.db.as_ref().unwrap();
+            self.work.plan = db.plan_version(id)?;
+            self.work.revisions = db.revisions(id)?;
         }
         let same = self.work.dir.as_ref() == Some(&dir);
         // A run shares the positions, and their history, with the workflow it
@@ -114,14 +122,23 @@ impl App {
                 .sync(source);
         }
         let session = self.work.sessions.get(&dir);
+        let (positions, layout_error) = session.map_or_else(Default::default, |s| s.positions());
         let mut view = match (run, session) {
             (None, Some(session)) => session.doc.view(),
             _ => workflow.view(),
         };
-        let (positions, layout_error) = session.map_or_else(Default::default, |s| s.positions());
-        view.layout = positions;
-        let mut canvas = Canvas::from_view(&view);
-        canvas.update_steps(&view, &steps);
+        // What the drawing of a run reads.
+        self.work.steps = steps;
+        self.work.shown = None;
+        self.work.change_open = false;
+        let mut canvas = if let Some(id) = run {
+            let (drawn, canvas) = self.draw_run(id, &positions)?;
+            view = drawn;
+            canvas
+        } else {
+            view.layout = positions;
+            Canvas::from_view(&view)
+        };
         if same && run == self.work.run_id {
             canvas.keep_view(&self.canvas);
         }
@@ -132,7 +149,6 @@ impl App {
         self.work.dir = Some(dir);
         self.work.preview = None;
         self.work.view = Some(view);
-        self.work.steps = steps;
         self.work.run_id = run;
         self.work.inspect = Default::default();
         self.work.starting = None;
@@ -197,15 +213,16 @@ impl App {
             return Ok(());
         };
         let (positions, layout_error) = session.positions();
-        let definition = self.work.run_id.is_none();
-        // A run goes on showing its snapshot: only positions are read again.
-        let mut view = match self.work.view.take() {
-            Some(shown) if !definition => shown,
-            _ => session.doc.view(),
+        // A run goes on showing its own versions: only positions are read again.
+        let (view, mut canvas) = match self.work.run_id {
+            Some(id) => self.draw_run(id, &positions)?,
+            None => {
+                let mut view = session.doc.view();
+                view.layout = positions;
+                let canvas = Canvas::from_view(&view);
+                (view, canvas)
+            }
         };
-        view.layout = positions;
-        let mut canvas = Canvas::from_view(&view);
-        canvas.update_steps(&view, &self.work.steps);
         canvas.keep_view(&self.canvas);
         canvas.selected_edge = self.canvas.selected_edge.clone().filter(|edge| {
             view.edges
@@ -224,6 +241,8 @@ impl App {
     /// Leaves the canvas with no workflow on it.
     pub(super) fn clear_canvas(&mut self) {
         self.work.run_id = None;
+        self.work.shown = None;
+        self.work.change_open = false;
         self.work.dir = None;
         self.work.view = None;
         self.work.preview = None;
@@ -249,6 +268,10 @@ impl App {
     pub(super) fn update_status(&mut self) {
         self.status = if self.work.starting.is_some() {
             "正在检查工作流和订阅连接…".into()
+        } else if let Some(run) = self.work.active()
+            && self.layout.open
+        {
+            format!("#{}  {}", run.id, run.name)
         } else if let Some(run) = self.work.active() {
             let step = self.work.latest();
             let activity = step.map_or("", |s| {
@@ -302,6 +325,10 @@ impl App {
             return Ok(());
         }
         ensure!(self.job.is_none(), "已有后台任务正在执行");
+        // What is about to run is the plan in effect.
+        if self.work.shown.is_some() {
+            self.show_version(None)?;
+        }
         let start = matches!(action, Action::Start(..));
         // A run reads the definition from disk, typed text included.
         self.settle_typing();
@@ -378,23 +405,29 @@ impl App {
         } else if let Some(id) = self.work.run_id {
             let steps = db.steps(id)?;
             let plan = db.plan_version(id)?;
-            if steps.len() != self.work.steps.len() || plan != self.work.plan {
-                self.work.plan = plan;
-                let mut view = db.workflow(id)?.view();
-                // Positions on screen stay, saved or not.
-                if let Some(old) = &self.work.view {
-                    view.layout = old.layout.clone();
-                }
-                let mut canvas = Canvas::from_view(&view);
-                canvas.keep_view(&self.canvas);
-                self.work.view = Some(view);
-                self.canvas = canvas;
-            }
+            let mut redraw = steps.len() != self.work.steps.len() || plan != self.work.plan;
+            self.work.plan = plan;
+            self.work.revisions = db.revisions(id)?;
             self.work.steps = steps;
-            if let Some(view) = &self.work.view {
-                self.canvas.update_steps(view, &self.work.steps);
+            // A rerun may have made the version on show the current one.
+            if self.work.shown == Some(plan) {
+                self.work.shown = None;
+                redraw = true;
             }
-            self.follow_latest();
+            // An earlier version stays as it is read.
+            if self.work.shown.is_none() {
+                if redraw {
+                    // Positions on screen stay, saved or not.
+                    let saved = self.work.view.as_ref().map(|v| v.layout.clone());
+                    let (view, mut canvas) = self.draw_run(id, &saved.unwrap_or_default())?;
+                    canvas.keep_view(&self.canvas);
+                    self.work.view = Some(view);
+                    self.canvas = canvas;
+                } else if let Some(view) = &self.work.view {
+                    self.canvas.update_steps(view, &self.work.steps);
+                }
+                self.follow_latest();
+            }
             self.sync_inspector()?;
         }
         self.work.version = Some(version);
@@ -407,7 +440,12 @@ impl App {
             self.db.as_ref(),
             self.canvas.selected_id(),
             self.work.view.as_ref(),
-            &self.work.steps,
+            // How the run went says nothing about an earlier version.
+            if self.work.shown.is_some() {
+                &[]
+            } else {
+                &self.work.steps
+            },
         )
     }
 }

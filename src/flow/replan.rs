@@ -39,6 +39,40 @@ fn schema() -> Value {
     })
 }
 
+/// How a version the AI made has done: by the first conclusive attempt of the
+/// failed node since the review.
+pub(super) fn outcome(revision: &Revision, steps: &[Step]) -> Option<Outcome> {
+    if revision.source != Author::Ai || revision.version.is_none() || revision.withdrawn {
+        return None;
+    }
+    let failed = steps.iter().find(|s| Some(s.id) == revision.step)?;
+    let retest = steps
+        .iter()
+        .filter(|s| !s.superseded && s.id > failed.id && s.node == failed.node)
+        .find_map(|s| match s.status {
+            StepStatus::Passed => Some(Outcome::Passed),
+            StepStatus::Failed => Some(Outcome::Failed),
+            _ => None,
+        });
+    Some(retest.unwrap_or(Outcome::Pending))
+}
+
+/// The nodes of `after` that `before` lacks (true) or defines differently
+/// (false).
+pub fn changed_nodes(before: &WorkflowView, after: &WorkflowView) -> BTreeMap<String, bool> {
+    after
+        .workflow
+        .nodes
+        .iter()
+        .filter_map(|node| match before.workflow.node(&node.id) {
+            Err(_) => Some((node.id.clone(), true)),
+            Ok(old) => (json!(old) != json!(node)
+                || before.bodies.get(&node.id) != after.bodies.get(&node.id))
+            .then(|| (node.id.clone(), false)),
+        })
+        .collect()
+}
+
 /// What a review concluded, after every check.
 struct Answer {
     verdict: Conclusion,
