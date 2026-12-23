@@ -47,6 +47,10 @@ struct NextLink {
     from: usize,
     to: usize,
     label: String,
+    /// The cards of the loop's steps.
+    body: Vec<usize>,
+    /// Which item a run is on, such as `第 2/3 项`.
+    item: Option<String>,
 }
 
 struct Card {
@@ -58,6 +62,9 @@ struct Card {
     activity: String,
     /// How the node differs from the plan's version before, if it does.
     mark: &'static str,
+    /// Set on a card a loop comes back to and on every step of a loop over a
+    /// list: how far it has got, empty if there is nothing to say.
+    cycle: Option<String>,
     origin: Pos2,
 }
 
@@ -204,6 +211,7 @@ impl Canvas {
                 caption,
                 activity: String::new(),
                 mark: "",
+                cycle: None,
                 status: "未运行".into(),
                 origin: Pos2::ZERO,
             });
@@ -253,13 +261,21 @@ impl Canvas {
                 && let (Some(&from), Some(&to)) =
                     (indices.get(node.id.as_str()), indices.get(each.goto.as_str()))
             {
+                let body: Vec<_> = workflow
+                    .loop_body(node)
+                    .into_iter()
+                    .filter_map(|id| indices.get(id).copied())
+                    .collect();
                 canvas.nexts.push(NextLink {
                     from,
                     to,
                     label: "逐项".into(),
+                    body,
+                    item: None,
                 });
             }
         }
+        canvas.mark_cycles(&[]);
         canvas.fit = true;
         canvas
     }
@@ -306,6 +322,7 @@ impl Canvas {
                 .rev()
                 .filter(|s| !s.superseded)
                 .find_map(|s| s.item.as_ref().filter(|item| item.each == *end));
+            edge.item = item.map(|item| item.place());
             edge.label = item.map_or_else(
                 || "逐项".into(),
                 |item| {
@@ -316,6 +333,25 @@ impl Canvas {
                     format!("{} · {text}", item.place())
                 },
             );
+        }
+        self.mark_cycles(steps);
+    }
+
+    /// Says on each card which loops it starts or is part of. With a run's
+    /// steps, how far they have got: several return lines on one card have no
+    /// one number, so theirs stay on the lines.
+    fn mark_cycles(&mut self, steps: &[Step]) {
+        for (i, card) in self.cards.iter_mut().enumerate() {
+            let mut returns = self.returns.iter().filter(|r| r.to == i);
+            let (first, more) = (returns.next(), returns.next().is_some());
+            let each = self.nexts.iter().find(|n| n.body.contains(&i));
+            card.cycle = (first.is_some() || each.is_some()).then(|| {
+                let count = first
+                    .filter(|_| !more && !steps.is_empty())
+                    .map(|r| format!("{}/{}", r.used, r.max));
+                let item = each.and_then(|each| each.item.clone());
+                [item, count].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+            });
         }
     }
 
@@ -1019,10 +1055,13 @@ impl Canvas {
                     true,
                     selected == Some(i),
                     format!(
-                        "{} · {} · {}{}",
+                        "{} · {} · {}{}{}",
                         kind_name(node.kind),
                         node.title,
                         node.status,
+                        node.cycle.as_deref().map_or_else(String::new, |progress| {
+                            format!(" · 循环 {progress}").trim_end().to_owned()
+                        }),
                         if talking { " · 正在讨论" } else { "" }
                     ),
                 )
@@ -1241,20 +1280,44 @@ fn draw_card(
     hovered: bool,
     talking: bool,
 ) {
-    let fill = if selected {
+    let running = node.status == "运行中";
+    let base = if selected {
         t.sel
     } else if hovered {
         t.hover
     } else {
         t.card
     };
+    let fill = if running {
+        base.lerp_to_gamma(t.run, 0.16)
+    } else {
+        base
+    };
+    let edge = if selected {
+        t.accent
+    } else if running {
+        t.run
+    } else {
+        t.groove
+    };
+    let radius = (5. * zoom).round() as u8;
     paint.rect(
         r,
-        (5. * zoom).round() as u8,
+        radius,
         fill,
-        Stroke::new(1.0_f32, if selected { t.accent } else { t.groove }),
+        Stroke::new(1.0_f32, edge),
         egui::StrokeKind::Inside,
     );
+    // Its own ring, outside the border that says what is chosen, and no
+    // thinner on an overview.
+    if running {
+        paint.rect_stroke(
+            r.expand(2.),
+            radius + 2,
+            Stroke::new((2. * zoom).max(2.), t.run),
+            egui::StrokeKind::Outside,
+        );
+    }
     let clipped = paint.with_clip_rect(paint.clip_rect().intersect(r.shrink(1.)));
     // Room the mark of the node under discussion takes from the title.
     let mark = |center: Pos2, size: f32| {
@@ -1274,6 +1337,21 @@ fn draw_card(
         let said = clipped.text(right, Align2::RIGHT_CENTER, node.mark, font, t.accent);
         said.width() + 4.
     };
+    // The loop mark and, where the card is wide enough for it, how far.
+    let cycle = |right: Pos2, size: f32| {
+        let Some(progress) = &node.cycle else {
+            return 0.;
+        };
+        let mut width = 0.;
+        if !progress.is_empty() && r.width() >= 120. {
+            let font = FontId::proportional((size * 0.85).max(10.));
+            let said = clipped.text(right, Align2::RIGHT_CENTER, progress, font, t.run);
+            width = said.width() + 2.;
+        }
+        let center = right - vec2(width + size / 2., 0.);
+        glyph(&clipped, center, icon::REPEAT, size, t.run, false);
+        width + size + 4.
+    };
     // Overview cards are a different composition, not tiny versions of the
     // reading card. Keep one legible line, then hide text at map scale.
     if zoom < 0.90 {
@@ -1282,6 +1360,7 @@ fn draw_card(
         status_dot(&clipped, dot, t, &node.status, 3.);
         let taken = mark(pos2(r.right() - 10., center), 11.);
         let taken = taken + tag(pos2(r.right() - 6. - taken, center), 10.);
+        let taken = taken + cycle(pos2(r.right() - 6. - taken, center), 11.);
         if r.width() >= 76. {
             line(
                 &clipped,
@@ -1298,7 +1377,7 @@ fn draw_card(
                 &format!("#{}", node.id),
                 FontId::proportional(11.),
                 t.fg,
-                r.width() - 24.,
+                r.width() - 24. - taken,
             );
         }
         return;
@@ -1313,6 +1392,7 @@ fn draw_card(
     let size = 13. * zoom;
     let taken = mark(pos2(r.right() - 14. * zoom, at(0., 17.).y), 14. * zoom);
     let taken = taken + tag(pos2(r.right() - 8. * zoom - taken, at(0., 17.).y), 11. * zoom);
+    let taken = taken + cycle(pos2(r.right() - 8. * zoom - taken, at(0., 17.).y), 13. * zoom);
     line(
         &clipped,
         at(30., 17.),
@@ -1824,6 +1904,7 @@ pub(super) mod tests {
                 caption: String::new(),
                 activity: String::new(),
                 mark: "",
+                cycle: None,
                 origin: pos2(x, 32.),
             });
         }
@@ -2097,6 +2178,155 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A canvas of command nodes written as in `workflow.json`.
+    fn commands(nodes: serde_json::Value) -> Result<(WorkflowView, Canvas)> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("nodes"))?;
+        for node in nodes.as_array().context("nodes")? {
+            let id = node["id"].as_str().context("id")?;
+            std::fs::write(dir.path().join(format!("nodes/{id}.md")), "说明")?;
+        }
+        std::fs::write(
+            dir.path().join("workflow.json"),
+            serde_json::json!({"name":"循环","format":1,
+                "commands":{"ok":["git","--version"]},"nodes":nodes})
+            .to_string(),
+        )?;
+        let view = flow::Workflow::load(dir.path())?.view();
+        let canvas = Canvas::from_view(&view);
+        Ok((view, canvas))
+    }
+
+    fn step(id: i64, node: &str, status: flow::StepStatus, item: Option<usize>) -> Step {
+        Step {
+            superseded: false,
+            id,
+            node: node.into(),
+            attempt: 1,
+            trigger: flow::Trigger::Forward,
+            cause: None,
+            status,
+            before: String::new(),
+            after: String::new(),
+            more: 0,
+            reason: String::new(),
+            ending: None,
+            activity: String::new(),
+            denied: Default::default(),
+            usage: Default::default(),
+            started: String::new(),
+            finished: None,
+            item: item.map(|index| flow::Item {
+                each: "check".into(),
+                since: 1,
+                index,
+                total: 3,
+                text: "椅子".into(),
+            }),
+        }
+    }
+
+    fn cycles(canvas: &Canvas) -> Vec<Option<&str>> {
+        canvas.cards.iter().map(|c| c.cycle.as_deref()).collect()
+    }
+
+    #[test]
+    fn a_return_line_marks_the_card_it_comes_back_to() -> Result<()> {
+        use flow::StepStatus::{Failed, Passed, Running};
+        let node = |id: &str, back: bool| {
+            let mut node = serde_json::json!({"id":id,"title":id,"kind":"command","run":["ok"]});
+            if back {
+                node["reads"] = serde_json::json!(["make.log"]);
+                node["on_fail"] = serde_json::json!({"goto":"make","max":2});
+            }
+            node
+        };
+        let (view, mut canvas) = commands([node("make", false), node("try", true)].into())?;
+        assert_eq!(cycles(&canvas), [Some(""), None]);
+        let mut back = step(3, "make", Running, None);
+        back.cause = Some(2);
+        let steps = [
+            step(1, "make", Passed, None),
+            step(2, "try", Failed, None),
+            back,
+        ];
+        canvas.update_steps(&view, &steps);
+        assert_eq!(cycles(&canvas), [Some("1/2"), None]);
+
+        // Two lines back to one card have no one number.
+        let nodes = [node("make", false), node("try", true), node("look", true)];
+        let (view, mut canvas) = commands(nodes.into())?;
+        canvas.update_steps(&view, &steps);
+        assert_eq!(cycles(&canvas), [Some(""), None, None]);
+        Ok(())
+    }
+
+    #[test]
+    fn every_step_of_a_loop_over_a_list_says_which_item_it_is_on() -> Result<()> {
+        use flow::StepStatus::{Passed, Running};
+        let (view, mut canvas) = commands(serde_json::json!([
+            {"id":"plan","title":"清单","kind":"command","run":["ok"],"gives":{"items":{"list":"物件"}}},
+            {"id":"make","title":"做","kind":"command","reads":["run.item"],"run":["ok"]},
+            {"id":"check","title":"检查","kind":"command","reads":["make.log"],"run":["ok"],
+             "each":{"list":"plan.items","goto":"make"}},
+            {"id":"done","title":"收尾","kind":"command","reads":["check.log"],"run":["ok"]},
+        ]))?;
+        assert_eq!(cycles(&canvas), [None, Some(""), Some(""), None]);
+        canvas.update_steps(
+            &view,
+            &[
+                step(1, "plan", Passed, None),
+                step(2, "make", Passed, Some(1)),
+                step(3, "check", Passed, Some(1)),
+                step(4, "make", Running, Some(2)),
+            ],
+        );
+        let second = Some("第 2/3 项");
+        assert_eq!(cycles(&canvas), [None, second, second, None]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_card_is_ringed_at_any_size_and_nothing_repaints_without_one() -> Result<()> {
+        let (view, mut canvas) = commands(serde_json::json!([
+            {"id":"make","title":"做","kind":"command","run":["ok"]},
+        ]))?;
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let run = theme(&ctx).run;
+        let mut ringed = |canvas: &mut Canvas, zoom: f32| {
+            let mut found = None;
+            for _ in 0..3 {
+                canvas.fit = false;
+                canvas.initial_view = false;
+                canvas.zoom = zoom;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 400.))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| canvas.draw(ui));
+                });
+                let ring = out.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == run && r.stroke.width >= 2.)
+                });
+                let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                found = Some((ring, delay));
+            }
+            found.unwrap()
+        };
+        for zoom in [1., 0.3] {
+            canvas.update_steps(&view, &[]);
+            assert_eq!(ringed(&mut canvas, zoom), (false, std::time::Duration::MAX));
+            canvas.update_steps(&view, &[step(1, "make", flow::StepStatus::Running, None)]);
+            assert!(ringed(&mut canvas, zoom).0, "{zoom}");
+            canvas.selected = Some(0);
+            assert!(ringed(&mut canvas, zoom).0, "{zoom}");
+            canvas.selected = None;
+        }
+        Ok(())
+    }
+
     #[test]
     fn lines_are_painted_under_the_cards_and_can_be_picked() -> Result<()> {
         let mut view = flow::Workflow::load(Path::new("workflows/weft-dev"))?.view();
@@ -2150,8 +2380,11 @@ pub(super) mod tests {
             .zip(canvas.routes())
             .find_map(|(wire, route)| {
                 let x = route.channel?;
-                let middle = (route.points[2].y + route.points[3].y) * 0.5;
-                Some((wire, pos2(x, middle)))
+                let point = [0.5, 0.4, 0.6]
+                    .map(|f| route::along(&route.points, f))
+                    .into_iter()
+                    .find(|p| (p.x - x).abs() < 1.)?;
+                Some((wire, point))
             })
             .context("没有走通道的线")?;
         let pos = origin + canvas.pan + point.to_vec2() * canvas.zoom;
