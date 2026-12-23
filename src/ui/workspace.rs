@@ -289,7 +289,7 @@ impl App {
                 "#{}  {}  ·  {}  ·  {}  {}",
                 run.id,
                 run.name,
-                run.wait.map_or(run.status.as_str(), wait_name),
+                run_state(run),
                 node.map_or("", |n| n.title.as_str()),
                 activity
             )

@@ -15,11 +15,11 @@ reason 写理由；evidence 写所依据的产出引用（节点.产出，逗号
 verdict 为 revise 时，change 填一个 JSON 字符串 {"workflow": 改后的完整 workflow.json, "bodies": {新增和改了正文的节点 ID: 完整 Markdown}}；否则填空字符串。
 改法规则（违反会被拒绝）：
 - 需要更多证据时，在原打回目标之前新增节点：原打回目标的 reads 增加新节点的产出，失败节点的 on_fail.goto 改指新节点（或更早的步骤），让原有的修复、检查、验收全部重跑。
-- 新节点只能是 agent 或 command，不带 on_fail，不能读失败节点及其下游的产出（会成环）；要让它看到失败现场，把对应产出加进失败节点的 on_fail.send。
+- 新节点只能是 agent 或 command，不带 on_fail 和 end（原有节点的 end 不能增删改），不能读失败节点及其下游的产出（会成环）；要让它看到失败现场，把对应产出加进失败节点的 on_fail.send。
 - 新节点只能用失败节点和它上游已经用到的命令。命令节点退出码非零会让运行停下，只在命令能成功退出时用它。
 - 不能删节点或改 ID，不能改工作流级的字段。
 - 原有步骤的执行顺序不能变（按 reads 排序，同时就绪的按书写顺序）；新节点在 nodes 里写在读取它的节点之前。
-- 人工节点不能改。命令节点以及带 pass 或 on_fail 的节点只能改 on_fail.goto 和 on_fail.send（send 只增不减）。
+- 人工节点不能改。命令节点以及带 pass、end 或 on_fail 的节点只能改 on_fail.goto 和 on_fail.send（send 只增不减）。
 - 其他 agent 节点只能增加 reads、改正文，且只限原打回目标和它之后的步骤。
 - 打回目标只能是原目标或它的上游，它要读的产出现在必须都已存在。
 完成后交付全部字段（有 deliver 工具就调用它）。"#;
@@ -443,7 +443,11 @@ impl Flow {
                     json!(node) == json!(now) && body_kept,
                     "「{title}」是人工节点，不能改"
                 );
-            } else if node.kind == Kind::Command || !node.pass.is_empty() || node.on_fail.is_some() {
+            } else if node.kind == Kind::Command
+                || !node.pass.is_empty()
+                || node.end.is_some()
+                || node.on_fail.is_some()
+            {
                 if let (Some(a), Some(b)) = (&mut allowed.on_fail, &now.on_fail) {
                     ensure!(
                         a.send.iter().all(|s| b.send.contains(s)),
@@ -484,6 +488,7 @@ impl Flow {
             let title = &node.title;
             ensure!(node.kind != Kind::Human, "新步骤只能是 AI 或命令步骤");
             ensure!(node.on_fail.is_none(), "新步骤「{title}」不能带 on_fail");
+            ensure!(node.end.is_none(), "新步骤「{title}」不能带 end");
             ensure!(
                 before_target.contains(node.id.as_str()),
                 "新步骤「{title}」必须在原打回目标之前：让原打回目标（或它上游的步骤）读取它的产出"

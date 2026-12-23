@@ -149,6 +149,10 @@ impl Inspection {
                     field("reason").into(),
                 )
             }
+            "run_end" => (
+                format!("结束运行 · {}", field("conclusion")),
+                field("reason").into(),
+            ),
             "review_reverted" => ("已撤销复核对代码的改动".into(), pretty("files")),
             _ =>("记录".into(), p.to_string()),
         };

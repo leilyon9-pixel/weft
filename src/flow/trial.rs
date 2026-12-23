@@ -4,6 +4,7 @@
 //! never mutate the original run database, worktree, branch or approval state.
 
 use super::{
+    Verdict,
     Flow, agent,
     code::{export_tree, fingerprint},
     definition::{Agent, Kind, Node, Workflow},
@@ -481,32 +482,21 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
                         .to_owned();
                     outs.insert(name.clone(), value);
                 }
-                match trial_node
-                    .pass
-                    .iter()
-                    .find(|(name, want)| outs.get(*name).map(String::as_str) != Some(want.as_str()))
-                {
-                    Some((name, _)) => TrialOutcome {
-                        status: StepStatus::Failed,
-                        passed: false,
-                        reason: format!(
-                            "{name} 是 {}",
-                            outs.get(name).map(String::as_str).unwrap_or_default()
-                        ),
-                        failure_layer: Some("verdict"),
-                        outputs: outs,
-                        denied: agent_report.denied,
-                        usage,
+                let verdict = Verdict::of(&trial_node, |name| {
+                    outs.get(name).map(String::as_str).unwrap_or_default()
+                });
+                TrialOutcome {
+                    status: if verdict.passed {
+                        StepStatus::Passed
+                    } else {
+                        StepStatus::Failed
                     },
-                    None => TrialOutcome {
-                        status: StepStatus::Passed,
-                        passed: true,
-                        reason: String::new(),
-                        failure_layer: None,
-                        outputs: outs,
-                        denied: agent_report.denied,
-                        usage,
-                    },
+                    passed: verdict.passed,
+                    failure_layer: (!verdict.passed).then_some("verdict"),
+                    reason: verdict.reason,
+                    outputs: outs,
+                    denied: agent_report.denied,
+                    usage,
                 }
             }
         },

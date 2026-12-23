@@ -291,7 +291,7 @@ pub(super) fn run_row(ui: &mut Ui, item: &Run, selected: bool, todo: bool) -> eg
     } else {
         format!("{}:{:02}", secs / 60, secs % 60)
     };
-    let state = item.wait.map_or(item.status.as_str(), wait_name);
+    let state = run_state(item);
     let trailing = if todo {
         state.to_owned()
     } else {
@@ -302,10 +302,13 @@ pub(super) fn run_row(ui: &mut Ui, item: &Run, selected: bool, todo: bool) -> eg
         RunStatus::Waiting if item.wait != Some(Wait::Confirm) => "中断",
         _ => item.status.as_str(),
     };
-    let tip = format!(
+    let mut tip = format!(
         "#{} · {}\n{}\n{} · {}\n{}",
         item.id, item.name, item.requirement, item.created, state, item.branch
     );
+    if let Some(ending) = &item.ending {
+        tip = format!("{tip}\n{}", ending.reason);
+    }
     row(
         ui,
         selected,

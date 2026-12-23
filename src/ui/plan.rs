@@ -56,7 +56,7 @@ impl App {
         let state = step
             .filter(|s| s.activity == "复核计划")
             .map_or_else(
-                || run.wait.map_or(run.status.as_str(), wait_name),
+                || run_state(run),
                 |s| &s.activity,
             );
         let now = step

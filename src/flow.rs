@@ -48,8 +48,8 @@ use definition::{fill, split_ref};
 use store::{Finish, NewStep, Store};
 
 pub use definition::{
-    Agent, CHANGES, COMMENT, CONSTRAINTS, Edge, Give, Issue, Kind, LOG, Link, Node, NodeEdit, OnFail,
-    Part, REQUIREMENT, Removal, Workflow, WorkflowEntry, WorkflowView, discover,
+    Agent, CHANGES, COMMENT, CONSTRAINTS, Edge, End, Give, Issue, Kind, LOG, Link, Node, NodeEdit,
+    OnFail, Part, REQUIREMENT, Removal, Workflow, WorkflowEntry, WorkflowView, discover,
 };
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
 pub use replan::changed_nodes;
@@ -57,8 +57,8 @@ pub use role::{
     Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node, find_roles_dir,
 };
 pub use store::{
-    Author, Conclusion, Input, Outcome, Output, Revision, Run, RunStatus, Step, StepEvent, StepStatus,
-    Trigger, Wait,
+    Author, Conclusion, Ending, Input, Outcome, Output, Revision, Run, RunStatus, Step, StepEvent,
+    StepStatus, Trigger, Wait,
 };
 pub use trial::{Case, TrialOptions, TrialReport, run_trial};
 
@@ -109,18 +109,43 @@ struct PlannedStep<'a> {
 struct Verdict {
     passed: bool,
     reason: String,
+    /// The step finishes the run here.
+    ending: Option<Ending>,
 }
 impl Verdict {
     fn passed() -> Self {
         Self {
             passed: true,
             reason: String::new(),
+            ending: None,
         }
     }
     fn failed(reason: String) -> Self {
         Self {
             passed: false,
             reason,
+            ending: None,
+        }
+    }
+
+    /// What an agent node's outputs come to. Ending the run is looked at
+    /// before passing.
+    fn of<'a>(node: &Node, output: impl Fn(&str) -> &'a str) -> Self {
+        if let Some(end) = &node.end {
+            let value = output(&end.when);
+            if end.is.iter().any(|v| v == value) {
+                return Self {
+                    ending: Some(Ending {
+                        conclusion: value.into(),
+                        reason: output(&end.reason).into(),
+                    }),
+                    ..Self::passed()
+                };
+            }
+        }
+        match node.pass.iter().find(|(name, want)| output(name) != want.as_str()) {
+            Some((name, _)) => Self::failed(format!("{name} 是 {}", output(name))),
+            None => Self::passed(),
         }
     }
 }
@@ -366,6 +391,7 @@ impl Flow {
                     StepStatus::Failed
                 },
                 reason: if pass { "" } else { "被打回" },
+                ending: None,
                 after: &step.before,
                 denied: json!([]),
                 usage: json!({}),
@@ -648,6 +674,9 @@ impl Flow {
     fn next<'a>(&self, session: &'a Session) -> Result<Next<'a>> {
         let steps = self.active_steps(session.run.id)?;
         if let Some(last) = steps.last() {
+            if last.status == StepStatus::Passed && last.ending.is_some() {
+                return Ok(Next::Done);
+            }
             let node = session.workflow.node(&last.node)?;
             match last.status {
                 StepStatus::Waiting => return Ok(Next::Wait(Wait::Confirm)),
@@ -852,11 +881,13 @@ impl Flow {
             Ok(v) => (StepStatus::Failed, v.reason.clone()),
             Err(error) => (StepStatus::Interrupted, format!("{error:#}")),
         };
+        let ending = result.as_ref().ok().and_then(|v| v.ending.as_ref());
         self.store.finish_step(
             step,
             &Finish {
                 status,
                 reason: &reason,
+                ending,
                 after: &after,
                 denied: json!(agent.denied),
                 usage: match node.kind {
@@ -866,6 +897,9 @@ impl Flow {
             },
         )?;
         report(format!("{} · {} {reason}", node.title, status.as_str()).trim_end());
+        if let Some(ending) = ending {
+            report(&format!("{} · 结束运行：{}", node.title, ending.conclusion));
+        }
         Ok(match status {
             StepStatus::Interrupted if agent.extra_usage => Some(Wait::ExtraUsage),
             StepStatus::Interrupted => Some(Wait::Interrupted),
@@ -929,19 +963,9 @@ impl Flow {
             fs::write(&file, text)?;
             self.output(step, name, &file)?;
         }
-        Ok(
-            match node
-                .pass
-                .iter()
-                .find(|(name, want)| outputs[*name] != **want)
-            {
-                Some((name, _)) => Verdict::failed(format!(
-                    "{name} 是 {}",
-                    outputs[name].as_str().unwrap_or_default()
-                )),
-                None => Verdict::passed(),
-            },
-        )
+        Ok(Verdict::of(node, |name| {
+            outputs.get(name).and_then(Value::as_str).unwrap_or_default()
+        }))
     }
 
     fn run_commands(

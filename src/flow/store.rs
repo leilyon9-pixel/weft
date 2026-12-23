@@ -94,6 +94,13 @@ text_enum!(Trigger {
     Rerun = "重跑",
 });
 
+/// How a step that finished its run early put it, kept as its `run_end` event.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Ending {
+    pub conclusion: String,
+    pub reason: String,
+}
+
 #[derive(Serialize)]
 pub struct Run {
     pub id: i64,
@@ -106,6 +113,8 @@ pub struct Run {
     pub branch: String,
     pub status: RunStatus,
     pub wait: Option<Wait>,
+    /// Set once the run is done because a step finished it early.
+    pub ending: Option<Ending>,
     pub allow_extra_usage: bool,
     pub elapsed_seconds: u64,
     pub created: String,
@@ -172,6 +181,8 @@ pub struct Step {
     /// Times the user allowed going back beyond the limit, granted here.
     pub more: u64,
     pub reason: String,
+    /// Set if this step finished the run.
+    pub ending: Option<Ending>,
     pub activity: String,
     pub denied: Value,
     pub usage: Value,
@@ -210,6 +221,7 @@ pub struct NewStep<'a> {
 pub struct Finish<'a> {
     pub status: StepStatus,
     pub reason: &'a str,
+    pub ending: Option<&'a Ending>,
     pub after: &'a str,
     pub denied: Value,
     pub usage: Value,
@@ -657,7 +669,10 @@ impl Store {
     }
 
     const RUN_QUERY:&str="SELECT *, max(0, unixepoch(CASE WHEN status='运行中'
-        THEN datetime('now','localtime') ELSE updated END) - unixepoch(created)) AS elapsed_seconds FROM runs";
+        THEN datetime('now','localtime') ELSE updated END) - unixepoch(created)) AS elapsed_seconds,
+        (SELECT e.payload FROM steps s JOIN step_events e ON e.step=s.id
+         WHERE s.run=runs.id AND e.kind='run_end' AND s.id NOT IN (SELECT step FROM superseded)) AS ending
+        FROM runs";
 
     pub fn runs(&self) -> Result<Vec<Run>> {
         self.query(
@@ -676,7 +691,9 @@ impl Store {
 
     pub fn steps(&self, run: i64) -> Result<Vec<Step>> {
         self.query(
-            "SELECT *, EXISTS(SELECT 1 FROM superseded WHERE step=steps.id) AS superseded FROM steps WHERE run=? ORDER BY id",
+            "SELECT *, EXISTS(SELECT 1 FROM superseded WHERE step=steps.id) AS superseded,
+             (SELECT payload FROM step_events WHERE step=steps.id AND kind='run_end') AS ending
+             FROM steps WHERE run=? ORDER BY id",
             [run],
             step_row,
         )
@@ -753,6 +770,9 @@ impl Store {
             "step_end",
             json!({"status":finish.status,"reason":finish.reason}),
         )?;
+        if let Some(ending) = finish.ending {
+            self.event(step, "run_end", json!(ending))?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -813,7 +833,12 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(text: String) -> rusqlite::
     })
 }
 
+fn ending(r: &Row) -> rusqlite::Result<Option<Ending>> {
+    r.get::<_, Option<String>>("ending")?.map(decode).transpose()
+}
+
 fn run_row(r: &Row) -> rusqlite::Result<Run> {
+    let status = r.get("status")?;
     Ok(Run {
         id: r.get("id")?,
         name: r.get("name")?,
@@ -822,8 +847,10 @@ fn run_row(r: &Row) -> rusqlite::Result<Run> {
         requirement: r.get("requirement")?,
         base: r.get("base")?,
         branch: r.get("branch")?,
-        status: r.get("status")?,
+        status,
         wait: r.get("wait")?,
+        // A run stopped after that step is not finished yet.
+        ending: ending(r)?.filter(|_| status == RunStatus::Done),
         allow_extra_usage: r.get("allow_extra_usage")?,
         created: r.get("created")?,
         updated: r.get("updated")?,
@@ -847,6 +874,7 @@ fn step_row(r: &Row) -> rusqlite::Result<Step> {
         after: r.get("after")?,
         more: r.get("more")?,
         reason: r.get("reason")?,
+        ending: ending(r)?,
         activity: r.get("activity")?,
         denied: json("denied")?,
         usage: json("usage")?,

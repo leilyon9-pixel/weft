@@ -926,9 +926,10 @@ fn pending(flow: &Flow, run: &flow::Run) -> Result<Option<(Value, String)>> {
 }
 
 fn state(run: &flow::Run) -> String {
-    match run.wait {
-        Some(wait) => format!("{}（{}）", run.status.as_str(), wait.as_str()),
-        None => run.status.as_str().into(),
+    match (run.wait, &run.ending) {
+        (Some(wait), _) => format!("{}（{}）", run.status.as_str(), wait.as_str()),
+        (None, Some(ending)) => ending.conclusion.clone(),
+        (None, None) => run.status.as_str().into(),
     }
 }
 
@@ -969,6 +970,9 @@ fn show(flow: &Flow, id: i64) -> Result<Output> {
         run.branch,
         flow.product(id).display()
     );
+    if let Some(ending) = &run.ending {
+        let _ = writeln!(text, "结论 {} · {}", ending.conclusion, ending.reason);
+    }
     if version > 1 || !reviews.is_empty() {
         let _ = write!(text, "计划 v{version}");
         if let Some(last) = reviews.iter().rfind(|r| !r.withdrawn) {
@@ -1012,11 +1016,11 @@ fn show(flow: &Flow, id: i64) -> Result<Output> {
     ))
 }
 
-fn note(step: &Step) -> &str {
-    if step.reason.is_empty() {
-        &step.activity
-    } else {
-        &step.reason
+fn note(step: &Step) -> String {
+    match &step.ending {
+        Some(ending) => format!("结束运行：{}", ending.conclusion),
+        None if step.reason.is_empty() => step.activity.clone(),
+        None => step.reason.clone(),
     }
 }
 

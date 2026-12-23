@@ -56,7 +56,9 @@ fn every_definition_problem_is_listed_at_once() -> Result<()> {
             {"id":"make","title":"做","kind":"agent","reads":["plan.text"],
              "commands":["commit"],"gives":{"message":"说明"},"pass":{"verdict":"pass"}},
             {"id":"save","title":"存","kind":"command","run":["commit","push"],
-             "on_fail":{"goto":"make","max":1}},
+             "on_fail":{"goto":"make","max":1},"end":{"when":"message","is":["x"],"reason":"message"}},
+            {"id":"pick","title":"选","kind":"agent","gives":{"verdict":{"choices":["做"],"about":"结论"}},
+             "end":{"when":"verdict","is":["不做"],"reason":"verdict"}},
         ]),
     )
     .err()
@@ -69,6 +71,9 @@ fn every_definition_problem_is_listed_at_once() -> Result<()> {
         "命令 commit 引用了 make.message，需要写进 reads",
         "命令 push 没有定义",
         "不能回到 make",
+        "只用于 agent 节点",
+        "结束条件 verdict 不可能等于 不做",
+        "结束理由 verdict 不是文字类产出",
     ] {
         assert!(error.contains(expected), "缺少“{expected}”：\n{error}");
     }
@@ -155,6 +160,7 @@ fn step(usage: Value) -> Step {
         after: String::new(),
         more: 0,
         reason: String::new(),
+        ending: None,
         activity: String::new(),
         denied: json!([]),
         usage,
@@ -733,7 +739,7 @@ fn renaming_copying_and_removing_keep_references_and_files_in_step() -> Result<(
     let original = load(
         &dir,
         json!([
-            {"id":"make","title":"实现","kind":"agent","gives":{"message":"提交说明","verdict":{"choices":["ok"],"about":"结论"}},"pass":{"verdict":"ok"}},
+            {"id":"make","title":"实现","kind":"agent","gives":{"message":"提交说明","verdict":{"choices":["ok"],"about":"结论"}},"pass":{"verdict":"ok"},"end":{"when":"verdict","is":["ok"],"reason":"message"}},
             {"id":"commit","title":"提交","kind":"command","run":["commit"],"reads":["make.message","make.verdict"],
              "on_fail":{"goto":"make","max":1,"send":["make.message","commit.log"]}},
         ]),
@@ -780,6 +786,8 @@ fn renaming_copying_and_removing_keep_references_and_files_in_step() -> Result<(
     assert_eq!(back.send, ["build.summary", "commit.log"]);
     assert_eq!(saved.commands["commit"][3], "{build.summary}");
     assert_eq!(saved.node("build")?.pass["result"], "ok");
+    let end = saved.node("build")?.end.as_ref().context("结束条件")?;
+    assert_eq!((end.when.as_str(), end.reason.as_str()), ("result", "summary"));
     assert_eq!(saved.node("audit")?.bind["requirement"], "build.summary");
     assert_eq!(saved.node("audit")?.reads, ["build.summary"]);
     assert_eq!(saved.bodies["build"], "做事");

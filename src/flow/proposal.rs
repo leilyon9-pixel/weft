@@ -405,6 +405,10 @@ fn node_changes(w: &Workflow, before: &Workflow, old: &Node, new: &Node, out: &m
         let show = |n: &Node| list(n.pass.iter().map(|(k, v)| format!("{k}={v}")));
         out.push(format!("{who}通过条件 {} → {}", show(old), show(new)));
     }
+    if json!(old.end) != json!(new.end) {
+        let show = |n: &Node| n.end.as_ref().map_or("无".into(), end_text);
+        out.push(format!("{who}结束条件 {} → {}", show(old), show(new)));
+    }
     if (&old.role, &old.bind, &old.knowledge) != (&new.role, &new.bind, &new.knowledge) {
         out.push(format!(
             "{who}共享角色设置改了（{}）",
@@ -422,6 +426,10 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Command => "运行命令",
         Kind::Human => "人工确认",
     }
+}
+
+fn end_text(end: &End) -> String {
+    format!("{} 为 {} 时结束运行", end.when, end.is.join("、"))
 }
 
 /// A step that was not there, and where it goes.
@@ -445,6 +453,9 @@ fn added(w: &Workflow, node: &Node) -> String {
     };
     if let Some(back) = &node.on_fail {
         place += &format!("，不通过时打回到「{}」最多 {} 次", title_of(w, &back.goto), back.max);
+    }
+    if let Some(end) = &node.end {
+        place += &format!("，{}", end_text(end));
     }
     if node.has_agent()
         && let Ok(agent) = w.agent(node)

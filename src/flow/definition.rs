@@ -125,6 +125,8 @@ pub struct Node {
     pub gives: BTreeMap<String, Give>,
     #[serde(default)]
     pub pass: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<End>,
     #[serde(default)]
     pub commands: Vec<String>,
     #[serde(default)]
@@ -145,6 +147,16 @@ pub struct Node {
 pub enum Give {
     Text(String),
     Choice { choices: Vec<String>, about: String },
+}
+
+/// Finishes the run, as done, when the choice `when` is one of `is`. The text
+/// output `reason` says why.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct End {
+    pub when: String,
+    pub is: Vec<String>,
+    pub reason: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -172,6 +184,7 @@ impl Node {
             writes: false,
             gives,
             pass: BTreeMap::new(),
+            end: None,
             commands: Vec::new(),
             run: Vec::new(),
             timeout_minutes: None,
@@ -440,6 +453,7 @@ impl Workflow {
             writes: false,
             gives,
             pass: BTreeMap::new(),
+            end: None,
             commands: Vec::new(),
             run: Vec::new(),
             timeout_minutes: None,
@@ -601,6 +615,7 @@ impl Workflow {
             writes: role.writes,
             gives: role.gives,
             pass: role.pass,
+            end: None,
             commands: role.commands,
             run: Vec::new(),
             timeout_minutes: None,
@@ -900,6 +915,13 @@ impl Workflow {
         }
         if let Some(value) = node.pass.remove(old) {
             node.pass.insert(new.into(), value);
+        }
+        if let Some(end) = &mut node.end {
+            for name in [&mut end.when, &mut end.reason] {
+                if name == old {
+                    *name = new.into();
+                }
+            }
         }
         let (from, to) = (format!("{id}.{old}"), format!("{id}.{new}"));
         self.rewrite_refs(|name| (name == from).then(|| to.clone()))?;
@@ -1810,11 +1832,12 @@ impl Workflow {
             Kind::Command | Kind::Human => {
                 if !node.gives.is_empty()
                     || !node.pass.is_empty()
+                    || node.end.is_some()
                     || !node.commands.is_empty()
                     || !node.files.is_empty()
                     || node.agent.is_some()
                 {
-                    report(Part::Node, "gives、pass、commands、files 和 agent 只用于 agent 节点".into());
+                    report(Part::Node, "gives、pass、end、commands、files 和 agent 只用于 agent 节点".into());
                 }
                 if node.kind == Kind::Command && node.run.is_empty() {
                     report(Part::Commands, "没有写要运行的命令".into());
@@ -1841,6 +1864,22 @@ impl Workflow {
                     report(Part::Pass, format!("通过条件 {name} 不可能等于 {value}"));
                 }
                 Some(_) => {}
+            }
+        }
+        if let Some(end) = &node.end {
+            match node.gives.get(&end.when) {
+                Some(Give::Choice { choices, .. }) => {
+                    if end.is.is_empty() {
+                        report(Part::Pass, "结束条件没有写取值".into());
+                    }
+                    for value in end.is.iter().filter(|v| !choices.contains(v)) {
+                        report(Part::Pass, format!("结束条件 {} 不可能等于 {value}", end.when));
+                    }
+                }
+                _ => report(Part::Pass, format!("结束条件用到的 {} 不是选项类产出", end.when)),
+            }
+            if !matches!(node.gives.get(&end.reason), Some(Give::Text(_))) {
+                report(Part::Pass, format!("结束理由 {} 不是文字类产出", end.reason));
             }
         }
         if node.timeout_minutes == Some(0) {

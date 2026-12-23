@@ -74,6 +74,11 @@ impl App {
         if let Some(run) = self.work.active() {
             prose_block(ui, run.id, &run.requirement);
             ui.weak(&run.branch);
+            if let Some(ending) = &run.ending {
+                ui.add_space(6.);
+                ui.label(title(t, &format!("结论 · {}", ending.conclusion), 13.));
+                prose_block(ui, (run.id, "ending"), &ending.reason);
+            }
         } else {
             ui.weak("选择节点查看说明和模型，输入需求开始新运行。");
         }
@@ -698,6 +703,39 @@ mod tests {
         ui.settle(&mut app);
         assert_eq!(app.canvas.selected_id(), Some("approve"), "{:?}", app.last_error);
         Ok((temp, dir, engine, app, ui))
+    }
+
+    #[test]
+    fn a_run_finished_early_shows_its_conclusion_in_the_list_and_overview() -> Result<()> {
+        let (temp, dir, engine, mut app, mut ui) = waiting()?;
+        fs::write(
+            dir.join("workflow.json"),
+            r#"{"name":"提前结束","format":1,"commands":{"version":["git","--version"]},"nodes":[
+            {"id":"check","kind":"command","title":"检查版本","run":["version"]}]}"#,
+        )?;
+        let id = engine.start_text(&dir, &temp.path().join("repo"), "取舍", &|_| {})?;
+        // Only an agent step can end a run and none can run here, so the
+        // record it would leave is written directly.
+        rusqlite::Connection::open(temp.path().join("home/flow.sqlite"))?.execute(
+            "INSERT INTO step_events(step,seq,kind,payload)
+             SELECT id, 100, 'run_end', ?2 FROM steps WHERE run=?1",
+            rusqlite::params![id, r#"{"conclusion":"不做","reason":"没有用户需要它"}"#],
+        )?;
+        // Followed as a run this window started.
+        app.work.starting = Some(id - 1);
+        ui.settle(&mut app);
+        assert_eq!(app.work.run_id, Some(id), "{:?}", app.last_error);
+        app.work.follow = false;
+        app.canvas.selected = None;
+        ui.settle(&mut app);
+        assert!(ui.shows("结论 · 不做"), "{:?}", ui.labels());
+        assert!(ui.shows("没有用户需要它"), "{:?}", ui.labels());
+        let title = app.work.title();
+        let at = ui.find(|text, _| text == title);
+        ui.click(&mut app, at);
+        ui.settle(&mut app);
+        assert!(ui.shows("不做  0:0"), "{:?}", ui.labels());
+        Ok(())
     }
 
     fn handed_over(engine: &Flow, step: i64, name: &str) -> Result<String> {

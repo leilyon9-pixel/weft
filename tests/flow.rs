@@ -619,6 +619,42 @@ fn a_command_that_could_not_test_waits_without_going_back() -> Result<()> {
 }
 
 #[test]
+fn a_step_may_finish_the_run_early_with_its_conclusion() -> Result<()> {
+    let lab = Lab::new(json!([
+        {"id":"decide","title":"决定","kind":"agent","reads":["run.requirement"],
+         "gives":{"decision":{"choices":["做","搁置","不做"],"about":"做不做"},"why":"理由"},
+         "pass":{"decision":"做"},"end":{"when":"decision","is":["搁置","不做"],"reason":"why"}},
+        {"id":"next","title":"后续","kind":"command","reads":["decide.decision"],"run":["version"]},
+    ]))?;
+    let decide = |choice: &str| {
+        Reply::Call("deliver", json!({"decision": choice, "why": "没有用户需要它"}))
+    };
+    let ending = json!({"conclusion":"不做","reason":"没有用户需要它"});
+
+    lab.script([decide("不做")]);
+    let run = lab.start(0)?;
+    assert_eq!(run["run"]["status"], "完成");
+    assert_eq!(run["run"]["ending"], ending);
+    assert_eq!(run["nodes"][0]["latest"]["status"], "通过");
+    assert_eq!(run["nodes"][0]["latest"]["ending"], ending);
+    assert!(run["nodes"][1]["latest"].is_null());
+    assert_eq!(lab.invoke(&["list"], 0)?["runs"][0]["ending"], ending);
+    assert!(lab.text(&["list"])?.contains("#1 不做 · "));
+    let shown = lab.text(&["show", "1"])?;
+    assert!(shown.contains("结论 不做 · 没有用户需要它"), "{shown}");
+    assert_eq!(lab.invoke(&["todo"], 0)?["items"], json!([]));
+    lab.invoke(&["resume", "1"], 1)?;
+
+    // Doing the step again takes the conclusion back.
+    lab.script([decide("做")]);
+    let run = lab.invoke(&["rerun", "1", "decide"], 0)?;
+    assert_eq!(run["run"]["status"], "完成");
+    assert!(run["run"]["ending"].is_null());
+    assert_eq!(run["nodes"][1]["latest"]["status"], "通过");
+    Ok(())
+}
+
+#[test]
 fn killed_and_stopped_runs_end_their_processes_and_can_continue() -> Result<()> {
     let lab = Lab::new(json!([
         {"id":"slow","title":"慢","kind":"command","run":["slow"]},
@@ -4184,7 +4220,10 @@ fn changes_a_run_may_not_make_are_refused_and_the_plan_goes_on() -> Result<()> {
         {"id":"approve","title":"确认","kind":"human","reads":["run.requirement"]},
         work,
         {"id":"check","title":"检查","kind":"command","reads":["implement.changes"],"run":["version","has-hello"],
-         "on_fail":{"goto":"implement","max":8,"send":["check.log"]}},
+         "on_fail":{"goto":"implement","max":10,"send":["check.log"]}},
+        {"id":"release","title":"取舍","kind":"agent","reads":["implement.changes"],
+         "gives":{"decision":{"choices":["做","不做"],"about":"发不发"},"why":"理由"},
+         "end":{"when":"decision","is":["不做"],"reason":"why"}},
     ]))?;
     lab.redefine(|w| w["replan"] = json!(true))?;
     let edit = |edit: fn(&mut Vec<Value>), bodies: Value| {
@@ -4205,6 +4244,14 @@ fn changes_a_run_may_not_make_are_refused_and_the_plan_goes_on() -> Result<()> {
         }, json!({"early":"提前运行"}))?, "check.log", "不能用命令 slow"),
         // Evidence that is not there.
         (edit(|_| {}, json!({}))?, "ghost.text", "ghost.text"),
+        // A step that may finish the run is kept like a check.
+        (edit(|_| {}, json!({"release":"一律发布"}))?, "check.log", "只能改打回到哪里"),
+        (edit(|n| {
+            n[1]["reads"] = json!(["run.requirement", "approve.constraints", "early.why"]);
+            n.push(json!({"id":"early","title":"提前","kind":"agent","reads":["run.requirement"],
+                "gives":{"decision":{"choices":["不做"],"about":"做不做"},"why":"理由"},
+                "end":{"when":"decision","is":["不做"],"reason":"why"}}));
+        }, json!({"early":"提前决定"}))?, "check.log", "不能带 end"),
     ];
     assert_eq!(lab.start(3)?["run"]["wait"], "确认");
     lab.script(greet("hi"));
@@ -4214,6 +4261,7 @@ fn changes_a_run_may_not_make_are_refused_and_the_plan_goes_on() -> Result<()> {
         lab.script([verdict("revise", evidence, Some(change)), verdict("revise", evidence, Some(change))]);
     }
     lab.script(greet("hello"));
+    lab.script([Reply::Call("deliver", json!({"decision":"做","why":"可以发"}))]);
     let run = lab.invoke(&["decide", "1", "pass"], 0)?;
     assert_eq!(run["run"]["status"], "完成");
     assert_eq!(run["version"], 1);

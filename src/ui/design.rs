@@ -254,6 +254,16 @@ pub(super) fn wait_name(wait: weft::flow::Wait) -> &'static str {
     }
 }
 
+/// How a run stands, in words: what it waits for, what it was ended with, or
+/// its status.
+pub(super) fn run_state(run: &weft::flow::Run) -> &str {
+    match (run.wait, &run.ending) {
+        (Some(wait), _) => wait_name(wait),
+        (None, Some(ending)) => &ending.conclusion,
+        (None, None) => run.status.as_str(),
+    }
+}
+
 pub(super) fn status_color(t: &Theme, status: &str) -> Color32 {
     match status {
         "通过" => t.ok,
