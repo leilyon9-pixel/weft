@@ -6,6 +6,7 @@ use super::{
     service_tier,
 };
 use crate::{
+    flow::{Task, TaskStatus},
     runner::{Pipe, client_env, probe_combined},
     sys::{command, runtime_dir},
 };
@@ -163,6 +164,27 @@ const SUBSCRIPTION_CONFIG: [&str; 4] = [
     r#"chatgpt_base_url="https://chatgpt.com/backend-api/""#,
 ];
 
+/// Codex only says what is done, so while the turn goes on the first of the
+/// rest is taken to be what it is on.
+fn todo_tasks(items: &Value, ended: bool) -> Vec<Task> {
+    let mut doing = !ended;
+    items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| Task {
+            text: item["text"].as_str().unwrap_or_default().to_owned(),
+            status: if item["completed"] == true {
+                TaskStatus::Done
+            } else if std::mem::take(&mut doing) {
+                TaskStatus::Doing
+            } else {
+                TaskStatus::Todo
+            },
+        })
+        .collect()
+}
+
 pub(crate) fn run(
     req: &Request<'_>,
     outcome: &mut Outcome,
@@ -186,6 +208,9 @@ pub(crate) fn run(
         "project_doc_max_bytes=0",
         "-c",
         "memories.use_memories=false",
+        // Not on by default here; the step's task list comes from it.
+        "-c",
+        "tools.update_plan.enabled=true",
     ]);
     for setting in SUBSCRIPTION_CONFIG {
         cmd.args(["-c", setting]);
@@ -228,6 +253,13 @@ pub(crate) fn run(
         let Ok(event) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        // The task list is reported whole each time it changes.
+        if event["item"]["type"] == "todo_list" {
+            let ended = event["type"] == "item.completed";
+            let tasks = todo_tasks(&event["item"]["items"], ended);
+            (req.emit)(crate::flow::TASKS, crate::flow::tasks_event(&tasks))?;
+            continue;
+        }
         match event["type"].as_str() {
             Some("item.started") => {
                 let item = &event["item"];

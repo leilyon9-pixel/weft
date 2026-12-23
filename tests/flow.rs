@@ -2555,12 +2555,23 @@ fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
         assert.equal(process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1");
         const system = args[args.indexOf("--system-prompt") + 1];
         assert(system.includes("完整权限") && system.includes('version：["git","--version"]'), system);
+        assert(system.includes("TodoWrite"), system);
+        assert.equal(process.env.CLAUDE_CODE_ENABLE_TODO_TOOLS, "1");
+        assert.equal(process.env.CLAUDE_CODE_ENABLE_TASKS, "0");
         assert(!args.includes("--bare"), "must never pass --bare under OAuth");
         assert.equal(args[args.indexOf("--effort") + 1], "high");
         const prompt = readFileSync(0, "utf8");
         assert(prompt.includes("换一句问候"));
         console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
         console.log(JSON.stringify({type:"stream_event",event:{delta:{type:"thinking_delta",thinking:"分析需求"}}}));
+        const todo = (id, states, parent) => console.log(JSON.stringify({type:"assistant",parent_tool_use_id:parent,
+            message:{content:[{type:"tool_use",id,name:"TodoWrite",input:{todos:states.map((status,i)=>
+                ({content:["读现状","写方案","列风险"][i],status,activeForm:"-"}))}}]}}));
+        console.log(JSON.stringify({type:"assistant",message:{content:[{type:"tool_use",id:"q1",name:"ToolSearch",input:{query:"select:TodoWrite"}}]}}));
+        todo("w1", ["in_progress","pending","pending"], null);
+        todo("w2", ["completed","in_progress","pending"], null);
+        // A subagent's own list is not the step's.
+        todo("w3", ["completed","completed","completed"], "toolu_agent");
         console.log(JSON.stringify({type:"assistant",message:{content:[{type:"tool_use",id:"t1",name:"Read",input:{file_path:"greeting.txt"}}]}}));
         console.log(JSON.stringify({type:"user",message:{content:[{type:"tool_result",tool_use_id:"t1",is_error:false,content:"hello"}]}}));
         console.log(JSON.stringify({type:"stream_event",event:{delta:{type:"text_delta",text:"完成方案"}}}));
@@ -2576,7 +2587,7 @@ fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
     write(
         &mock_codex,
         r#"
-        import { readFileSync, writeFileSync } from "node:fs";
+        import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
         import assert from "node:assert/strict";
         const args = process.argv.slice(2);
         for (const key of ["ANTHROPIC_API_KEY","OPENAI_API_KEY","GEMINI_API_KEY","GOOGLE_API_KEY"]) {
@@ -2606,6 +2617,17 @@ fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
         assert(args.includes('model_reasoning_effort="xhigh"'));
         const prompt = readFileSync(0, "utf8");
         assert(prompt.includes("CLAUDE_PLAN_OK"));
+        assert(prompt.includes("update_plan"));
+        assert(args.includes("tools.update_plan.enabled=true"));
+        writeFileSync(".gitignore", ".scene/\nnode_modules/\n");
+        mkdirSync(".scene");
+        writeFileSync(".scene/shot.png", "png");
+        mkdirSync("node_modules");
+        writeFileSync("node_modules/dependency.js", "");
+        const todo = (type, done) => console.log(JSON.stringify({type,item:{id:"l1",type:"todo_list",
+            items:["改问候","加测试","写说明"].map((text,i)=>({text,completed:i<done}))}}));
+        todo("item.started", 0);
+        todo("item.updated", 1);
         writeFileSync("greeting.txt", "hello from codex\n");
         const outFile = args[args.indexOf("-o") + 1];
         writeFileSync(outFile, JSON.stringify({summary:"CODEX_IMPL_OK"}));
@@ -2693,6 +2715,36 @@ fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
     assert!(rev_show["steps"][0]["outputs"].as_array().unwrap().iter().any(|o| o["name"] == "report" && o["text"] == "AGY_REVIEW_PASS"));
     assert!(rev_show["steps"][0]["outputs"].as_array().unwrap().iter().any(|o| o["name"] == "changes" && o["text"].as_str().unwrap().contains("written by agy")));
     assert_eq!(fs::read_to_string(&cleanup_log)?.trim(), "conv-agy-1");
+
+    // Each list as its client last told it.
+    let listed = |step: &Value| {
+        step["progress"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| format!("{} {}", t["text"].as_str().unwrap(), t["status"].as_str().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let (claude, codex) = (&plan_show["steps"][0], &impl_show["steps"][0]);
+    assert_eq!(listed(claude), ["读现状 done", "写方案 doing", "列风险 todo"]);
+    assert_eq!(listed(codex), ["改问候 done", "加测试 doing", "写说明 todo"]);
+    assert!(!plan_show["events"].as_array().unwrap().iter().any(|e| ["TodoWrite", "ToolSearch"].contains(&e["payload"]["toolName"].as_str().unwrap_or_default())));
+    // A step's files are its own: ignored ones too, dependencies not.
+    let files = |step: &Value| {
+        step["progress"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["path"].as_str().unwrap().to_owned(), f["new"] == true))
+            .collect::<Vec<_>>()
+    };
+    let own = |path: &str, new| (path.to_owned(), new);
+    assert_eq!(files(claude), []);
+    assert_eq!(
+        files(codex),
+        [own(".gitignore", true), own(".scene/shot.png", true), own("greeting.txt", false)]
+    );
+    assert_eq!(files(&rev_show["steps"][0]), [own("review.txt", true)]);
     Ok(())
 }
 
@@ -2823,6 +2875,7 @@ fn official_cli_handles_overage_unexpected_changes_bad_schema_and_stop() -> Resu
         }}
         writeFileSync({pid_file:?}, String(process.pid));
         console.log(JSON.stringify({{type:"system",subtype:"init",apiKeySource:"none"}}));
+        console.log(JSON.stringify({{type:"assistant",message:{{content:[{{type:"tool_use",id:"l1",name:"TodoWrite",input:{{todos:[{{content:"量尺寸",status:"in_progress"}}]}}}}]}}}}));
         console.log(JSON.stringify({{type:"assistant",message:{{content:[{{type:"tool_use",id:"s1",name:"Read",input:{{file_path:"slow"}}}}]}}}}));
         setInterval(() => {{}}, 1000);
     "#
@@ -2839,6 +2892,21 @@ fn official_cli_handles_overage_unexpected_changes_bad_schema_and_stop() -> Resu
         thread::sleep(Duration::from_millis(50));
     }
     ensure!(pid_file.exists(), "slow mock CLI did not start");
+    // While it runs, the card names the list's current item, not the call after.
+    let activity = || -> Result<Value> {
+        let shown = lab4.invoke(&["show", "1", "slow"], 0)?;
+        assert_eq!(shown["steps"][0]["progress"]["tasks"][0]["status"], "doing");
+        Ok(shown["steps"][0]["activity"].clone())
+    };
+    let written = Instant::now();
+    while lab4.invoke(&["show", "1", "slow", "--events"], 0)?["events"]
+        .as_array()
+        .is_none_or(|all| !all.iter().any(|e| e["kind"] == "tool_start"))
+    {
+        ensure!(written.elapsed() < Duration::from_secs(15), "没有看到调用");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(activity()?, "量尺寸");
     let stop_out = lab4.command(&["stop", "1"]).output()?;
     ensure!(stop_out.status.success(), "stop failed");
     let status = child.wait()?;

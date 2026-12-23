@@ -30,12 +30,15 @@ pub(super) struct Inspection {
     pub inputs: Vec<Input>,
     pub outputs: Vec<Output>,
     pub confirm_rerun: bool,
+    pub progress: progress::StepProgress,
     items: Vec<Item>,
     seq: i64,
     live_log: Option<PathBuf>,
     tail: String,
     /// The product copy the run works in, which paths are shown relative to.
     root: PathBuf,
+    /// Set when what comes next starts a new passage.
+    broken: bool,
 }
 
 impl Inspection {
@@ -75,6 +78,8 @@ impl Inspection {
             self.live_log = None;
             self.tail.clear();
             self.confirm_rerun = false;
+            self.broken = false;
+            self.progress = Default::default();
             self.step = selected.map(|s| s.id);
             if let Some(step) = self.step {
                 self.inputs = db.inputs(step)?;
@@ -83,6 +88,10 @@ impl Inspection {
         let Some(step) = selected else { return Ok(()) };
         for e in db.events(step.id, self.seq)? {
             self.append(e);
+        }
+        if let Some(run) = run {
+            self.progress
+                .update(db, run, step, view.workflow.node(id).ok())?;
         }
         if step.status != StepStatus::Running || self.outputs.is_empty() {
             self.outputs = db.outputs(step.id)?;
@@ -120,10 +129,17 @@ impl Inspection {
             || p["stopReason"] == "error";
         let mut call = None;
         let mut delivery = false;
+        // The task list is shown apart, but what is said around it stays apart.
+        if e.kind == "tasks" {
+            self.broken = true;
+            return;
+        }
+        let broken = std::mem::take(&mut self.broken);
         let (label, text) = match e.kind.as_str() {
             "text_delta" | "thinking_delta" => {
                 if let Some(last) = self.items.last_mut()
                     && last.kind == e.kind
+                    && !broken
                 {
                     last.text.push_str(field("delta"));
                     return;

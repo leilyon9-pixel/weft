@@ -53,6 +53,11 @@ impl Gallery {
         seen
     }
 
+    /// Reads a picture again, for one that has been written over.
+    pub fn forget(&mut self, path: &Path) {
+        self.seen.remove(path);
+    }
+
     pub fn is_picture(&mut self, path: &Path) -> bool {
         self.seen(path).picture
     }

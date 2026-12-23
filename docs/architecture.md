@@ -94,7 +94,7 @@ flowchart LR
 | `turn_events` | 对话里每个提问下按序记录的中间说明、工具调用与结果、停止标记 |
 | `revisions`、`superseded` | 本次运行的计划版本与复核记录（启动时的快照是 v1，不另存）；被重跑替代的步骤 |
 
-工作区轮询 SQLite `data_version`，按步骤序号增量加载事件。[时间线](../src/ui/timeline.rs) 合并连续片段，工具调用和结果按[过程模块](../src/flow/process.rs)的写法并成一行，点开看全文。`flow show RUN NODE --events` 可独立检查同一批事件。
+工作区轮询 SQLite `data_version`，按步骤序号增量加载事件。[时间线](../src/ui/timeline.rs) 合并连续片段，工具调用和结果按[过程模块](../src/flow/process.rs)的写法并成一行，点开看全文。`flow show RUN NODE --events` 可独立检查同一批事件。[进展模块](../src/flow/progress.rs) 给节点面板和 `flow show RUN NODE` 同一份进展：时间、任务清单（Claude 的 `TodoWrite`、Codex 的 `todo_list`，记为 `tasks` 事件）和这一步新增、修改的文件。文件按开始时的快照比对，被忽略的文件按写入时间认定，依赖和构建目录除外；读取只用私有索引的副本，不写任何索引。
 
 [系统工具](../src/sys.rs) 负责创建 Git worktree。每次运行从产品 HEAD 建立 `weft/run-<编号>` 分支，`runs/<编号>/` 下保存需求、初始工作流、`product` 副本与 `steps` 文件。[代码快照](../src/flow/code.rs) 用独立 Git 索引和 `refs/weft/` 保留树。重跑前校验分支、工作副本和复用材料，恢复目标步骤前的代码与索引，保留此前产出，重新执行后续步骤。重跑起点之后 AI 做的计划版本一并撤回（保留记录），用户「应用到本次运行」的版本不撤。外部系统的变更无法由 Git 撤销。升级前的 `run_definitions` 在打开运行库时搬进 `revisions` 并删表。
 

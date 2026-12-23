@@ -5,6 +5,7 @@ use super::{
     executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
 };
 use crate::{
+    flow::{Task, TaskStatus},
     runner::{BYPASS_KEYS, Limit, Pipe, client_env, probe_combined},
     sys::{command, runtime_dir},
 };
@@ -261,6 +262,24 @@ fn is_overage(info: &Value) -> bool {
     status == "rejected" && overage_status.starts_with("allowed")
 }
 
+/// Passes on the whole list `TodoWrite` was given.
+fn emit_tasks(req: &Request<'_>, todos: &Value) -> Result<()> {
+    let tasks: Vec<_> = todos
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|todo| Task {
+            text: todo["content"].as_str().unwrap_or_default().to_owned(),
+            status: match todo["status"].as_str() {
+                Some("completed") => TaskStatus::Done,
+                Some("in_progress") => TaskStatus::Doing,
+                _ => TaskStatus::Todo,
+            },
+        })
+        .collect();
+    (req.emit)(crate::flow::TASKS, crate::flow::tasks_event(&tasks))
+}
+
 pub(crate) fn run(
     req: &Request<'_>,
     outcome: &mut Outcome,
@@ -272,7 +291,11 @@ pub(crate) fn run(
     // CLAUDE.md files and auto memory stay off so a step sees only what it is
     // given; the agent can still read them itself.
     cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
-        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        // Without a terminal the CLI offers no task list unless asked, and
+        // `TodoWrite` says the whole list at once.
+        .env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")
+        .env("CLAUDE_CODE_ENABLE_TASKS", "0");
     let settings = req.dir.join("claude-settings.json");
     fs::write(&settings, session_settings(&req.limit).to_string())?;
     cmd.args([
@@ -351,6 +374,17 @@ pub(crate) fn run(
                         if block["type"] == "tool_use" {
                             let name = block["name"].as_str().unwrap_or_default();
                             let input = &block["input"];
+                            // The step's own list, not one a subagent keeps.
+                            if name == "TodoWrite" {
+                                if event["parent_tool_use_id"].is_null() {
+                                    emit_tasks(req, &input["todos"])?;
+                                }
+                                continue;
+                            }
+                            // Fetching that tool is not work on the step either.
+                            if name == "ToolSearch" && input["query"] == "select:TodoWrite" {
+                                continue;
+                            }
                             activity(&crate::flow::call_label(name, input, req.product));
                             (req.emit)(
                                 "tool_start",
