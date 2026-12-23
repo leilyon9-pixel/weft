@@ -63,6 +63,9 @@ pub use store::{
 pub use trial::{Case, TrialOptions, TrialReport, run_trial};
 
 const DEFAULT_TIMEOUT_MINUTES: u64 = 60;
+/// A command exits with this to say it could not test at all (sysexits
+/// `EX_TEMPFAIL`): the step is cut short rather than failed.
+const UNTESTED_EXIT: i32 = 75;
 
 pub struct Flow {
     home: PathBuf,
@@ -978,7 +981,11 @@ impl Flow {
                 Ok(status) => {
                     let code = status.code().unwrap_or(-1);
                     writeln!(log, "退出码 {code}")?;
-                    verdict = Ok(Verdict::failed(format!("{name} 退出码 {code}")));
+                    verdict = if code == UNTESTED_EXIT {
+                        Err(anyhow::anyhow!("{name} 没测成（退出码 {code}）"))
+                    } else {
+                        Ok(Verdict::failed(format!("{name} 退出码 {code}")))
+                    };
                     break;
                 }
                 Err(error) => {

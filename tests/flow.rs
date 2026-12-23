@@ -586,6 +586,39 @@ fn rejected_work_goes_back_with_feedback_until_attempts_run_out() -> Result<()> 
 }
 
 #[test]
+fn a_command_that_could_not_test_waits_without_going_back() -> Result<()> {
+    let lab = Lab::new(json!([
+        {"id":"check","title":"检查","kind":"command","run":["probe"],
+         "on_fail":{"goto":"check","max":1}},
+    ]))?;
+    // The command exits with whatever the file in the lab says.
+    lab.redefine(|w| {
+        w["commands"]["probe"] = json!(["node", "-e",
+            "process.exit(Number(require('fs').readFileSync('../../../../code.txt','utf8')))"]);
+    })?;
+    write(&lab.path("code.txt"), "75")?;
+    let run = lab.start(3)?;
+    assert_eq!(run["run"]["wait"], "中断");
+    assert_eq!(run["nodes"][0]["latest"]["status"], "中断");
+    assert_eq!(run["nodes"][0]["latest"]["reason"], "probe 没测成（退出码 75）");
+    assert_eq!(run["nodes"][0]["latest"]["attempt"], 1);
+    assert_eq!(run["nodes"][0]["loops"], json!({"used": 0, "allowed": 1}));
+
+    write(&lab.path("code.txt"), "0")?;
+    let run = lab.invoke(&["resume", "1"], 0)?;
+    assert_eq!(run["nodes"][0]["latest"]["status"], "通过");
+    assert_eq!(run["nodes"][0]["latest"]["attempt"], 2);
+    assert_eq!(run["nodes"][0]["loops"], json!({"used": 0, "allowed": 1}));
+
+    // Any other exit code still goes back.
+    write(&lab.path("code.txt"), "1")?;
+    let run = lab.start(3)?;
+    assert_eq!(run["run"]["wait"], "回边用完");
+    assert_eq!(run["nodes"][0]["loops"], json!({"used": 1, "allowed": 1}));
+    Ok(())
+}
+
+#[test]
 fn killed_and_stopped_runs_end_their_processes_and_can_continue() -> Result<()> {
     let lab = Lab::new(json!([
         {"id":"slow","title":"慢","kind":"command","run":["slow"]},

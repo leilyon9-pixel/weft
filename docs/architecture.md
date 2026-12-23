@@ -24,6 +24,8 @@ Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标
 
 [调度器](../src/flow.rs) 从 `reads` 推导拓扑顺序。`run.requirement` 是本次需求，`节点ID.产出名` 是上游材料。Agent 用 `deliver` 提交 `gives`，声明了 `writes` 时另产出代码差异；Command 执行指定参数列表并记录日志；Human 节点分离产出 `constraints`（通过时生效的补充约束，写入并传给下游实现与验收）和 `comment`（普通备注或打回意见，打回时带回上游，不参与验收判定）。输入装配（[prompt.rs](../src/flow/prompt.rs)）和 `flow show` 均保留来源尝试（如 `approve#1`、`implement#2`）与 40 位内容指纹。失败时 `on_fail` 指定回到哪个节点、允许次数和要带回的材料。
 
+Command 节点里任一命令以退出码 75 结束表示“没测成”（如测试用的浏览器崩溃）：步骤记为中断，运行停下等人处理，不打回、不计打回次数，`flow resume` 重跑这一步。其他非零退出码是没通过。
+
 [自举流程](../workflows/weft-dev/workflow.json) 的主路径如下。
 
 ```mermaid
