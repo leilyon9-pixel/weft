@@ -157,6 +157,8 @@ impl Inspection {
                 format!("分数变差，代码已还原到第 {} 次开始前", p["attempt"]),
                 String::new(),
             ),
+            "mixed" => ("还原没做完，运行副本新旧混合".into(), String::new()),
+            "mended" => ("运行副本已补做还原".into(), String::new()),
             "review_reverted" => ("已撤销复核对代码的改动".into(), pretty("files")),
             _ =>("记录".into(), p.to_string()),
         };

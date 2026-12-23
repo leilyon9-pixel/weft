@@ -124,10 +124,7 @@ impl Flow {
             head,
             index,
         };
-        if let Err(error) = code.restore_state(&run.branch, &back) {
-            code.restore_state(&run.branch, &found)?;
-            return Err(error);
-        }
+        self.restore_noting(step, code, &run.branch, &back, &found, &found)?;
         let attempt = best.step.attempt;
         self.store
             .event(step, "restored", json!({"attempt": attempt}))?;

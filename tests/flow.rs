@@ -4725,6 +4725,7 @@ fn define_score(lab: &Lab, pass: &str, passes: &str) -> Result<()> {
         const fs = require('fs'), file = '../../../../scores.txt';
         const [value, ...rest] = fs.readFileSync(file, 'utf8').split(' ');
         fs.writeFileSync(file, rest.join(' '));
+        if (value === '!') process.exit(75);
         if (value === '-') process.exit(1);
         if (value === '?') process.exit(0);
         fs.writeFileSync(process.argv[1], value + '\n');
@@ -4933,5 +4934,144 @@ fn a_review_of_the_plan_cannot_touch_how_rounds_are_kept() -> Result<()> {
     let revisions = lab.revisions()?;
     assert_eq!(revisions[0]["verdict"], "拒绝", "{revisions:?}");
     assert!(revisions[0]["reason"].as_str().context("reason")?.contains("只能改打回到哪里和带回什么"));
+    Ok(())
+}
+
+/// Open the way another program may hold a file: others may read it, and
+/// neither write nor delete it.
+#[cfg(windows)]
+fn hold(file: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    Ok(fs::OpenOptions::new().read(true).share_mode(1).open(file)?)
+}
+
+/// The first round scores 70 and the second, which also commits, 60; its check
+/// is cut short first, so that a file can be held before it restores.
+#[cfg(windows)]
+fn held_rounds(lab: &Lab) -> Result<()> {
+    define_score(lab, "90", ">= 90")?;
+    lab.redefine(|w| {
+        w["commands"]["remove"] = json!(["node", "-e", "require('fs').rmSync('gone.txt')"]);
+    })?;
+    write(&lab.path("scores.txt"), "70 ! 60")?;
+    lab.script([writes("aa.txt", "one\n"), writes("gone.txt", "g"), writes("zz.txt", "one\n"), deliver()]);
+    lab.script([
+        writes("aa.txt", "two\n"),
+        writes("zz.txt", "two\n"),
+        writes("new.txt", "n"),
+        runs("remove"),
+        runs("stage"),
+        runs("commit"),
+        deliver(),
+    ]);
+    assert_eq!(lab.start(3)?["run"]["wait"], "中断");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn a_held_file_leaves_the_copy_as_it_was_and_it_goes_on_once_free() -> Result<()> {
+    // One to be written back, and one only to be deleted, which Git merely
+    // warns about.
+    for held in ["zz.txt", "new.txt"] {
+        let mut work = implement();
+        work["commands"] = json!(["remove", "stage", "commit"]);
+        let lab = Lab::new(json!([work, scored_check(1, "90", Some("higher"))]))?;
+        held_rounds(&lab)?;
+        let copy = lab.path("home/runs/1/product");
+        let state = || -> Result<(String, String)> {
+            Ok((git(&copy, &["rev-parse", "HEAD"])?, git(&copy, &["status", "--porcelain"])?))
+        };
+        let second = state()?;
+        let check = || -> Result<Value> {
+            let steps = lab.invoke(&["show", "1", "check"], 0)?["steps"].clone();
+            Ok(steps.as_array().context("steps")?.last().context("step")?.clone())
+        };
+
+        let handle = hold(&copy.join(held))?;
+        let run = lab.invoke(&["resume", "1"], 3)?;
+        assert_eq!(run["run"]["wait"], "中断");
+        let failed = check()?;
+        let reason = failed["reason"].as_str().context("reason")?;
+        assert!(
+            reason.starts_with("还原到最好的一轮失败") && reason.contains(held)
+                && !reason.contains("混合") && !reason.contains("代码已还原"),
+            "{reason}"
+        );
+        // Nothing of the first round stays behind.
+        assert_eq!(state()?, second, "{held}");
+        assert!(!copy.join("gone.txt").exists() && copy.join("new.txt").exists());
+        assert_eq!(checked_out(&copy.join("aa.txt"))?, "two\n");
+        drop(handle);
+
+        write(&lab.path("scores.txt"), "60")?;
+        lab.invoke(&["resume", "1"], 3)?;
+        assert!(check()?["reason"].as_str().context("reason")?.contains("代码已还原到第 1 次开始前"));
+        assert!(copy.join("gone.txt").exists() && !copy.join("new.txt").exists());
+        assert_eq!(checked_out(&copy.join("zz.txt"))?, "one\n");
+        write(&lab.path("scores.txt"), "95")?;
+        assert_eq!(lab.invoke(&["rerun", "1", "check"], 0)?["run"]["status"], "完成");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn a_copy_left_mixed_is_restored_before_anything_runs_on_it() -> Result<()> {
+    let mut work = implement();
+    work["commands"] = json!(["remove", "stage", "commit"]);
+    let lab = Lab::new(json!([work, scored_check(1, "90", Some("higher"))]))?;
+    // `aa.txt` can be written back once while `armed` is there, so that taking
+    // the failed restore back fails as well.
+    let product = lab.path("product");
+    let (armed, once) = (lab.path("armed"), lab.path("once"));
+    write(
+        &lab.path("smudge.js"),
+        &format!(
+            r#"const fs = require('fs'), armed = {armed}, once = {once};
+            if (fs.existsSync(armed)) {{
+                if (fs.existsSync(once)) process.exit(1);
+                fs.writeFileSync(once, '');
+            }}
+            process.stdin.pipe(process.stdout);"#,
+            armed = json!(armed),
+            once = json!(once),
+        ),
+    )?;
+    let smudge = format!("node \"{}\"", lab.path("smudge.js").display()).replace('\\', "/");
+    git(&product, &["config", "filter.once.smudge", &smudge])?;
+    git(&product, &["config", "filter.once.clean", "cat"])?;
+    git(&product, &["config", "filter.once.required", "true"])?;
+    write(&product.join(".gitattributes"), "aa.txt filter=once\n")?;
+    git(&product, &["add", "-A"])?;
+    git(&product, &["-c", "user.name=Weft", "-c", "user.email=weft@localhost",
+        "-c", "commit.gpgsign=false", "commit", "-m", "filtered"])?;
+    held_rounds(&lab)?;
+    let copy = lab.path("home/runs/1/product");
+
+    let handle = hold(&copy.join("zz.txt"))?;
+    write(&armed, "")?;
+    lab.invoke(&["resume", "1"], 3)?;
+    let steps = lab.invoke(&["show", "1", "check"], 0)?["steps"].clone();
+    let reason = steps.as_array().context("steps")?.last().context("step")?["reason"].clone();
+    assert!(reason.as_str().context("reason")?.contains("新旧混合"), "{reason}");
+    // Neither goes on over the mixed copy, and no score is taken.
+    write(&lab.path("scores.txt"), "95")?;
+    for args in [&["resume", "1"][..], &["rerun", "1", "check"]] {
+        let error = lab.invoke(args, 1)?;
+        assert!(error["error"].as_str().context("error")?.contains("还没能还原"), "{error}");
+    }
+    assert_eq!(fs::read_to_string(lab.path("scores.txt"))?, "95");
+
+    drop(handle);
+    fs::remove_file(&armed)?;
+    write(&lab.path("scores.txt"), "60")?;
+    lab.invoke(&["resume", "1"], 3)?;
+    let events = lab.invoke(&["show", "1", "check", "--events"], 0)?["events"].to_string();
+    assert!(events.contains("mended"), "{events}");
+    assert_eq!(checked_out(&copy.join("aa.txt"))?, "one\n");
+    assert!(copy.join("gone.txt").exists() && !copy.join("new.txt").exists());
+    write(&lab.path("scores.txt"), "95")?;
+    assert_eq!(lab.invoke(&["rerun", "1", "check"], 0)?["run"]["status"], "完成");
     Ok(())
 }

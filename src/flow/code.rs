@@ -4,7 +4,9 @@
 
 use crate::sys::{command, git, git_output};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
+    fmt,
     fs::File,
     io::Write,
     path::Path,
@@ -21,11 +23,24 @@ pub struct Code<'a> {
 
 /// The files, the staging area and the branch's commit as they were at one
 /// moment.
+#[derive(Deserialize, Serialize)]
 pub struct State {
     pub tree: String,
     pub head: String,
     pub index: String,
 }
+
+/// A restore that failed and could not be taken back either.
+#[derive(Debug)]
+pub struct Mixed(String);
+
+impl fmt::Display for Mixed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "运行副本现在是新旧混合的状态，解除占用后 resume 或 rerun 会先还原它：{}", self.0)
+    }
+}
+
+impl std::error::Error for Mixed {}
 
 impl Code<'_> {
     fn git(&self, args: &[&str]) -> Command {
@@ -43,18 +58,23 @@ impl Code<'_> {
 
     /// Stores the files as they are now and returns the tree.
     pub fn snapshot(&self, name: &str) -> Result<String> {
+        let tree = self.tree()?;
+        self.run(&["update-ref", &format!("refs/weft/{name}"), &tree])?;
+        Ok(tree)
+    }
+
+    /// The tree of the files as they are now, which the private index then holds.
+    fn tree(&self) -> Result<String> {
         if !self.index.exists() {
             // Keeps files that are tracked despite being ignored.
             self.run(&["read-tree", self.base])?;
         }
         self.run(&["add", "-A"])?;
-        let tree = self.run(&["write-tree"])?;
-        self.run(&["update-ref", &format!("refs/weft/{name}"), &tree])?;
-        Ok(tree)
+        self.run(&["write-tree"])
     }
 
     /// Puts the files back to `tree`. The last snapshot must be current.
-    pub fn restore(&self, tree: &str) -> Result<()> {
+    fn restore(&self, tree: &str) -> Result<()> {
         self.run(&["read-tree", "--reset", "-u", tree])?;
         Ok(())
     }
@@ -68,14 +88,36 @@ impl Code<'_> {
         Ok(())
     }
 
-    /// Checks out `branch` at the commit, staging area and files of `state`.
-    /// The last snapshot must be current.
-    pub fn restore_state(&self, branch: &str, state: &State) -> Result<()> {
+    /// Checks out `branch` at the commit, staging area and files of `to`. If
+    /// that cannot be done in full, goes to `fallback` instead and fails.
+    pub fn restore_state(&self, branch: &str, to: &State, fallback: &State) -> Result<()> {
+        let Err(error) = self.set_state(branch, to) else {
+            return Ok(());
+        };
+        match self.set_state(branch, fallback) {
+            Ok(()) => Err(error),
+            Err(again) => Err(Mixed(format!("{again:#}")).into()),
+        }
+    }
+
+    fn set_state(&self, branch: &str, state: &State) -> Result<()> {
+        // Also takes in what a restore that was cut short has half written.
+        let from = self.tree()?;
         let branch = format!("refs/heads/{branch}");
         git(self.dir, &["symbolic-ref", "HEAD", &branch])?;
         git(self.dir, &["update-ref", &branch, &state.head])?;
         git(self.dir, &["read-tree", &state.index])?;
-        self.restore(&state.tree)
+        self.restore(&state.tree)?;
+        // Git only warns about a file it cannot delete. A file that only the
+        // restored ignore rules leave in sight was never to be touched.
+        let meant = self.changed(&state.tree, &from)?;
+        let left: Vec<_> = self
+            .changed(&state.tree, &self.tree()?)?
+            .into_iter()
+            .filter(|path| meant.contains(path))
+            .collect();
+        ensure!(left.is_empty(), "这些文件没能删除或改写（可能被占用）：{}", left.join("、"));
+        Ok(())
     }
 
     /// The paths that differ between two trees.

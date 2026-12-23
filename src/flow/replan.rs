@@ -207,7 +207,8 @@ impl Flow {
         git(dir, &["update-ref", &format!("{found}-head"), &head])?;
         git(dir, &["update-ref", &format!("{found}-index"), &index])?;
         let files = code.changed(&kept.tree, &tree)?;
-        code.restore_state(&session.run.branch, kept)?;
+        let held = State { tree, head, index };
+        code.restore_state(&session.run.branch, kept, &held)?;
         self.store.event(
             step,
             "review_reverted",

@@ -46,7 +46,7 @@ mod trial;
 #[cfg(test)]
 mod tests;
 
-use code::{Code, State, fingerprint};
+use code::{Code, Mixed, State, fingerprint};
 use definition::{fill, split_ref};
 use store::{Finish, NewStep, Store};
 
@@ -360,6 +360,7 @@ impl Flow {
         if run.status != RunStatus::Waiting || run.wait != Some(Wait::Confirm) {
             bail!("运行 #{id} 现在没有要确认的事");
         }
+        self.mend(&run)?;
         if !pass && note.trim().is_empty() {
             bail!("打回时用 --note 写明要改什么");
         }
@@ -418,6 +419,7 @@ impl Flow {
             (RunStatus::Waiting | RunStatus::Stopped, _) => {}
             (status, _) => bail!("运行 #{id} {}，不能继续", status.as_str()),
         }
+        self.mend(&run)?;
         let workflow = self.workflow(id)?;
         let steps = self.active_steps(id)?;
         let failed = steps.last().filter(|s| s.status == StepStatus::Failed);
@@ -463,6 +465,7 @@ impl Flow {
     ) -> Result<()> {
         let run = self.run(id)?;
         ensure!(run.status != RunStatus::Running, "运行 #{id} 正在执行");
+        self.mend(&run)?;
         let workflow = self.workflow(id)?;
         workflow.node(node)?;
         let mut steps = self.steps(id)?;
@@ -564,14 +567,64 @@ impl Flow {
             head: old_head,
             index: old_index,
         };
-        let restart = code
-            .restore_state(&run.branch, &back)
-            .and_then(|()| self.store.restart(id, target.id, change));
-        if let Err(error) = restart {
-            code.restore_state(&run.branch, &found)?;
+        let noted = steps[last_index].id;
+        self.restore_noting(noted, &code, &run.branch, &back, &found, &found)?;
+        if let Err(error) = self.store.restart(id, target.id, change) {
+            self.restore_noting(noted, &code, &run.branch, &found, &back, &found)?;
             return Err(error);
         }
         self.advance(id, StartAt::Rerun(steps.remove(index)), report)
+    }
+
+    /// Restores, and if that leaves the copy neither one thing nor the other,
+    /// notes on `step` what it `should` hold.
+    fn restore_noting(
+        &self,
+        step: i64,
+        code: &Code,
+        branch: &str,
+        to: &State,
+        fallback: &State,
+        should: &State,
+    ) -> Result<()> {
+        let restored = code.restore_state(branch, to, fallback);
+        if restored.as_ref().is_err_and(|e| e.is::<Mixed>()) {
+            self.store.event(step, "mixed", json!(should))?;
+        }
+        restored
+    }
+
+    /// Puts right a copy that a failed restore left mixed. Nothing may run on
+    /// it, and nothing be compared with it, until this succeeds.
+    fn mend(&self, run: &Run) -> Result<()> {
+        let Some(last) = self.active_steps(run.id)?.pop() else {
+            return Ok(());
+        };
+        let events = self.events(last.id, 0)?;
+        let Some(mixed) = events
+            .iter()
+            .rfind(|e| matches!(e.kind.as_str(), "mixed" | "mended"))
+            .filter(|e| e.kind == "mixed")
+        else {
+            return Ok(());
+        };
+        let should: State = serde_json::from_value(mixed.payload.clone())?;
+        let product = self.product(run.id);
+        let index_file = self.run_dir(run.id).join("index");
+        let code = Code {
+            dir: &product,
+            index: &index_file,
+            base: &run.base,
+        };
+        // What is there now stays under a ref, edits by hand included.
+        let found = State {
+            tree: code.snapshot(&format!("run-{}/mixed-{}", run.id, last.id))?,
+            head: git(&product, &["rev-parse", "HEAD"])?,
+            index: git(&product, &["write-tree"])?,
+        };
+        code.restore_state(&run.branch, &should, &found)
+            .context("运行副本还没能还原")?;
+        self.store.event(last.id, "mended", json!({}))
     }
 
     /// Executes nodes until the run finishes or needs the user.
