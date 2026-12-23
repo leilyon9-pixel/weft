@@ -54,6 +54,7 @@ mod store;
 mod trial;
 mod trigger;
 pub use trigger::AutoStart;
+mod webhook;
 #[cfg(test)]
 mod tests;
 

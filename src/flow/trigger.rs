@@ -1,8 +1,13 @@
 //! Starting runs without the user: the rules kept in the run library, what is
-//! waiting to start, and the process that watches the clock. A run started this
-//! way goes the way `flow start` does, in a process of its own.
+//! waiting to start, and the process that watches the clock and listens for
+//! requests. A run started this way goes the way `flow start` does, in a process
+//! of its own.
 
-use super::{Flow, Origin, check, requirement_summary, store::acquire};
+use super::{
+    Flow, Origin, check, requirement_summary,
+    store::acquire,
+    webhook::{self, Listener},
+};
 use crate::sys;
 use anyhow::{Context, Result, anyhow, ensure};
 use fs2::FileExt;
@@ -13,10 +18,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Stdio},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const SCHEDULE: &str = "定时";
+const WEBHOOK: &str = "webhook";
 
 /// Where the server and the runs it starts put their errors.
 const LOG: &str = "trigger.log";
@@ -140,7 +146,7 @@ impl Cron {
 }
 
 impl Flow {
-    /// Adds an enabled schedule, after the checks a start would make.
+    /// Adds an enabled schedule.
     pub fn add_schedule(
         &self,
         name: Option<&str>,
@@ -150,20 +156,57 @@ impl Flow {
         cron: &str,
     ) -> Result<i64> {
         Cron::parse(cron)?;
+        self.add_auto_start(name, workflow, product, requirement, SCHEDULE, Some(cron), None)
+    }
+
+    /// Adds an enabled webhook. The token returned is not shown again.
+    pub fn add_webhook(
+        &self,
+        name: Option<&str>,
+        workflow: &Path,
+        product: &Path,
+        requirement: &str,
+    ) -> Result<(i64, String)> {
+        let token = webhook::new_token()?;
+        let id = self.add_auto_start(
+            name,
+            workflow,
+            product,
+            requirement,
+            WEBHOOK,
+            None,
+            Some(&token),
+        )?;
+        Ok((id, token))
+    }
+
+    /// Adds an enabled rule, after the checks a start would make.
+    #[allow(clippy::too_many_arguments)]
+    fn add_auto_start(
+        &self,
+        name: Option<&str>,
+        workflow: &Path,
+        product: &Path,
+        requirement: &str,
+        kind: &str,
+        cron: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<i64> {
         requirement_summary(requirement)?;
         let workflow = std::path::absolute(workflow)?;
         let definition = check(&workflow, Some(product))?;
         let product = sys::git_root(product)?;
         self.store.db.execute(
-            "INSERT INTO triggers(name,kind,workflow,product,requirement,cron)
-             VALUES(?,?,?,?,?,?)",
+            "INSERT INTO triggers(name,kind,workflow,product,requirement,cron,token)
+             VALUES(?,?,?,?,?,?,?)",
             params![
                 name.unwrap_or(&definition.name),
-                SCHEDULE,
+                kind,
                 workflow.to_string_lossy(),
                 product.to_string_lossy(),
                 requirement,
-                cron
+                cron,
+                token
             ],
         )?;
         Ok(self.store.db.last_insert_rowid())
@@ -213,6 +256,95 @@ impl Flow {
         Ok(())
     }
 
+    /// Whether `token` opens this webhook. One that is missing or disabled
+    /// opens to nothing.
+    pub(super) fn admits(&self, id: i64, token: &str) -> Result<bool> {
+        let kept: Option<String> = self
+            .store
+            .db
+            .query_row(
+                "SELECT token FROM triggers WHERE id=? AND enabled",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(kept.is_some_and(|kept| webhook::same(&kept, token)))
+    }
+
+    /// Queues a request for a webhook. `false` if one is waiting already,
+    /// which keeps its place and its body.
+    pub(super) fn receive(&self, id: i64, body: &str) -> Result<bool> {
+        let added = self.store.db.execute(
+            "INSERT OR IGNORE INTO trigger_queue(source,body,created)
+             SELECT id,?,datetime('now','localtime') FROM triggers WHERE id=? AND enabled",
+            params![Some(body).filter(|body| !body.is_empty()), id],
+        )?;
+        Ok(added > 0)
+    }
+
+    /// The port webhooks are taken on.
+    pub fn webhook_port(&self) -> Result<u16> {
+        let set: Option<u16> = self
+            .store
+            .db
+            .query_row("SELECT port FROM trigger_server WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(set.unwrap_or(webhook::DEFAULT_PORT))
+    }
+
+    pub fn set_webhook_port(&self, port: u16) -> Result<()> {
+        ensure!(port > 0, "端口的范围是 1 到 65535");
+        self.store.db.execute(
+            "INSERT INTO trigger_server(id,stop,port) VALUES(1,0,?)
+             ON CONFLICT(id) DO UPDATE SET port=excluded.port",
+            [port],
+        )?;
+        Ok(())
+    }
+
+    /// Why the server is not listening though a webhook needs it to.
+    pub fn webhook_error(&self) -> Result<Option<String>> {
+        Ok(self
+            .store
+            .db
+            .query_row("SELECT error FROM trigger_server WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten())
+    }
+
+    /// Opens, moves or closes the listener to match the rules as they are.
+    fn listen(&self, listener: &mut Option<Listener>) -> Result<()> {
+        let needed: bool = self.store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM triggers WHERE enabled AND token IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        let port = self.webhook_port()?;
+        let mut error = None;
+        if !needed {
+            *listener = None;
+        } else if listener.as_ref().is_none_or(|open| open.port() != port) {
+            // The old one is let go first.
+            *listener = None;
+            match Listener::open(&self.home, port) {
+                Ok(open) => *listener = Some(open),
+                Err(e) => error = Some(format!("{e:#}")),
+            }
+        }
+        // Written only when it changes: every write wakes the window.
+        self.store.db.execute(
+            "UPDATE trigger_server SET error=?1 WHERE id=1 AND error IS NOT ?1",
+            [error],
+        )?;
+        Ok(())
+    }
+
     /// Starts a trigger now, or leaves it queued if another run is executing,
     /// which is `None`.
     pub fn fire(&self, id: i64, report: &dyn Fn(&str)) -> Result<Option<i64>> {
@@ -233,10 +365,24 @@ impl Flow {
             kind: rule.kind,
             name: rule.name,
         };
+        let body: Option<String> = self
+            .store
+            .db
+            .query_row(
+                "SELECT body FROM trigger_queue WHERE source=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let requirement = match &body {
+            Some(body) => webhook::with_body(&rule.requirement, body),
+            None => rule.requirement,
+        };
         let started = self.start_from(
             Path::new(&rule.workflow),
             Path::new(&rule.product),
-            &rule.requirement,
+            &requirement,
             Some(&origin),
             report,
         );
@@ -368,7 +514,18 @@ impl Flow {
         // The run being executed for a trigger. It is a process of its own and
         // carries on if this one ends.
         let mut child: Option<Child> = None;
+        let mut listener: Option<Listener> = None;
+        let mut looked: Option<Instant> = None;
         loop {
+            // Requests are taken often, the rest twice a second.
+            if let Some(open) = &listener {
+                open.accept();
+            }
+            if looked.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            looked = Some(Instant::now());
             let stop: bool = self.store.db.query_row(
                 "SELECT stop FROM trigger_server WHERE id=1",
                 [],
@@ -377,6 +534,7 @@ impl Flow {
             if stop || !self.has_triggers()? {
                 return Ok(());
             }
+            self.listen(&mut listener)?;
             self.tick(SystemTime::now())?;
             if let Some(running) = &mut child
                 && running.try_wait()?.is_some()
@@ -406,7 +564,6 @@ impl Flow {
                     );
                 }
             }
-            thread::sleep(Duration::from_millis(500));
         }
     }
 
@@ -445,6 +602,28 @@ mod tests {
         for bad in ["* * * *", "60 * * * *", "* * 0 * *", "5-1 * * * *", "*/0 * * * *", "a * * * *"] {
             assert!(Cron::parse(bad).is_err(), "{bad}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_library_from_before_webhooks_keeps_its_schedules() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let flow = Flow::open_in(home.path().into())?;
+        flow.store.db.execute_batch(
+            "INSERT INTO triggers(name,kind,workflow,product,requirement,cron)
+             VALUES('晨检','定时','w','p','r','0 9 * * *');
+             INSERT INTO trigger_server(id,stop) VALUES(1,0);
+             ALTER TABLE triggers DROP COLUMN token;
+             ALTER TABLE trigger_queue DROP COLUMN body;
+             ALTER TABLE trigger_server DROP COLUMN port;
+             ALTER TABLE trigger_server DROP COLUMN error;",
+        )?;
+        drop(flow);
+        let flow = Flow::open_in(home.path().into())?;
+        assert_eq!(flow.auto_start(1)?.cron.as_deref(), Some("0 9 * * *"));
+        assert_eq!(flow.webhook_port()?, 8737);
+        flow.enqueue(1)?;
+        assert!(flow.auto_start(1)?.queued);
         Ok(())
     }
 

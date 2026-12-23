@@ -136,7 +136,7 @@ fn command_guide(project: &Path) -> String {
 - 提取为共享节点：extract-role 工作流目录 节点ID --as 共享节点ID [--version 版本]
 - 发布共享节点新版本：role publish 共享节点ID --version 版本 [--body 文件] [--title 标题] [--summary 说明]
 - 查看运行：list、show 运行号 [节点ID] [--events]、todo
-- 定时开始工作流：trigger add 工作流目录 --product 工程 --requirement 需求文件 --cron "分 时 日 月 周" [--name 名称]（需求文件写在工程外的临时目录）；trigger list、enable|disable|delete 编号、fire 编号（立即试一次）
+- 定时或收到本机请求时开始工作流：trigger add 工作流目录 --product 工程 --requirement 需求文件 (--cron "分 时 日 月 周" | --webhook) [--name 名称]（需求文件写在工程外的临时目录；--webhook 输出的地址和口令只出现这一次，原样告诉用户）；trigger port [端口]；trigger list、enable|disable|delete 编号、fire 编号（立即试一次）
 不要替用户执行 flow decide。订阅模型 ID 用同一个程序的 auth models claude|gpt|gemini 查。"#,
         cli.display(),
         project.display()

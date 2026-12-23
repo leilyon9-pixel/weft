@@ -5,15 +5,23 @@ use serde_json::json;
 use std::{fs, path::Path};
 use weft::flow::{AutoStart, Flow};
 
-const USAGE: &str = "用法  weft-cli flow trigger add|list|enable|disable|delete|fire|serve|stop";
+const USAGE: &str =
+    "用法  weft-cli flow trigger add|list|enable|disable|delete|fire|serve|stop|port";
 
-fn describe(rule: &AutoStart) -> String {
+fn url(id: i64, port: u16) -> String {
+    format!("http://127.0.0.1:{port}/hooks/{id}")
+}
+
+fn describe(rule: &AutoStart, port: u16) -> String {
+    let when = match &rule.cron {
+        Some(cron) => cron.clone(),
+        None => url(rule.id, port),
+    };
     let mut line = format!(
-        "#{} {} · {} {} · {}\n  工作流 {}\n  产品 {}",
+        "#{} {} · {} {when} · {}\n  工作流 {}\n  产品 {}",
         rule.id,
         rule.name,
         rule.kind,
-        rule.cron.as_deref().unwrap_or_default(),
         if rule.enabled { "启用" } else { "停用" },
         rule.workflow,
         rule.product,
@@ -31,7 +39,7 @@ fn describe(rule: &AutoStart) -> String {
 fn report(flow: &Flow, id: i64) -> Result<Output> {
     let rule = flow.auto_start(id)?;
     let serving = flow.serving()?;
-    let mut text = describe(&rule);
+    let mut text = describe(&rule, flow.webhook_port()?);
     if rule.enabled && !serving {
         text.push_str(
             "\n常驻进程没有运行：打开 Weft 窗口会启动它，也可以运行 flow trigger serve",
@@ -53,10 +61,16 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<Output> {
     };
     match action.to_str() {
         Some("add") => {
-            let usage = "flow trigger add WORKFLOW --product PATH --requirement FILE --cron \"分 时 日 月 周\" [--name T]";
+            const HOOK: &str = "--webhook";
+            let usage = "flow trigger add WORKFLOW --product PATH --requirement FILE (--cron \"分 时 日 月 周\" | --webhook) [--name T]";
+            let (hook, rest): (Vec<_>, Vec<_>) = rest.iter().cloned().partition(|a| a == HOOK);
             let (positional, [product, requirement, cron, name]) =
-                parse_command_args(rest, ["--product", "--requirement", "--cron", "--name"])?;
+                parse_command_args(&rest, ["--product", "--requirement", "--cron", "--name"])?;
             let [workflow] = exact(positional, usage)?;
+            anyhow::ensure!(
+                hook.is_empty() == cron.is_some(),
+                "--cron 和 --webhook 要给且只给一个"
+            );
             let requirement = requirement.context("缺少 --requirement")?;
             let requirement = if requirement == "-" {
                 std::io::read_to_string(std::io::stdin().lock())?
@@ -65,14 +79,22 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<Output> {
                 fs::read_to_string(file)
                     .with_context(|| format!("无法读取需求 {}", file.display()))?
             };
+            let name = name.map(utf8).transpose()?;
+            let workflow = Path::new(workflow);
+            let product = Path::new(product.context("缺少 --product")?);
             let flow = Flow::open()?;
-            let id = flow.add_schedule(
-                name.map(utf8).transpose()?,
-                Path::new(workflow),
-                Path::new(product.context("缺少 --product")?),
-                &requirement,
-                utf8(cron.context("缺少 --cron")?)?,
-            )?;
+            let Some(cron) = cron else {
+                let (id, token) = flow.add_webhook(name, workflow, product, &requirement)?;
+                let mut out = report(&flow, id)?;
+                let url = url(id, flow.webhook_port()?);
+                out.text.push_str(&format!(
+                    "\n地址 POST {url}\n请求头 Authorization: Bearer {token}\n口令只显示这一次"
+                ));
+                out.json["url"] = json!(url);
+                out.json["token"] = json!(token);
+                return Ok(out);
+            };
+            let id = flow.add_schedule(name, workflow, product, &requirement, utf8(cron)?)?;
             report(&flow, id)
         }
         Some("list") => {
@@ -80,7 +102,10 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<Output> {
             let flow = Flow::open()?;
             let rules = flow.auto_starts()?;
             let serving = flow.serving()?;
-            let mut text: Vec<String> = rules.iter().map(describe).collect();
+            let port = flow.webhook_port()?;
+            // Left over from a server that has gone, it would say nothing.
+            let error = if serving { flow.webhook_error()? } else { None };
+            let mut text: Vec<String> = rules.iter().map(|rule| describe(rule, port)).collect();
             if text.is_empty() {
                 text.push("还没有触发器".into());
             }
@@ -88,8 +113,11 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<Output> {
                 "常驻进程{}",
                 if serving { "在运行" } else { "没有运行" }
             ));
+            if let Some(error) = &error {
+                text.push(format!("webhook 没有监听：{error}"));
+            }
             Ok(Output::new(
-                json!({"triggers": rules, "serving": serving}),
+                json!({"triggers": rules, "serving": serving, "webhook": {"port": port, "error": error}}),
                 text.join("\n"),
             ))
         }
@@ -128,6 +156,21 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<Output> {
             let [] = positionals(rest, "flow trigger serve")?;
             Flow::open()?.serve_triggers()?;
             Ok(Output::new(json!({"served": true}), "常驻进程已退出".into()))
+        }
+        Some("port") => {
+            let flow = Flow::open()?;
+            match rest {
+                [] => {}
+                [port] => flow.set_webhook_port(
+                    utf8(port)?.parse().context("端口的范围是 1 到 65535")?,
+                )?,
+                _ => bail!("用法  weft-cli flow trigger port [N]"),
+            }
+            let port = flow.webhook_port()?;
+            Ok(Output::new(
+                json!({"port": port}),
+                format!("webhook 端口 {port}"),
+            ))
         }
         Some("stop") => {
             let [] = positionals(rest, "flow trigger stop")?;

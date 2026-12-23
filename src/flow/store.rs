@@ -368,6 +368,7 @@ impl Store {
         };
         store.migrate_run_definitions()?;
         store.open_conversations()?;
+        store.add_webhook_columns()?;
         store.recover()?;
         Ok(store)
     }
@@ -463,6 +464,37 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Columns the trigger tables did not have while schedules were the only
+    /// kind of trigger.
+    fn add_webhook_columns(&self) -> Result<()> {
+        const ADDED: [(&str, &str, &str); 4] = [
+            ("triggers", "token", "TEXT"),
+            ("trigger_queue", "body", "TEXT"),
+            ("trigger_server", "port", "INTEGER"),
+            ("trigger_server", "error", "TEXT"),
+        ];
+        let missing = |table: &str, column: &str| {
+            self.db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+                [table, column],
+                |r| r.get::<_, bool>(0),
+            )
+        };
+        for (table, column, kind) in ADDED {
+            if !missing(table, column)? {
+                continue;
+            }
+            // As above: another process may be doing the same.
+            let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+            if missing(table, column)? {
+                self.db
+                    .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
 
