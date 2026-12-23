@@ -4,7 +4,7 @@
 use super::*;
 
 /// Lets a commit be made in the product and in the copies of it.
-fn identify(lab: &Lab) -> Result<()> {
+pub(super) fn identify(lab: &Lab) -> Result<()> {
     let product = lab.path("product");
     for (key, value) in [
         ("user.name", "Weft"),

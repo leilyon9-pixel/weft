@@ -109,7 +109,7 @@ impl Flow {
         reader: Option<&Item>,
     ) -> Result<Option<Input>> {
         if name == REQUIREMENT {
-            let path = session.dir.join("requirement.md");
+            let path = super::revise::requirement_file(&session.dir);
             return Ok(Some(Input {
                 name: name.into(),
                 from_step: None,

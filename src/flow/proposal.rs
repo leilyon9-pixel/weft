@@ -512,7 +512,7 @@ fn added(w: &Workflow, node: &Node) -> String {
 }
 
 /// What the change does, one line each, in the words the canvas uses.
-fn changes(
+pub(super) fn changes(
     before: Option<&Workflow>,
     after: &Workflow,
     renames: &BTreeMap<String, String>,
@@ -655,7 +655,7 @@ fn diff(before: &Value, after: &Value) -> String {
 }
 
 /// Every field that differs. A new workflow is shown whole.
-fn full_diff(before: Option<&Workflow>, after: &Workflow) -> Result<String> {
+pub(super) fn full_diff(before: Option<&Workflow>, after: &Workflow) -> Result<String> {
     let Some(before) = before else {
         return Ok(serde_json::to_string_pretty(&after.view())?);
     };

@@ -53,7 +53,7 @@ impl Flow {
         committed
     }
 
-    fn idle(&self, id: i64) -> Result<Run> {
+    pub(super) fn idle(&self, id: i64) -> Result<Run> {
         let run = self.run(id)?;
         ensure!(run.status != RunStatus::Running, "运行 #{id} 正在执行");
         Ok(run)

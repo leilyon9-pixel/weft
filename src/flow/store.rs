@@ -554,7 +554,7 @@ impl Store {
         )?)
     }
 
-    fn add_revision(&self, new: &NewRevision, parent: i64) -> Result<Option<i64>> {
+    pub(super) fn add_revision(&self, new: &NewRevision, parent: i64) -> Result<Option<i64>> {
         let plan = new
             .plan
             .map(|workflow| serde_json::to_string(&workflow.view()))
@@ -714,6 +714,15 @@ impl Store {
             params![allow_extra_usage, id],
         )?;
         self.set_run(id, RunStatus::Running, None)
+    }
+
+    /// The first line of the requirement, after the requirement changed.
+    pub fn set_requirement(&self, run: i64, summary: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE runs SET requirement=? WHERE id=?",
+            params![summary, run],
+        )?;
+        Ok(())
     }
 
     /// Retain history while retiring the old suffix of the execution, along

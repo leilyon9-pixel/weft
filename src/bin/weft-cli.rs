@@ -63,6 +63,10 @@ const HELP: &str = "Weft 命令行
                                  从已有节点提取共享角色定义到 roles/<ROLE_ID>/
   flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER]
                                  修改节点正文、订阅模型、推理强度或服务档
+  flow edit NODE --run RUN --body FILE
+  flow edit --run RUN --requirement FILE
+                                 改一次停着的运行的节点正文或需求（FILE 为 - 时读取标准输入），
+                                 不改源工作流，也不执行；输出生效要用的 rerun 或 resume 命令
   flow view WORKFLOW               导出定义、正文与推导边；移动过的节点带位置 layout
   flow preview WORKFLOW NODE [--run RUN] [--product PATH]
                                  预览实际送入模型的三层上下文（不调用模型）

@@ -374,8 +374,35 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             ))
         }
         Some("edit") => {
-            let (positional, [body, model, effort, tier]) =
-                parse_command_args(rest, ["--body", "--model", "--effort", "--service-tier"])?;
+            let (positional, [body, model, effort, tier, run, requirement]) = parse_command_args(
+                rest,
+                ["--body", "--model", "--effort", "--service-tier", "--run", "--requirement"],
+            )?;
+            if let Some(run) = run {
+                anyhow::ensure!(
+                    model.is_none() && effort.is_none() && tier.is_none(),
+                    "--run 只能改节点正文或需求"
+                );
+                let id = run_id(run)?;
+                let flow = Flow::open()?;
+                let changed = match (positional.as_slice(), body, requirement) {
+                    ([node], Some(body), None) => {
+                        flow.set_body(id, utf8(node)?, &fs::read_to_string(body)?)?
+                    }
+                    ([], None, Some(file)) if file == "-" => {
+                        let text = std::io::read_to_string(std::io::stdin().lock())?;
+                        flow.set_requirement(id, &text)?
+                    }
+                    ([], None, Some(file)) => {
+                        flow.set_requirement(id, &fs::read_to_string(file)?)?
+                    }
+                    _ => bail!(
+                        "用法  weft-cli flow edit NODE --run RUN --body FILE，或 flow edit --run RUN --requirement FILE"
+                    ),
+                };
+                return revised(&flow, changed, requirement.is_some());
+            }
+            anyhow::ensure!(requirement.is_none(), "--requirement 要和 --run 一起用");
             let [path, node] = exact(
                 positional,
                 "flow edit WORKFLOW NODE [--body FILE] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER]",
@@ -787,6 +814,44 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
         }
         _ => bail!("请查看 weft-cli --help 中的 flow 用法"),
     }
+}
+
+/// What was changed about a run, and the command that gets it used.
+fn revised(flow: &Flow, changed: flow::Revised, requirement: bool) -> Result<Output> {
+    let id = changed.run;
+    let run = flow.run(id)?;
+    let next = match (&changed.rerun, run.wait) {
+        (Some(node), _) => Some(format!("flow rerun {id} {node}")),
+        (None, Some(Wait::Confirm)) => Some(format!("flow decide {id} pass|reject --note TEXT")),
+        (None, Some(Wait::Exhausted)) => Some(format!("flow resume {id} --more N")),
+        (None, _) => changed.resume.then(|| format!("flow resume {id}")),
+    };
+    let mut text = match changed.version {
+        Some(version) => format!("#{id} 已改节点正文，计划 v{version}，还没有执行"),
+        None => format!("#{id} 已改需求「{}」，还没有执行", run.requirement),
+    };
+    let unread = requirement
+        && !flow
+            .workflow(id)?
+            .nodes
+            .iter()
+            .any(|n| n.reads.iter().any(|r| r == flow::REQUIREMENT));
+    if unread {
+        text.push_str("\n这个计划里没有节点读需求，改动只影响显示");
+    } else if let Some(next) = &next {
+        let _ = write!(text, "\n下一步：{next}");
+        if changed.rerun.is_some() && changed.resume {
+            let _ = write!(text, "（上次中断在这一步，flow resume {id} 也可以）");
+        }
+    } else {
+        text.push_str("\n运行已经结束，没有步骤会再用到这次改动");
+    }
+    if changed.items_kept {
+        text.push_str("\n清单里已做完的项用的是改动前的内容，不会重做");
+    }
+    let mut json = json!(changed);
+    json["next"] = json!(next.filter(|_| !unread));
+    Ok(Output::new(json, text))
 }
 
 /// The evidence a review rests on, one line each.

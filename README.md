@@ -145,6 +145,15 @@ Claude 的模型列表以官方 CLI 启动时报告的账号可用模型为准�
 
 这个提交只在运行停着时留在分支上。继续运行（`resume`、`decide`、`rerun`）后它会从运行分支上退回，改动仍在副本里，由工作流自己的提交步骤提交；工作流没有提交步骤时，跑完后再执行一次 `flow commit`。
 
+停着的运行可以直接改某个节点的正文或本次的需求，再从受影响的那一步接着跑，不用新开运行。只改这次运行，源工作流不变；运行正在执行时拒绝。
+
+```powershell
+& $cli --project . --json flow edit implement --run 1 --body 新正文.md
+& $cli --project . --json flow edit --run 1 --requirement 新需求.md
+```
+
+这两条命令只做修改，不执行。输出的 `next` 是让改动生效要用的命令：节点执行过给 `flow rerun`，还没执行过给 `flow resume`（停在人工确认时给 `flow decide`）。改需求时给出最早读过需求的节点；清单循环里已做完的项不会重做。需求是整篇替换，`-` 从标准输入读取，旧文本留在 `runs\<编号>\requirement*.md`。改过的正文记成一个计划版本，用 `flow versions` 查看。命令节点和引用共享角色的节点不能改正文。
+
 ## 对话与定义的命令行接口
 
 ```powershell

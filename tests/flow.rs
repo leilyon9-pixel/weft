@@ -20,6 +20,7 @@ use tempfile::TempDir;
 mod each_item;
 mod real_cli;
 mod run_commit;
+mod run_edit;
 mod triggers;
 
 /// What the model does when asked next.

@@ -49,6 +49,8 @@ mod prompt;
 mod proposal;
 pub use proposal::preview;
 mod replan;
+mod revise;
+pub use revise::Revised;
 mod role;
 mod score;
 mod store;
@@ -366,7 +368,7 @@ impl Flow {
         git(&product, &["branch", &branch, &base])?;
         let dir = self.run_dir(id);
         definition.save(&dir.join("workflow"))?;
-        fs::write(dir.join("requirement.md"), text)?;
+        fs::write(revise::requirement_file(&dir), text)?;
         create_worktree(&product, &self.product(id), &base)?;
         git(&self.product(id), &["switch", "--quiet", &branch])?;
         // Taking the entry off the queue and recording the run go together.
