@@ -283,6 +283,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
                 });
             Ok(Output::new(json!(result), display))
         }
+        Some("trigger") => super::trigger::run(rest),
         Some("workflows") => {
             let [] = positionals(rest, "flow workflows")?;
             let workflows = flow::discover(project)?;
@@ -847,12 +848,12 @@ fn show_version(flow: &Flow, id: i64, version: i64) -> Result<Output> {
     ))
 }
 
-fn progress(text: &str) {
+pub(super) fn progress(text: &str) {
     eprintln!("{text}");
 }
 
 /// The state of a run that this command has just executed.
-fn finished(flow: &Flow, id: i64) -> Result<Output> {
+pub(super) fn finished(flow: &Flow, id: i64) -> Result<Output> {
     let mut output = show(flow, id)?;
     let run = flow.run(id)?;
     output.code = match run.status {
@@ -970,6 +971,13 @@ fn show(flow: &Flow, id: i64) -> Result<Output> {
         run.branch,
         flow.product(id).display()
     );
+    if let Some(origin) = &run.origin {
+        let _ = writeln!(
+            text,
+            "来源 触发器 #{} {}（{}）",
+            origin.trigger, origin.name, origin.kind
+        );
+    }
     if let Some(ending) = &run.ending {
         let _ = writeln!(text, "结论 {} · {}", ending.conclusion, ending.reason);
     }

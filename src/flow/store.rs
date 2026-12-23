@@ -119,6 +119,16 @@ pub struct Run {
     pub elapsed_seconds: u64,
     pub created: String,
     pub updated: String,
+    /// The trigger that started it, unless someone did by hand.
+    pub origin: Option<Origin>,
+}
+
+/// A trigger as it was when it started a run.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Origin {
+    pub trigger: i64,
+    pub kind: String,
+    pub name: String,
 }
 
 /// One look at a run's plan: what was concluded and, if it changed the plan,
@@ -331,6 +341,16 @@ CREATE TABLE IF NOT EXISTS revisions(
   created TEXT NOT NULL DEFAULT (datetime('now','localtime')));
 CREATE INDEX IF NOT EXISTS revision_run ON revisions(run);
 CREATE TABLE IF NOT EXISTS superseded(step INTEGER PRIMARY KEY REFERENCES steps(id));
+CREATE TABLE IF NOT EXISTS triggers(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, kind TEXT NOT NULL,
+  workflow TEXT NOT NULL, product TEXT NOT NULL, requirement TEXT NOT NULL,
+  cron TEXT, enabled INTEGER NOT NULL DEFAULT 1, last_minute TEXT, last_error TEXT,
+  created TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE TABLE IF NOT EXISTS trigger_queue(source INTEGER PRIMARY KEY, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trigger_server(id INTEGER PRIMARY KEY CHECK(id=1), stop INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS run_origins(
+  run INTEGER PRIMARY KEY REFERENCES runs(id), source INTEGER NOT NULL,
+  kind TEXT NOT NULL, name TEXT NOT NULL);
 ";
 
 impl Store {
@@ -600,6 +620,23 @@ impl Store {
         Ok(())
     }
 
+    /// Records the trigger that started a run and takes it off the queue.
+    pub(super) fn set_origin(&self, run: i64, origin: &Origin) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO run_origins(run,source,kind,name) VALUES(?,?,?,?)",
+            params![run, origin.trigger, origin.kind, origin.name],
+        )?;
+        self.db.execute(
+            "DELETE FROM trigger_queue WHERE source=?",
+            [origin.trigger],
+        )?;
+        self.db.execute(
+            "UPDATE triggers SET last_error=NULL WHERE id=?",
+            [origin.trigger],
+        )?;
+        Ok(())
+    }
+
     pub fn set_run(&self, id: i64, status: RunStatus, wait: Option<Wait>) -> Result<()> {
         self.db.execute(
             "UPDATE runs SET status=?, wait=?, updated=datetime('now','localtime') WHERE id=?",
@@ -700,7 +737,9 @@ impl Store {
     const RUN_QUERY:&str="SELECT *, max(0, unixepoch(CASE WHEN status='运行中'
         THEN datetime('now','localtime') ELSE updated END) - unixepoch(created)) AS elapsed_seconds,
         (SELECT e.payload FROM steps s JOIN step_events e ON e.step=s.id
-         WHERE s.run=runs.id AND e.kind='run_end' AND s.id NOT IN (SELECT step FROM superseded)) AS ending
+         WHERE s.run=runs.id AND e.kind='run_end' AND s.id NOT IN (SELECT step FROM superseded)) AS ending,
+        (SELECT json_object('trigger',source,'kind',kind,'name',name)
+         FROM run_origins WHERE run=runs.id) AS origin
         FROM runs";
 
     pub fn runs(&self) -> Result<Vec<Run>> {
@@ -888,6 +927,7 @@ fn run_row(r: &Row) -> rusqlite::Result<Run> {
         created: r.get("created")?,
         updated: r.get("updated")?,
         elapsed_seconds: r.get("elapsed_seconds")?,
+        origin: r.get::<_, Option<String>>("origin")?.map(decode).transpose()?,
     })
 }
 
