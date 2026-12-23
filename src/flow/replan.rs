@@ -17,6 +17,7 @@ verdict 为 revise 时，change 填一个 JSON 字符串 {"workflow": 改后的�
 - 新节点只能是 agent 或 command，不带 on_fail，不能读失败节点及其下游的产出（会成环）；要让它看到失败现场，把对应产出加进失败节点的 on_fail.send。
 - 新节点只能用失败节点和它上游已经用到的命令。命令节点退出码非零会让运行停下，只在命令能成功退出时用它。
 - 不能删节点或改 ID，不能改工作流级的字段。
+- 原有步骤的执行顺序不能变（按 reads 排序，同时就绪的按书写顺序）；新节点在 nodes 里写在读取它的节点之前。
 - 人工节点不能改。命令节点以及带 pass 或 on_fail 的节点只能改 on_fail.goto 和 on_fail.send（send 只增不减）。
 - 其他 agent 节点只能增加 reads、改正文，且只限原打回目标和它之后的步骤。
 - 打回目标只能是原目标或它的上游，它要读的产出现在必须都已存在。
@@ -65,11 +66,10 @@ impl Flow {
     ) -> Result<Option<Wait>> {
         let run = &session.run;
         let steps = self.steps(run.id)?;
-        let position = steps
+        let failed = steps
             .iter()
-            .position(|s| s.id == id)
+            .find(|s| s.id == id)
             .context("找不到没有通过的步骤")?;
-        let failed = &steps[position];
         let node = session.workflow.node(&failed.node)?;
         let index_file = session.dir.join("index");
         let code = Code {
@@ -77,30 +77,36 @@ impl Flow {
             index: &index_file,
             base: &run.base,
         };
-        let now = format!("run-{}/review", run.id);
-        // A review whose process died never put the copy back, so go by how
-        // the failed step left it.
-        let cut_off = self
-            .events(id, 0)?
+        let events = self.events(id, 0)?;
+        // A review whose process died never put the copy back.
+        if let Some(cut_off) = events
             .iter()
             .rfind(|e| matches!(e.kind.as_str(), "review_start" | "review_end"))
-            .is_some_and(|e| e.kind == "review_start");
-        let kept = if cut_off {
-            let ended = format!("refs/weft/run-{}/{}-after", run.id, position + 1);
-            let (head, index) = git_state(&session.product, &ended)?;
-            Kept {
-                tree: failed.after.clone(),
-                head,
-                index,
-            }
-        } else {
-            Kept {
-                tree: code.snapshot(&now)?,
-                head: git(&session.product, &["rev-parse", "HEAD"])?,
-                index: git(&session.product, &["write-tree"])?,
-            }
-        };
-        self.store.event(id, "review_start", json!({}))?;
+            .filter(|e| e.kind == "review_start")
+        {
+            let text = |key: &str| {
+                let value = cut_off.payload[key].as_str();
+                value.map(str::to_owned).context("复核开始时的状态没有记全")
+            };
+            let started = Kept {
+                tree: text("tree")?,
+                head: text("head")?,
+                index: text("index")?,
+            };
+            self.put_back(session, &code, id, &started)?;
+        }
+        // Each start has refs of its own, which keep its objects.
+        let count = events.iter().filter(|e| e.kind == "review_start").count() + 1;
+        let start = format!("run-{}/review-{id}-{count}", run.id);
+        let tree = code.snapshot(&start)?;
+        record_git_state(&session.product, &start)?;
+        let (head, index) = git_state(&session.product, &format!("refs/weft/{start}"))?;
+        let kept = Kept { tree, head, index };
+        self.store.event(
+            id,
+            "review_start",
+            json!({"tree": kept.tree, "head": kept.head, "index": kept.index}),
+        )?;
         self.store.set_activity(id, "复核计划")?;
         report(&format!("{} · 复核计划", node.title));
 
@@ -108,11 +114,7 @@ impl Flow {
         fs::create_dir_all(&dir)?;
         let mut spent = agent::Report::default();
         let answer = self.consult(session, failed, &dir, &mut spent, report);
-        let reverted = put_back(session, &code, &now, &kept)?;
-        if !reverted.is_empty() {
-            self.store
-                .event(id, "review_reverted", json!({"files": reverted}))?;
-        }
+        self.put_back(session, &code, id, &kept)?;
         self.store.set_activity(id, "")?;
 
         let wait = match &answer {
@@ -149,6 +151,43 @@ impl Flow {
             answer.reason
         ));
         Ok(wait)
+    }
+
+    /// Returns the product copy to `kept`. What it held instead stays under
+    /// refs named by its content, and is recorded with the failed step.
+    fn put_back(&self, session: &Session, code: &Code, step: i64, kept: &Kept) -> Result<()> {
+        let dir = &session.product;
+        let tree = code.snapshot(&format!("run-{}/review", session.run.id))?;
+        let head = git(dir, &["rev-parse", "HEAD"])?;
+        let index = git(dir, &["write-tree"])?;
+        let branch = format!("refs/heads/{}", session.run.branch);
+        if tree == kept.tree
+            && head == kept.head
+            && index == kept.index
+            && git(dir, &["symbolic-ref", "-q", "HEAD"]).is_ok_and(|head| head == branch)
+        {
+            return Ok(());
+        }
+        let found = format!(
+            "refs/weft/run-{}/review-{step}-found-{}-{}-{}",
+            session.run.id,
+            short_fingerprint(&tree),
+            short_fingerprint(&head),
+            short_fingerprint(&index)
+        );
+        git(dir, &["update-ref", &found, &tree])?;
+        git(dir, &["update-ref", &format!("{found}-head"), &head])?;
+        git(dir, &["update-ref", &format!("{found}-index"), &index])?;
+        let files = code.changed(&kept.tree, &tree)?;
+        git(dir, &["symbolic-ref", "HEAD", &branch])?;
+        git(dir, &["update-ref", &branch, &kept.head])?;
+        git(dir, &["read-tree", &kept.index])?;
+        code.restore(&kept.tree)?;
+        self.store.event(
+            step,
+            "review_reverted",
+            json!({"files": files, "ref": found}),
+        )
     }
 
     /// Asks the model, giving it one chance to put a refused answer right. An
@@ -427,8 +466,18 @@ impl Flow {
                 );
             }
         }
+        // Steps that only the written order puts after a check must stay
+        // there, so compare the order they run in.
+        let kept = new.order().into_iter().filter(|n| old.node(&n.id).is_ok());
+        if let Some((was, now)) = old.order().into_iter().zip(kept).find(|(a, b)| a.id != b.id) {
+            bail!(
+                "原有步骤的执行顺序不能变：原来轮到「{}」的地方变成了「{}」",
+                was.title,
+                now.title
+            );
+        }
         for node in &old.nodes {
-            let (Some(was), Some(now)) = (&node.on_fail, &new.node(&node.id)?.on_fail) else {
+            let (Some(was), Some(now)) =(&node.on_fail, &new.node(&node.id)?.on_fail) else {
                 continue;
             };
             let moved = was.goto != now.goto;
@@ -452,24 +501,4 @@ impl Flow {
         }
         Ok(())
     }
-}
-
-/// Undoes whatever a review changed in the product copy, and lists the files.
-fn put_back(session: &Session, code: &Code, name: &str, kept: &Kept) -> Result<Vec<String>> {
-    let tree = code.snapshot(name)?;
-    let dir = &session.product;
-    let branch = format!("refs/heads/{}", session.run.branch);
-    let unchanged = tree == kept.tree
-        && git(dir, &["symbolic-ref", "-q", "HEAD"]).is_ok_and(|head| head == branch)
-        && git(dir, &["rev-parse", "HEAD"])? == kept.head
-        && git(dir, &["write-tree"])? == kept.index;
-    if unchanged {
-        return Ok(Vec::new());
-    }
-    let files = code.changed(&kept.tree, &tree)?;
-    git(dir, &["symbolic-ref", "HEAD", &branch])?;
-    git(dir, &["update-ref", &branch, &kept.head])?;
-    git(dir, &["read-tree", &kept.index])?;
-    code.restore(&kept.tree)?;
-    Ok(files)
 }

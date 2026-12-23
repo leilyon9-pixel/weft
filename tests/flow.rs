@@ -4360,3 +4360,88 @@ fn what_a_review_changes_in_the_copy_is_put_back() -> Result<()> {
     assert!(events.contains("review_reverted") && events.contains("extra.txt"), "{events}");
     Ok(())
 }
+
+#[test]
+fn a_new_plan_may_not_change_the_order_old_steps_run_in() -> Result<()> {
+    // Publishing waits for the check only because it is written after it.
+    let mut work = implement();
+    work["reads"] = json!(["run.requirement"]);
+    let lab = Lab::new(json!([
+        work,
+        {"id":"summary","title":"总结","kind":"agent","reads":["implement.changes"],"gives":{"text":"总结"}},
+        {"id":"check","title":"检查","kind":"command","reads":["implement.changes","summary.text"],
+         "run":["version","has-hello"],"on_fail":{"goto":"implement","max":3,"send":["check.log"]}},
+        {"id":"ship","title":"发布","kind":"command","reads":["implement.changes"],"run":["version"]},
+    ]))?;
+    lab.redefine(|w| w["replan"] = json!(true))?;
+    let swapped = lab.proposal(|w| w["nodes"].as_array_mut().unwrap().swap(2, 3), json!({}))?;
+    let waiting = lab.proposal(
+        |w| w["nodes"][1]["reads"] = json!(["implement.changes", "ship.log"]),
+        json!({}),
+    )?;
+    let summary = || Reply::Call("deliver", json!({"text":"改了问候"}));
+    let attempt = |text: &str| {
+        lab.script(greet(text));
+        lab.script([summary()]);
+    };
+    attempt("hi");
+    attempt("hey");
+    lab.script([verdict("revise", "check.log", Some(&swapped)), verdict("revise", "check.log", Some(&waiting))]);
+    attempt("hello");
+    let run = lab.start(0)?;
+    assert_eq!(run["version"], 1);
+    let revisions = lab.revisions()?;
+    assert_eq!(revisions[0]["verdict"], "拒绝");
+    for why in [lab.asked(7), revisions[0]["reason"].to_string()] {
+        assert!(why.contains("执行顺序不能变"), "{why}");
+    }
+    // Publishing ran once, after the check had passed.
+    assert_eq!(lab.invoke(&["show", "1", "ship"], 0)?["steps"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_killed_review_is_put_back_as_it_began_and_what_it_found_is_kept() -> Result<()> {
+    let lab = replan_lab(3)?;
+    let copy = lab.path("home/runs/1/product");
+    let asked = |count: usize| -> Result<()> {
+        let started = Instant::now();
+        while lab.requests.lock().unwrap().len() < count {
+            ensure!(started.elapsed() < Duration::from_secs(30), "复核没有开始");
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    };
+    lab.script(greet("hi"));
+    lab.script(greet("hey"));
+    lab.script([Reply::Hang]);
+    let mut child = lab.command(&START).stdout(Stdio::null()).spawn()?;
+    asked(5)?;
+    lab.invoke(&["stop", "1"], 0)?;
+    child.wait()?;
+
+    // The user works in the copy while the run is stopped.
+    write(&copy.join("user.txt"), "mine\n")?;
+    git(&copy, &["add", "user.txt"])?;
+    git(&copy, &["-c","user.name=u","-c","user.email=u@localhost","-c","commit.gpgsign=false","commit","-qm","user work"])?;
+    let committed = git(&copy, &["rev-parse", "HEAD"])?;
+    lab.script([Reply::Hang]);
+    let mut child = lab.command(&["resume", "1"]).stdout(Stdio::null()).spawn()?;
+    asked(6)?;
+    child.kill()?;
+    child.wait()?;
+    write(&copy.join("later.txt"), "after the kill\n")?;
+
+    lab.script([verdict("help", "check.log", None)]);
+    lab.invoke(&["resume", "1"], 3)?;
+    assert_eq!(git(&copy, &["rev-parse", "HEAD"])?, committed);
+    assert_eq!(fs::read_to_string(copy.join("user.txt"))?, "mine\n");
+    assert!(!copy.join("later.txt").exists());
+    let events = lab.invoke(&["show", "1", "check", "--events"], 0)?["events"].clone();
+    let found = events.as_array().unwrap().iter().find(|e| e["kind"] == "review_reverted").context("没有还原记录")?;
+    let found = found["payload"]["ref"].as_str().context("ref")?;
+    assert_eq!(git(&copy, &["show", &format!("{found}:later.txt")])?, "after the kill");
+    assert_eq!(git(&copy, &["rev-parse", &format!("{found}-head")])?, committed);
+    git(&copy, &["rev-parse", "--verify", &format!("{found}-index")])?;
+    Ok(())
+}
