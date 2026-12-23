@@ -3627,6 +3627,7 @@ dependencies = [
  "eframe",
  "egui-phosphor",
  "fs2",
+ "getrandom 0.4.3",
  "image",
  "png",
  "pulldown-cmark",

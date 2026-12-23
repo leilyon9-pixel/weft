@@ -81,10 +81,12 @@ const HELP: &str = "Weft 命令行
                                  中断、停止或回边用完后继续
   flow stop RUN                    停止运行，之后可用 resume 继续
 
-定时触发 · 规则存在本机运行库，由常驻进程执行
-  flow trigger add WORKFLOW --product PATH --requirement FILE --cron \"分 时 日 月 周\" [--name T]
-                                 按本机时间定时开始，错过的不补跑；FILE 为 - 时读取标准输入
+触发器 · 定时或 webhook，规则存在本机运行库，由常驻进程执行
+  flow trigger add WORKFLOW --product PATH --requirement FILE (--cron \"分 时 日 月 周\" | --webhook) [--name T]
+                                 --cron 按本机时间定时开始，错过的不补跑；--webhook 收到
+                                 本机请求时开始，输出的口令只显示一次；FILE 为 - 时读取标准输入
   flow trigger list                触发器、上次没能开始的原因和常驻进程状态
+  flow trigger port [N]            查看或设置 webhook 端口（只监听 127.0.0.1，默认 8737）
   flow trigger enable|disable|delete ID
   flow trigger fire ID             立即试触发一次
   flow trigger serve               常驻进程，打开的 Weft 窗口会自动启动它

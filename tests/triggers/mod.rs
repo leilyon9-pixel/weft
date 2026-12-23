@@ -169,3 +169,163 @@ fn what_cannot_start_is_dropped_with_its_reason() -> Result<()> {
     lab.invoke(&["trigger", "stop"], 0)?;
     Ok(())
 }
+
+fn free_port() -> Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// Adds a webhook and returns its number and token.
+fn hook(lab: &Lab) -> Result<(i64, String)> {
+    let added = lab.invoke(
+        &[
+            "trigger",
+            "add",
+            "workflow",
+            "--product",
+            "product",
+            "--requirement",
+            "requirement.md",
+            "--webhook",
+            "--name",
+            "来单",
+        ],
+        0,
+    )?;
+    Ok((
+        added["trigger"]["id"].as_i64().context("id")?,
+        added["token"].as_str().context("token")?.to_owned(),
+    ))
+}
+
+/// Sends a request and returns the status of the reply.
+fn send(port: u16, head: &str, body: &[u8]) -> Result<u16> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    write!(stream, "{head}Host: 127.0.0.1\r\n\r\n")?;
+    stream.write_all(body)?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    Ok(reply.split(' ').nth(1).context("状态")?.parse()?)
+}
+
+fn post(port: u16, id: i64, token: &str, body: &str) -> Result<u16> {
+    send(
+        port,
+        &format!(
+            "POST /hooks/{id} HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n",
+            body.len()
+        ),
+        body.as_bytes(),
+    )
+}
+
+fn listening(port: u16) -> bool {
+    TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
+#[test]
+fn a_request_with_the_token_starts_a_run() -> Result<()> {
+    let lab = quick()?;
+    let port = free_port()?;
+    lab.invoke(&["trigger", "port", &port.to_string()], 0)?;
+    let (id, token) = hook(&lab)?;
+    let _server = Server::start(&lab)?;
+    wait("开始监听", || Ok(listening(port)))?;
+    assert_eq!(post(port, id, &token, r#"{"order":"BODY_MARKER"}"#)?, 202);
+    wait("运行完成", || {
+        Ok(runs(&lab)?.iter().any(|run| run["status"] == "完成"))
+    })?;
+    let shown = lab.invoke(&["show", "1", "--events"], 0)?;
+    assert_eq!(
+        shown["run"]["origin"],
+        json!({"trigger":id,"kind":"webhook","name":"来单"})
+    );
+    assert_eq!(shown["run"]["requirement"], "换一句问候");
+    let requirement = fs::read_to_string(lab.path("home/runs/1/requirement.md"))?;
+    let marked = requirement.find("来自外部").context("没有标明来源")?;
+    assert!(requirement.find("改成 hello").context("固定文字")? < marked);
+    assert!(marked < requirement.find("BODY_MARKER").context("正文")?);
+
+    // The token was shown when it was made and nowhere since.
+    let seen = [
+        shown.to_string(),
+        lab.text(&["show", "1"])?,
+        lab.invoke(&["list"], 0)?.to_string(),
+        lab.invoke(&["trigger", "list"], 0)?.to_string(),
+        lab.text(&["trigger", "list"])?,
+        fs::read_to_string(lab.path("home/trigger.log"))?,
+    ];
+    assert!(seen.iter().all(|text| !text.contains(&token)));
+    Ok(())
+}
+
+#[test]
+fn requests_that_are_not_admitted_start_nothing() -> Result<()> {
+    let lab = quick()?;
+    let port = free_port()?;
+    lab.invoke(&["trigger", "port", &port.to_string()], 0)?;
+    let (id, token) = hook(&lab)?;
+    let (off, off_token) = hook(&lab)?;
+    lab.invoke(&["trigger", "disable", &off.to_string()], 0)?;
+    let _server = Server::start(&lab)?;
+    wait("开始监听", || Ok(listening(port)))?;
+
+    assert_eq!(post(port, id, &off_token, "x")?, 401);
+    assert_eq!(post(port, id, "", "x")?, 401);
+    assert_eq!(post(port, off, &off_token, "x")?, 401);
+    assert_eq!(post(port, 99, &token, "x")?, 401);
+    let bare = format!("POST /hooks/{id} HTTP/1.1\r\nContent-Length: 1\r\n");
+    assert_eq!(send(port, &bare, b"x")?, 401);
+    assert_eq!(post(port, id, &token, &"x".repeat(64 * 1024 + 1))?, 413);
+    let head = |line: &str| format!("{line}\r\nAuthorization: Bearer {token}\r\n");
+    assert_eq!(send(port, &head(&format!("GET /hooks/{id} HTTP/1.1")), b"")?, 405);
+    assert_eq!(send(port, &head("POST /other HTTP/1.1"), b"")?, 404);
+    assert_eq!(send(port, &head(&format!("POST /hooks/{id} HTTP/1.1")), b"")?, 411);
+    thread::sleep(Duration::from_secs(2));
+    assert!(runs(&lab)?.is_empty());
+    assert_eq!(rule(&lab)?["queued"], false);
+
+    // While a run is executing one request waits and the next is turned away.
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lab.path("home/flow.lock"))?;
+    lock.lock_exclusive()?;
+    assert_eq!(post(port, id, &token, "FIRST")?, 202);
+    assert_eq!(post(port, id, &token, "SECOND")?, 429);
+    FileExt::unlock(&lock)?;
+    wait("排队的运行完成", || {
+        Ok(runs(&lab)?.iter().any(|run| run["status"] == "完成"))
+    })?;
+    assert_eq!(runs(&lab)?.len(), 1);
+    assert!(fs::read_to_string(lab.path("home/runs/1/requirement.md"))?.contains("FIRST"));
+
+    // Nothing left to listen for.
+    lab.invoke(&["trigger", "disable", &id.to_string()], 0)?;
+    wait("停止监听", || Ok(!listening(port)))
+}
+
+#[test]
+fn a_taken_port_is_reported_and_schedules_go_on() -> Result<()> {
+    let lab = quick()?;
+    let taken = TcpListener::bind("127.0.0.1:0")?;
+    let port = taken.local_addr()?.port();
+    lab.invoke(&["trigger", "port", &port.to_string()], 0)?;
+    let (id, token) = hook(&lab)?;
+    add(&lab, "* * * * *")?;
+    let _server = Server::start(&lab)?;
+    wait("定时运行完成", || {
+        Ok(runs(&lab)?.iter().any(|run| run["status"] == "完成"))
+    })?;
+    let listed = lab.invoke(&["trigger", "list"], 0)?;
+    let error = listed["webhook"]["error"].as_str().context("没有原因")?;
+    assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
+
+    drop(taken);
+    wait("端口空出后开始监听", || {
+        Ok(lab.invoke(&["trigger", "list"], 0)?["webhook"]["error"] == Value::Null)
+    })?;
+    assert_eq!(post(port, id, &token, "")?, 202);
+    Ok(())
+}
