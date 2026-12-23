@@ -80,6 +80,9 @@ const HELP: &str = "Weft 命令行
   flow resume RUN [--more N] [--allow-extra-usage]
                                  中断、停止或回边用完后继续
   flow stop RUN                    停止运行，之后可用 resume 继续
+  flow commit RUN [--message TEXT]
+                                 把停着的运行里现有的改动提交到它的运行分支，被忽略的文件除外；
+                                 继续运行后这个提交从分支上退回，改动仍在副本里
 
 触发器 · 定时或 webhook，规则存在本机运行库，由常驻进程执行
   flow trigger add WORKFLOW --product PATH --requirement FILE (--cron \"分 时 日 月 周\" | --webhook) [--name T]

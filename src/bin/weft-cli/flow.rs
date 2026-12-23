@@ -660,6 +660,23 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             flow.resume(id, more, !extra.is_empty(), &progress)?;
             finished(&flow, id)
         }
+        Some("commit") => {
+            let (positional, [message]) = parse_command_args(rest, ["--message"])?;
+            let [run] = exact(positional, "flow commit RUN [--message TEXT]")?;
+            let message = message.map(utf8).transpose()?;
+            let id = run_id(run)?;
+            let flow = Flow::open()?;
+            let commit = flow.commit(id, message)?;
+            let run = flow.run(id)?;
+            let text = match &commit {
+                Some(commit) => format!(
+                    "#{id} 已提交到 {}：{commit}\n继续运行后这个提交会从运行分支上退回，改动仍在副本里",
+                    run.branch
+                ),
+                None => format!("#{id} 没有可提交的改动"),
+            };
+            Ok(Output::new(json!({"run": run, "commit": commit}), text))
+        }
         Some("stop") => {
             let [run] = positionals(rest, "flow stop RUN")?;
             let id = run_id(run)?;

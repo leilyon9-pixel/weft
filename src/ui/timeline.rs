@@ -225,6 +225,7 @@ impl Inspection {
             "mixed" => ("还原没做完，运行副本新旧混合".into(), String::new()),
             "mended" => ("运行副本已补做还原".into(), String::new()),
             "review_reverted" => ("已撤销复核对代码的改动".into(), files()),
+            "committed" => ("手动提交到运行分支，继续运行时退回".into(), field("commit").into()),
             other => (other.to_owned(), String::new()),
         };
         self.items.push(Item {

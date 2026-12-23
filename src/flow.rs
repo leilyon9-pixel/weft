@@ -28,6 +28,7 @@ pub mod background;
 mod chat;
 pub use chat::{Applied, Apply, DEFAULT_MODEL, NodeSubject, chat_choice, chat_tier};
 mod code;
+mod commit;
 mod conversation;
 pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
 mod definition;
@@ -419,6 +420,7 @@ impl Flow {
                 && step.status == StepStatus::Waiting,
             "待审批的步骤已变化，请刷新后确认"
         );
+        self.take_back_commit(&run)?;
         let outputs_dir = self.step_dir(id, step.id).join("outputs");
         let comment_file = outputs_dir.join(format!("{COMMENT}.md"));
         fs::write(&comment_file, note)?;
@@ -481,6 +483,7 @@ impl Flow {
             (None, Some(_)) => bail!("回边次数还没有用完，不需要 --more"),
             (None, None) => {}
         }
+        self.take_back_commit(&run)?;
         self.store.continue_run(id, allow_extra_usage)?;
         self.advance(id, StartAt::Resume, report)
     }
@@ -628,8 +631,10 @@ impl Flow {
         let latest = format!("refs/weft/run-{id}/{}-{end}", last_index + 1);
         let head = git(&product, &["rev-parse", "HEAD"])?;
         let staged = git(&product, &["write-tree"])?;
+        // A commit made by hand is not a change to the run; restoring drops it.
         ensure!(
-            git_state(&product, &latest)? == (head.clone(), staged.clone()),
+            git_state(&product, &latest)?
+                == self.before_commit(&run, head.clone(), staged.clone())?,
             "运行副本提交或暂存区已改变，无法安全重跑"
         );
         let (old_head, old_index) = git_state(&product, &checkpoint)?;

@@ -105,24 +105,8 @@ impl Flow {
             index: &index_file,
             base: &run.base,
         };
+        self.end_cut_off_review(run, &code, id)?;
         let events = self.events(id, 0)?;
-        // A review whose process died never put the copy back.
-        if let Some(cut_off) = events
-            .iter()
-            .rfind(|e| matches!(e.kind.as_str(), "review_start" | "review_end"))
-            .filter(|e| e.kind == "review_start")
-        {
-            let text = |key: &str| {
-                let value = cut_off.payload[key].as_str();
-                value.map(str::to_owned).context("复核开始时的状态没有记全")
-            };
-            let started = State {
-                tree: text("tree")?,
-                head: text("head")?,
-                index: text("index")?,
-            };
-            self.put_back(session, &code, id, &started)?;
-        }
         // Each start has refs of its own, which keep its objects.
         let count = events.iter().filter(|e| e.kind == "review_start").count() + 1;
         let start = format!("run-{}/review-{id}-{count}", run.id);
@@ -142,7 +126,7 @@ impl Flow {
         fs::create_dir_all(&dir)?;
         let mut spent = agent::Report::default();
         let answer = self.consult(session, failed, &dir, &mut spent, report);
-        self.put_back(session, &code, id, &kept)?;
+        self.put_back(run, &code, id, &kept)?;
         self.store.set_activity(id, "")?;
 
         let wait = match &answer {
@@ -181,14 +165,42 @@ impl Flow {
         Ok(wait)
     }
 
+    /// A review whose process died never put the copy back. Does that for the
+    /// failed `step`, if it has one, and records the review as over.
+    pub(super) fn end_cut_off_review(&self, run: &Run, code: &Code, step: i64) -> Result<()> {
+        let events = self.events(step, 0)?;
+        let Some(cut_off) = events
+            .iter()
+            .rfind(|e| matches!(e.kind.as_str(), "review_start" | "review_end"))
+            .filter(|e| e.kind == "review_start")
+        else {
+            return Ok(());
+        };
+        let text = |key: &str| {
+            let value = cut_off.payload[key].as_str();
+            value.map(str::to_owned).context("复核开始时的状态没有记全")
+        };
+        let started = State {
+            tree: text("tree")?,
+            head: text("head")?,
+            index: text("index")?,
+        };
+        self.put_back(run, code, step, &started)?;
+        self.store.event(
+            step,
+            "review_end",
+            json!({"verdict": Conclusion::Cut, "reason": "执行进程已退出"}),
+        )
+    }
+
     /// Returns the product copy to `kept`. What it held instead stays under
     /// refs named by its content, and is recorded with the failed step.
-    fn put_back(&self, session: &Session, code: &Code, step: i64, kept: &State) -> Result<()> {
-        let dir = &session.product;
-        let tree = code.snapshot(&format!("run-{}/review", session.run.id))?;
+    fn put_back(&self, run: &Run, code: &Code, step: i64, kept: &State) -> Result<()> {
+        let dir = code.dir;
+        let tree = code.snapshot(&format!("run-{}/review", run.id))?;
         let head = git(dir, &["rev-parse", "HEAD"])?;
         let index = git(dir, &["write-tree"])?;
-        let branch = format!("refs/heads/{}", session.run.branch);
+        let branch = format!("refs/heads/{}", run.branch);
         if tree == kept.tree
             && head == kept.head
             && index == kept.index
@@ -198,7 +210,7 @@ impl Flow {
         }
         let found = format!(
             "refs/weft/run-{}/review-{step}-found-{}-{}-{}",
-            session.run.id,
+            run.id,
             short_fingerprint(&tree),
             short_fingerprint(&head),
             short_fingerprint(&index)
@@ -208,7 +220,7 @@ impl Flow {
         git(dir, &["update-ref", &format!("{found}-index"), &index])?;
         let files = code.changed(&kept.tree, &tree)?;
         let held = State { tree, head, index };
-        code.restore_state(&session.run.branch, kept, &held)?;
+        code.restore_state(&run.branch, kept, &held)?;
         self.store.event(
             step,
             "review_reverted",
