@@ -234,20 +234,24 @@ pub(crate) fn run(
                 let id = item["id"].as_str().unwrap_or_default();
                 match item["type"].as_str() {
                     Some("command_execution") => {
-                        let text = item["command"].as_str().unwrap_or_default();
-                        activity(format!("exec {text}").trim_end());
+                        let args = json!({"command": item["command"].as_str().unwrap_or_default()});
+                        activity(&crate::flow::call_label(
+                            "command_execution",
+                            &args,
+                            req.product,
+                        ));
                         (req.emit)(
                             "tool_start",
                             json!({
                                 "toolCallId": id,
                                 "toolName": "command_execution",
-                                "args": {"command": text},
+                                "args": args,
                             }),
                         )?;
                     }
                     Some("mcp_tool_call") => {
                         let tool = item["tool"].as_str().unwrap_or("mcp");
-                        activity(tool);
+                        activity(&crate::flow::call_label(tool, &item["arguments"], req.product));
                         (req.emit)(
                             "tool_start",
                             json!({
@@ -289,14 +293,14 @@ pub(crate) fn run(
                         )?;
                     }
                     Some("web_search") => {
-                        let query = item["query"].as_str().unwrap_or_default();
-                        activity(format!("web_search {query}").trim_end());
+                        let args = json!({"query": item["query"].as_str().unwrap_or_default()});
+                        activity(&crate::flow::call_label("web_search", &args, req.product));
                         (req.emit)(
                             "tool_start",
                             json!({
                                 "toolCallId": id,
                                 "toolName": "web_search",
-                                "args": {"query": query},
+                                "args": args,
                             }),
                         )?;
                     }

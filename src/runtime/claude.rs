@@ -351,11 +351,7 @@ pub(crate) fn run(
                         if block["type"] == "tool_use" {
                             let name = block["name"].as_str().unwrap_or_default();
                             let input = &block["input"];
-                            let detail = ["file_path", "path", "pattern", "command"]
-                                .iter()
-                                .find_map(|k| input[*k].as_str())
-                                .unwrap_or_default();
-                            activity(format!("{name} {detail}").trim_end());
+                            activity(&crate::flow::call_label(name, input, req.product));
                             (req.emit)(
                                 "tool_start",
                                 json!({

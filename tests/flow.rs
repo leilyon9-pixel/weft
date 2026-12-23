@@ -698,7 +698,7 @@ fn stopping_a_run_ends_the_command_its_agent_is_running() -> Result<()> {
     node["commands"] = json!(["slow"]);
     let lab = Lab::new(json!([node]))?;
     lab.script([Reply::Call("run_command", json!({"name": "slow"}))]);
-    let mut child = lab.start_slow("1", "run_command slow")?;
+    let mut child = lab.start_slow("1", "运行 slow")?;
     let trace = lab.invoke(&["show", "1", "--events"], 0)?;
     assert!(
         trace["events"]
@@ -1020,7 +1020,7 @@ fn stream_is_visible_before_the_tool_finishes() -> Result<()> {
     node["commands"] = json!(["slow"]);
     let lab = Lab::new(json!([node]))?;
     lab.script([Reply::Stream, deliver()]);
-    let mut child = lab.start_slow("1", "run_command slow")?;
+    let mut child = lab.start_slow("1", "运行 slow")?;
     let live = lab.invoke(&["show", "--events", "1", "implement"], 0)?;
     write(&lab.path("release"), "")?;
     assert!(child.wait()?.success());
@@ -1344,7 +1344,7 @@ fn background_cli_keeps_running_without_a_desktop_handle() -> Result<()> {
     }
     let db = weft::flow::Flow::open_in(lab.path("home"))?;
     let steps = db.steps(1)?;
-    assert_eq!(steps[0].activity, "run_command slow");
+    assert_eq!(steps[0].activity, "运行 slow");
     let events = db.events(steps[0].id, 0)?;
     assert!(events.iter().any(|e| e.kind == "text_delta"));
     drop(job);

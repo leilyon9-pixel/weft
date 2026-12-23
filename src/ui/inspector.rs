@@ -474,7 +474,7 @@ impl App {
                 }
                 ui.add_space(6.);
                 ui.label(title(t, "执行过程", 12.));
-                info.render(ui, &mut self.detail);
+                info.render(ui);
             }
         }
         if node.kind == Kind::Human {
@@ -836,6 +836,44 @@ mod tests {
         assert_eq!(handed_over(&engine, step, COMMENT)?, "版本太旧");
         let outputs = engine.outputs(step)?;
         assert!(!outputs.iter().any(|o| o.name == CONSTRAINTS));
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_is_one_line_that_opens_to_the_whole_of_it() -> Result<()> {
+        let (temp, _dir, _engine, mut app, mut ui) = waiting()?;
+        // Only an agent step calls tools and none can run here, so the record
+        // it would leave is written directly.
+        let db = rusqlite::Connection::open(temp.path().join("home/flow.sqlite"))?;
+        let long = "很长".repeat(3000);
+        for (seq, kind, payload) in [
+            (
+                100,
+                "tool_start",
+                serde_json::json!({"toolCallId":"1","toolName":"Read",
+                    "args":{"file_path":"notes.md"}}),
+            ),
+            (
+                101,
+                "tool_end",
+                serde_json::json!({"toolCallId":"1","toolName":"tool",
+                    "result":{"content":format!("第一行内容\n{long}末尾")}}),
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO step_events(step,seq,kind,payload)
+                 SELECT id, ?1, ?2, ?3 FROM steps WHERE node='check'",
+                rusqlite::params![seq, kind, payload.to_string()],
+            )?;
+        }
+        app.choose_node("check", false)?;
+        ui.settle(&mut app);
+        assert!(ui.shows("读取 notes.md"), "{:?}", ui.labels());
+        assert!(!ui.shows("第一行内容"), "{:?}", ui.labels());
+        let line = ui.find(|text, _| text.contains("读取 notes.md"));
+        ui.click(&mut app, line);
+        assert!(ui.shows("file_path: notes.md"), "{:?}", ui.labels());
+        assert!(ui.shows("第一行内容") && ui.shows("末尾"), "{:?}", ui.labels());
         Ok(())
     }
 

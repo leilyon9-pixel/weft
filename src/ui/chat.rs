@@ -995,7 +995,7 @@ fn turn(ui: &mut Ui, asked: &SavedMessage, replied: bool, running: bool) {
     let mut listed = !replied;
     if replied && !asked.process.is_empty() {
         ui.add_space(6.);
-        listed = fold(ui, id, &flow::summary(&asked.process), t.fg2);
+        listed = fold(ui, id, &flow::summary(&asked.process), t.fg2, false);
     }
     if listed {
         for (i, activity) in asked.process.iter().enumerate() {
@@ -1008,7 +1008,7 @@ fn turn(ui: &mut Ui, asked: &SavedMessage, replied: bool, running: bool) {
                     failed,
                 } => {
                     let color = if *failed { t.fail } else { t.fg2 };
-                    if fold(ui, id.with(i), label, color) && !detail.is_empty() {
+                    if fold(ui, id.with(i), label, color, *failed) && !detail.is_empty() {
                         code_block(ui, (asked.id, i), detail);
                     }
                 }
@@ -1025,7 +1025,15 @@ fn turn(ui: &mut Ui, asked: &SavedMessage, replied: bool, running: bool) {
 }
 
 /// A line that opens and closes what is under it. Returns whether it is open.
-fn fold(ui: &mut Ui, id: egui::Id, text: &str, color: egui::Color32) -> bool {
+/// It is cut to the width unless `whole`, which wraps it: a failure's reason
+/// ends its line and has to be seen.
+pub(super) fn fold(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &str,
+    color: egui::Color32,
+    whole: bool,
+) -> bool {
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let caret = if open {
         icon::CARET_DOWN
@@ -1035,8 +1043,13 @@ fn fold(ui: &mut Ui, id: egui::Id, text: &str, color: egui::Color32) -> bool {
     let line = RichText::new(format!("{caret}  {text}"))
         .size(12.)
         .color(color);
+    let mode = if whole {
+        egui::TextWrapMode::Wrap
+    } else {
+        egui::TextWrapMode::Truncate
+    };
     let label = egui::Label::new(line)
-        .truncate()
+        .wrap_mode(mode)
         .selectable(false)
         .sense(egui::Sense::click());
     if ui
@@ -1067,7 +1080,7 @@ fn proposal_card(
         ui.add(egui::Label::new(line).wrap().selectable(true));
     }
     if let Some(diff) = p["diff"].as_str()
-        && fold(ui, egui::Id::new(("diff", id)), "完整差异", t.fg2)
+        && fold(ui, egui::Id::new(("diff", id)), "完整差异", t.fg2, false)
     {
         code_block(ui, ("proposal", id), diff);
     }

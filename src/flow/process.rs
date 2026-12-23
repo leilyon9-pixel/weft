@@ -1,11 +1,14 @@
-//! What the model did on the way to a reply: the events a turn keeps, made
-//! from the executors' events, and the lines the desktop and the CLI show.
+//! What the model did on the way to a reply or a step's result: the executors'
+//! events told briefly, as the desktop and the CLI show them.
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
 const DETAIL_CHARS: usize = 4000;
+/// How much of a failed call's target and reason share its line.
+const TARGET_CHARS: usize = 60;
+const REASON_CHARS: usize = 80;
 
 /// One line of a turn's process.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -22,6 +25,30 @@ pub enum Activity {
 }
 
 impl Activity {
+    /// Puts what came of a call, as [`tool_event`] told it, into its line. A
+    /// failure says why on the line itself.
+    pub fn finish(&mut self, result: &Value) {
+        let Self::Tool {
+            label,
+            detail,
+            failed,
+        } = self
+        else {
+            return;
+        };
+        *failed = result["failed"] == true;
+        let result = result["detail"].as_str().unwrap_or_default();
+        if !result.is_empty() {
+            if !detail.is_empty() {
+                detail.push_str("\n\n");
+            }
+            detail.push_str(result);
+        }
+        if *failed {
+            explain(label, result);
+        }
+    }
+
     pub fn line(&self) -> &str {
         match self {
             Self::Note { text } => text,
@@ -45,17 +72,79 @@ fn clip(text: &str) -> String {
     }
 }
 
-/// A string as it is, a list of text blocks joined, anything else as JSON.
+/// A value as text to read: strings as they are, fields one to a line, and
+/// pictures and other encoded files named rather than spelled out.
 fn readable(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::String(text) => text.clone(),
-        Value::Array(blocks) if blocks.iter().all(|b| b["text"].is_string()) => blocks
-            .iter()
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+        Value::Array(items) => {
+            let parts: Vec<_> = items.iter().map(readable).collect();
+            let records = items.iter().any(|item| item.is_object() && item["type"] != "text");
+            let gap = if records && parts.iter().any(|p| p.contains('\n')) {
+                "\n\n"
+            } else {
+                "\n"
+            };
+            parts.join(gap)
+        }
+        Value::Object(fields) => {
+            if value["type"] == "image" {
+                return "图片".into();
+            }
+            if value["source"]["type"] == "base64" {
+                return "文件".into();
+            }
+            if value["type"] == "text"
+                && let Some(text) = value["text"].as_str()
+            {
+                return text.to_owned();
+            }
+            fields
+                .iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(name, value)| {
+                    let value = readable(value);
+                    let gap = if value.contains('\n') { "\n" } else { " " };
+                    format!("{name}:{gap}{value}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The first `limit` characters, marked if there were more.
+fn brief(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// Adds to a failed call's line the first thing its result says went wrong.
+fn explain(label: &mut String, result: &str) {
+    let mut lines = result
+        .lines()
+        .map(|line| {
+            line.trim()
+                .trim_start_matches("<tool_use_error>")
+                .trim_end_matches("</tool_use_error>")
+        })
+        .filter(|line| !line.is_empty());
+    let first = lines.next();
+    // Claude opens a failed command's output with its exit code alone.
+    let reason = match first {
+        Some(code) if code.starts_with("Exit code") => lines.next().or(first),
+        _ => first,
+    };
+    if let Some(reason) = reason {
+        *label = format!(
+            "{} — {}",
+            brief(label, TARGET_CHARS),
+            brief(reason, REASON_CHARS)
+        );
     }
 }
 
@@ -83,7 +172,8 @@ fn unwrapped(command: &str) -> &str {
         .unwrap_or(inner)
 }
 
-fn label(tool: &str, args: &Value, root: &Path) -> String {
+/// What a call does, in one line.
+pub(crate) fn label(tool: &str, args: &Value, root: &Path) -> String {
     let first = |keys: &[&str]| {
         keys.iter()
             .find_map(|key| args[*key].as_str())
@@ -106,7 +196,11 @@ fn label(tool: &str, args: &Value, root: &Path) -> String {
         }
         "bash" | "powershell" | "command_execution" | "run_command" => (
             "运行",
-            unwrapped(first(&["command", "CommandLine", "name"])).to_owned(),
+            match first(&["description"]) {
+                "" => unwrapped(first(&["command", "CommandLine", "name"])),
+                said => said,
+            }
+            .to_owned(),
         ),
         "grep" | "grep_search" => ("搜索", first(&["pattern", "Query"]).to_owned()),
         "glob" | "find" => ("查找", first(&["pattern", "Pattern"]).to_owned()),
@@ -114,42 +208,49 @@ fn label(tool: &str, args: &Value, root: &Path) -> String {
         "webfetch" => ("打开", first(&["url"]).to_owned()),
         "websearch" | "web_search" => ("搜索网页", first(&["query"]).to_owned()),
         "agent" | "task" => ("子代理", first(&["description"]).to_owned()),
+        "structuredoutput" | "deliver" => ("交付产出", String::new()),
         _ => (tool, first(&["file_path", "path", "command", "query"]).to_owned()),
     };
     let target = target.lines().next().unwrap_or_default();
     format!("{verb} {target}").trim_end().to_owned()
 }
 
-/// The event a turn keeps for an executor's event, if it keeps one. The tools
-/// that only deliver the reply are not part of the process.
-pub(super) fn record(kind: &str, payload: &Value, root: &Path) -> Option<(&'static str, Value)> {
+/// A call (`tool`) or what came of it (`result`), from an executor's event. The
+/// tools that only deliver a chat's reply are not part of the process. A call
+/// that delivers outputs is marked `delivery`: it only matters if it fails.
+pub fn tool_event(kind: &str, payload: &Value, root: &Path) -> Option<(&'static str, Value)> {
     let tool = payload["toolName"].as_str().unwrap_or_default();
-    if matches!(
-        tool,
-        "StructuredOutput" | "reply" | "propose_workflow"
-    ) {
+    if matches!(tool, "reply" | "propose_workflow") {
         return None;
     }
     match kind {
-        "text_delta" => Some(("text", json!({"delta": payload["delta"]}))),
         "tool_start" => Some((
             "tool",
             json!({
                 "id": payload["toolCallId"],
                 "label": label(tool, &payload["args"], root),
-                "detail": clip(&readable(&payload["args"])),
+                "detail": readable(&payload["args"]),
+                "delivery": matches!(tool, "StructuredOutput" | "deliver"),
             }),
         )),
         // Codex reports a file change only once it is made.
-        "tool_end" if tool == "file_change" => Some((
-            "tool",
-            json!({
-                "id": payload["toolCallId"],
-                "label": label(tool, &payload["result"], root),
-                "detail": clip(&readable(&payload["result"])),
-                "failed": payload["isError"] == true,
-            }),
-        )),
+        "tool_end" if tool == "file_change" => {
+            let failed = payload["isError"] == true;
+            let detail = readable(&payload["result"]);
+            let mut label = label(tool, &payload["result"], root);
+            if failed {
+                explain(&mut label, "没有改成");
+            }
+            Some((
+                "tool",
+                json!({
+                    "id": payload["toolCallId"],
+                    "label": label,
+                    "detail": detail,
+                    "failed": failed,
+                }),
+            ))
+        }
         "tool_end" => {
             let result = &payload["result"];
             let content = result.get("content").unwrap_or(result);
@@ -158,12 +259,35 @@ pub(super) fn record(kind: &str, payload: &Value, root: &Path) -> Option<(&'stat
                 json!({
                     "id": payload["toolCallId"],
                     "failed": payload["isError"] == true,
-                    "detail": clip(&readable(content)),
+                    "detail": readable(content),
                 }),
             ))
         }
         _ => None,
     }
+}
+
+/// The event a turn keeps for an executor's event, if it keeps one.
+pub(super) fn record(kind: &str, payload: &Value, root: &Path) -> Option<(&'static str, Value)> {
+    if kind == "text_delta" {
+        return Some(("text", json!({"delta": payload["delta"]})));
+    }
+    let (kind, mut kept) = tool_event(kind, payload, root)?;
+    // A conversation shows the reply, however it was delivered.
+    if kept["delivery"] == true {
+        return None;
+    }
+    kept["detail"] = clip(kept["detail"].as_str().unwrap_or_default()).into();
+    Some((kind, kept))
+}
+
+/// Whether a reply is only the object a step delivers its outputs in, which the
+/// step shows as its outputs.
+pub fn is_structured(text: &str) -> bool {
+    let text = text.trim();
+    let text = text.strip_prefix("```json").unwrap_or(text);
+    let text = text.strip_suffix("```").unwrap_or(text);
+    serde_json::from_str::<serde_json::Map<String, Value>>(text.trim()).is_ok()
 }
 
 /// A CLI that answers with JSON also says that JSON as text.
@@ -193,14 +317,8 @@ pub(super) fn activities(events: &[(String, Value)], replied: bool) -> Vec<Activ
             }
             "result" => {
                 if let Some(&(_, at)) = calls.iter().rev().find(|(id, _)| **id == payload["id"])
-                    && let Activity::Tool { detail, failed, .. } = &mut lines[at]
                 {
-                    *failed = payload["failed"] == true;
-                    let result = field("detail");
-                    if !result.is_empty() {
-                        detail.push_str("\n\n");
-                        detail.push_str(&result);
-                    }
+                    lines[at].finish(payload);
                 }
             }
             _ => {}
@@ -261,7 +379,7 @@ mod tests {
         let running = activities(&events, false);
         assert_eq!(
             running.iter().map(Activity::line).collect::<Vec<_>>(),
-            ["先看入口。", "读取 src/main.rs", "运行 cargo test", "改完了。"]
+            ["先看入口。", "读取 src/main.rs", "运行 cargo test — 失败", "改完了。"]
         );
         assert!(matches!(&running[2], Activity::Tool { failed: true, detail, .. } if detail.contains("失败")));
         let done = activities(&events, true);

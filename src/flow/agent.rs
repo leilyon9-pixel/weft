@@ -206,13 +206,8 @@ fn run_pi(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)) -> Res
                 bail!("开始使用额外用量，已中止这一步");
             }
             Some("tool_execution_start") => {
-                let args = &event["args"];
-                let detail = ["path", "name", "pattern"]
-                    .iter()
-                    .find_map(|key| args[*key].as_str())
-                    .unwrap_or_default();
                 let tool = event["toolName"].as_str().unwrap_or_default();
-                activity(format!("{tool} {detail}").trim_end());
+                activity(&super::process::label(tool, &event["args"], job.product));
             }
             Some("tool_execution_end") => {
                 let tool = event["toolName"].as_str().unwrap_or_default();
