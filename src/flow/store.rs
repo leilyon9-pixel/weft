@@ -188,6 +188,34 @@ pub struct Step {
     pub usage: Value,
     pub started: String,
     pub finished: Option<String>,
+    /// The item of a list this step was done for, inside a loop.
+    pub item: Option<Item>,
+}
+
+/// Where a loop over a list stands.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Item {
+    /// The node that ends the loop.
+    pub each: String,
+    /// The newest step the loop depends on from outside. Items done since
+    /// another one belong to an earlier pass.
+    pub since: i64,
+    /// Counted from 1.
+    pub index: usize,
+    pub total: usize,
+    pub text: String,
+}
+
+impl Item {
+    /// Such as `第 2/3 项`.
+    pub fn place(&self) -> String {
+        format!("第 {}/{} 项", self.index, self.total)
+    }
+
+    /// Such as `第 2/3 项 · 椅子`.
+    pub fn label(&self) -> String {
+        format!("{} · {}", self.place(), self.text)
+    }
 }
 
 #[derive(Serialize)]
@@ -216,6 +244,7 @@ pub struct NewStep<'a> {
     pub status: StepStatus,
     pub definition: &'a str,
     pub before: &'a str,
+    pub item: Option<&'a Item>,
 }
 
 pub struct Finish<'a> {
@@ -692,7 +721,8 @@ impl Store {
     pub fn steps(&self, run: i64) -> Result<Vec<Step>> {
         self.query(
             "SELECT *, EXISTS(SELECT 1 FROM superseded WHERE step=steps.id) AS superseded,
-             (SELECT payload FROM step_events WHERE step=steps.id AND kind='run_end') AS ending
+             (SELECT payload FROM step_events WHERE step=steps.id AND kind='run_end') AS ending,
+             (SELECT payload FROM step_events WHERE step=steps.id AND kind='item') AS item
              FROM steps WHERE run=? ORDER BY id",
             [run],
             step_row,
@@ -736,6 +766,9 @@ impl Store {
             "step_start",
             json!({"node": step.node,"trigger": step.trigger,"status":step.status}),
         )?;
+        if let Some(item) = step.item {
+            self.event(id, "item", json!(item))?;
+        }
         transaction.commit()?;
         Ok(id)
     }
@@ -880,5 +913,6 @@ fn step_row(r: &Row) -> rusqlite::Result<Step> {
         usage: json("usage")?,
         started: r.get("started")?,
         finished: r.get("finished")?,
+        item: r.get::<_, Option<String>>("item")?.map(decode).transpose()?,
     })
 }

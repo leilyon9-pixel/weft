@@ -30,6 +30,7 @@ mod code;
 mod conversation;
 pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
 mod definition;
+mod each;
 pub mod layout;
 mod picture;
 pub use picture::{Picture, picture_at};
@@ -51,8 +52,9 @@ use definition::{fill, split_ref};
 use store::{Finish, NewStep, Store};
 
 pub use definition::{
-    Agent, CHANGES, COMMENT, CONSTRAINTS, Edge, End, Give, Issue, Kind, LOG, Link, Node, NodeEdit,
-    Better, KeepBest, OnFail, Part, REQUIREMENT, Removal, Workflow, WorkflowEntry, WorkflowView, discover,
+    Agent, CHANGES, COMMENT, CONSTRAINTS, Each, Edge, End, Give, ITEM, Issue, Kind, LOG, Link, Node,
+    NodeEdit, Better, KeepBest, OnFail, Part, REQUIREMENT, Removal, Workflow, WorkflowEntry, WorkflowView,
+    discover,
 };
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
 pub use replan::changed_nodes;
@@ -60,8 +62,8 @@ pub use role::{
     Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node, find_roles_dir,
 };
 pub use store::{
-    Author, Conclusion, Ending, Input, Outcome, Output, Revision, Run, RunStatus, Step, StepEvent,
-    StepStatus, Trigger, Wait,
+    Author, Conclusion, Ending, Input, Item, Outcome, Output, Revision, Run, RunStatus, Step,
+    StepEvent, StepStatus, Trigger, Wait,
 };
 pub use trial::{Case, TrialOptions, TrialReport, run_trial};
 
@@ -220,7 +222,15 @@ impl Flow {
                 {
                     notices.push(self.sent_back(&workflow, &steps, failed_step)?);
                 }
-                return prompt::layers(&workflow, node, &product_dir, &inputs, &steps, &notices);
+                return prompt::layers(
+                    &workflow,
+                    node,
+                    &product_dir,
+                    &inputs,
+                    &steps,
+                    &notices,
+                    step.item.as_ref(),
+                );
             }
             return prompt::preview_definition(&workflow, node, Some(&product_dir));
         }
@@ -474,17 +484,52 @@ impl Flow {
             .rposition(|s| !s.superseded && s.node == node)
             .with_context(|| format!("节点 {node} 还没有可重跑的记录"))?;
         let target = &steps[index];
+        // Inside a loop only the item at hand is redone: going back to an
+        // earlier one would throw away what came after it.
+        let active: Vec<Step> = self.active_steps(id)?;
+        if let Some(at) = self.current_item(&workflow, node, &active)?
+            && target.item.as_ref() != Some(&at)
+        {
+            let ran: Vec<_> = workflow
+                .order()
+                .into_iter()
+                .filter(|n| {
+                    active
+                        .iter()
+                        .any(|s| s.node == n.id && s.item.as_ref() == Some(&at))
+                })
+                .map(|n| n.id.as_str())
+                .collect();
+            let ran = match ran.is_empty() {
+                true => "这一项还没有步骤执行过，用 flow resume 继续".into(),
+                false => format!("这一项可以重跑：{}", ran.join("、")),
+            };
+            bail!(
+                "当前是{}「{}」，{node} 在这一项还没有执行过；{ran}",
+                at.place(),
+                at.text
+            );
+        }
         if let Some((_, new, _)) = change {
             // A new dependency must already be available at the checkpoint.
             for name in &new.node(node)?.reads {
-                if name == REQUIREMENT {
+                if name == REQUIREMENT || name == ITEM {
                     continue;
                 }
                 let (source, key) = split_ref(name).context("输入引用有误")?;
+                let item = target.item.as_ref().filter(|item| {
+                    new.each_of(source)
+                        .is_some_and(|(end, _)| end.id == item.each)
+                });
                 let prior = steps[..index]
                     .iter()
                     .rev()
-                    .find(|s| !s.superseded && s.node == source && s.status == StepStatus::Passed)
+                    .find(|s| {
+                        !s.superseded
+                            && s.node == source
+                            && s.status == StepStatus::Passed
+                            && item.is_none_or(|item| s.item.as_ref() == Some(item))
+                    })
                     .with_context(|| {
                         format!("检查点之前没有 {source} 的有效产出，请保存工作流后新建运行")
                     })?;
@@ -668,12 +713,21 @@ impl Flow {
         let mut next = match start {
             StartAt::Resume => self.take_up(session)?,
             StartAt::Next => None,
-            StartAt::Rerun(target) => Some(Next::Run(PlannedStep {
-                node: session.workflow.node(&target.node)?,
-                trigger: Trigger::Rerun,
-                cause: target.cause,
-                redo: None,
-            })),
+            // A changed definition may start a list over, and then the records
+            // alone say what comes first.
+            StartAt::Rerun(target) => {
+                let steps = self.active_steps(id)?;
+                (self.current_item(&session.workflow, &target.node, &steps)? == target.item)
+                    .then(|| -> Result<_> {
+                        Ok(Next::Run(PlannedStep {
+                            node: session.workflow.node(&target.node)?,
+                            trigger: Trigger::Rerun,
+                            cause: target.cause,
+                            redo: None,
+                        }))
+                    })
+                    .transpose()?
+            }
         };
         let (status, wait) = loop {
             let wait = match next.take().map_or_else(|| self.next(session), Ok)? {
@@ -763,7 +817,11 @@ impl Flow {
                 .iter()
                 .map(|id| settled.get(id).copied())
                 .collect();
-            let latest = steps.iter().rfind(|s| s.node == node.id);
+            // Inside a loop, only what was done for the item at hand counts.
+            let item = self.current_item(&session.workflow, &node.id, &steps)?;
+            let latest = steps.iter().rfind(|s| {
+                s.node == node.id && item.as_ref().is_none_or(|item| s.item.as_ref() == Some(item))
+            });
             match (sources, latest) {
                 (Some(sources), Some(step))
                     if step.status == StepStatus::Passed
@@ -821,10 +879,12 @@ impl Flow {
     ) -> Result<Option<Wait>> {
         let run = &session.run;
         let node = task.node;
+        let item =
+            self.current_item(&session.workflow, &node.id, &self.active_steps(run.id)?)?;
         let mut inputs = Vec::new();
         for name in &node.reads {
             inputs.push(
-                self.input(session, name)?
+                self.input(session, name, item.as_ref())?
                     .with_context(|| format!("还没有产出 {name}"))?,
             );
         }
@@ -839,7 +899,7 @@ impl Flow {
             notices.push(self.sent_back(&session.workflow, &steps, step)?);
             for name in failed.on_fail.iter().flat_map(|back| &back.send) {
                 // A node that failed early may not have produced everything.
-                if let Some(input) = self.input(session, name)? {
+                if let Some(input) = self.input(session, name, item.as_ref())? {
                     inputs.push(Input {
                         feedback: true,
                         ..input
@@ -877,16 +937,20 @@ impl Flow {
                 },
                 definition: &fingerprint(session.workflow.node_text(node)?.as_bytes())?,
                 before: &before,
+                item: item.as_ref(),
             },
             &inputs,
         )?;
         let dir = self.step_dir(run.id, step);
         fs::create_dir_all(dir.join("outputs"))?;
+        let place = item
+            .as_ref()
+            .map_or_else(String::new, |item| format!(" · {}", item.label()));
         if human {
-            report(&format!("{} · 等你处理", node.title));
+            report(&format!("{} · 等你处理{place}", node.title));
             return Ok(Some(Wait::Confirm));
         }
-        report(&format!("{} · 开始", node.title));
+        report(&format!("{} · 开始{place}", node.title));
 
         let mut agent = agent::Report::default();
         let result = if node.kind == Kind::Agent {
@@ -898,6 +962,7 @@ impl Flow {
                 &inputs,
                 &all_steps,
                 &notices,
+                item.as_ref(),
             )?;
             self.run_agent(session, node, step, &inputs, &prompt, &mut agent, report)
         } else {
@@ -1016,6 +1081,17 @@ impl Flow {
         let dir = dir.join("outputs");
         let mut refused = None;
         for (name, give) in &node.gives {
+            if let Give::Items { .. } = give {
+                let listed = each::delivered(&outputs[name])?;
+                if listed.is_empty() {
+                    refused.get_or_insert(format!("清单 {name} 是空的"));
+                    continue;
+                }
+                let file = dir.join(format!("{name}.md"));
+                fs::write(&file, listed)?;
+                self.output(step, name, &file)?;
+                continue;
+            }
             let text = outputs[name].as_str().context("交付的内容格式有误")?;
             let file = if let Give::Image { .. } = give {
                 match picture::deliver(&session.product, text, &dir, name) {
@@ -1056,7 +1132,7 @@ impl Flow {
             .iter()
             .map(|(name, give)| {
                 let extension = match give {
-                    Give::Number { .. } => "txt",
+                    Give::Number { .. } | Give::Items { .. } => "txt",
                     _ => "png",
                 };
                 (format!("{}.{name}", node.id), dir.join(format!("{name}.{extension}")))
@@ -1106,6 +1182,7 @@ impl Flow {
             let written = &own[&format!("{}.{name}", node.id)];
             let kept = match give {
                 Give::Number { .. } => score::read(written).map(|_| written.clone()),
+                Give::Items { .. } => each::written(written),
                 _ => picture::keep(written),
             };
             match kept {
@@ -1125,42 +1202,6 @@ impl Flow {
     fn output(&self, step: i64, name: &str, path: &Path) -> Result<()> {
         self.store
             .add_output(step, name, path, &fingerprint(&fs::read(path)?)?)
-    }
-
-    /// The latest version of an output within this run, if there is one yet.
-    fn input(&self, session: &Session, name: &str) -> Result<Option<Input>> {
-        if name == REQUIREMENT {
-            let path = session.dir.join("requirement.md");
-            return Ok(Some(Input {
-                name: name.into(),
-                from_step: None,
-                fingerprint: fingerprint(&fs::read(&path)?)?,
-                path,
-                feedback: false,
-            }));
-        }
-        let (node, output) = split_ref(name).context("产出引用格式有误")?;
-        for step in self.active_steps(session.run.id)?.iter().rev() {
-            if step.node != node {
-                continue;
-            }
-            if let Some(found) = self
-                .outputs(step.id)?
-                .into_iter()
-                .find(|o| o.name == output)
-            {
-                return Ok(Some(Input {
-                    name: name.into(),
-                    from_step: Some(step.id),
-                    path: found.path,
-                    feedback: false,
-                    fingerprint: found.fingerprint,
-                }));
-            }
-            // A missing output on the current attempt must not revive an older one.
-            break;
-        }
-        Ok(None)
     }
 }
 
@@ -1273,12 +1314,19 @@ fn missing_in(workflow: &Workflow, product: &Path) -> Result<Vec<String>> {
     Ok(missing)
 }
 
-/// How often a node has sent the run back and how often it may.
+/// How often a node has sent the run back and how often it may. Inside a loop
+/// over a list both are counted for the item the loop is at.
 pub fn loops(node: &Node, steps: &[Step]) -> Option<(u64, u64)> {
     let back = node.on_fail.as_ref()?;
-    let own: BTreeMap<i64, u64> = steps
-        .iter()
-        .filter(|s| !s.superseded && s.node == node.id)
+    let active = || steps.iter().filter(|s| !s.superseded);
+    let item = active()
+        .rfind(|s| s.node == node.id)
+        .and_then(|own| own.item.as_ref())
+        .and_then(|own| {
+            active().rev().find_map(|s| s.item.as_ref().filter(|i| i.each == own.each))
+        });
+    let own: BTreeMap<i64, u64> = active()
+        .filter(|s| s.node == node.id && s.item.as_ref() == item)
         .map(|s| (s.id, s.more))
         .collect();
     // Taking up an interrupted step again repeats its cause.

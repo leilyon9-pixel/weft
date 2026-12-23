@@ -1,5 +1,6 @@
 //! Scores a command hands over, and going back to the round that did best.
-//! Rounds are compared only since the node last passed.
+//! Rounds are compared only since the node last passed, and inside a loop over
+//! a list only among those of one item.
 
 use super::*;
 
@@ -53,7 +54,11 @@ impl Flow {
     fn rounds<'a>(&self, steps: &'a [Step], by: &str, upto: &Step) -> Result<Vec<Round<'a>>> {
         let mut rounds = Vec::new();
         for (index, step) in steps.iter().enumerate() {
-            if step.node != upto.node || step.id > upto.id || step.superseded && !upto.superseded {
+            if step.node != upto.node
+                || step.item != upto.item
+                || step.id > upto.id
+                || step.superseded && !upto.superseded
+            {
                 continue;
             }
             match step.status {

@@ -231,7 +231,7 @@ impl Flow {
             .default_agent()
             .context("没有默认 agent")?;
         let node = session.workflow.node(&failed.node)?;
-        let materials = self.materials(session)?;
+        let materials = self.materials(session, failed.item.as_ref())?;
         let prompt = self.review_prompt(session, failed, &materials)?;
         let mut refused: Option<(String, Value)> = None;
         loop {
@@ -284,11 +284,11 @@ impl Flow {
         }
     }
 
-    /// Every named output the run has by now.
-    fn materials(&self, session: &Session) -> Result<Vec<Input>> {
+    /// Every named output the run has by now, as a step of `item` would see it.
+    fn materials(&self, session: &Session, item: Option<&Item>) -> Result<Vec<Input>> {
         let mut found = Vec::new();
         for name in session.workflow.available_outputs(None) {
-            found.extend(self.input(session, &name)?);
+            found.extend(self.input(session, &name, item)?);
         }
         Ok(found)
     }
@@ -375,7 +375,7 @@ impl Flow {
             .filter(|name| !name.is_empty())
         {
             let input = self
-                .input(session, name)?
+                .input(session, name, failed.item.as_ref())?
                 .with_context(|| format!("依据引用的产出 {name} 不存在"))?;
             evidence.push(json!({"name": name, "path": input.path}));
         }
@@ -394,7 +394,7 @@ impl Flow {
                     Some(&current),
                     &json!({"workflow": change["workflow"], "bodies": change["bodies"]}),
                 )?;
-                self.check_revision(session, &failed.node, &built.after)?;
+                self.check_revision(session, failed, &built.after)?;
                 Ok(built)
             })
             .transpose()?;
@@ -409,7 +409,7 @@ impl Flow {
 
     /// What a run may change about its own plan, on top of being a definition
     /// that could be saved.
-    fn check_revision(&self, session: &Session, failed: &str, new: &Workflow) -> Result<()> {
+    fn check_revision(&self, session: &Session, step: &Step, new: &Workflow) -> Result<()> {
         let old = &session.workflow;
         let settings = |w: &Workflow| {
             let mut value = json!(w);
@@ -420,7 +420,7 @@ impl Flow {
             settings(old) == settings(new),
             "只能改节点和正文，不能改工作流的 name、env、commands、requires、agent 和 replan"
         );
-        let failed = old.node(failed)?;
+        let failed = old.node(&step.node)?;
         let target = &failed.on_fail.as_ref().context("没有打回目标")?.goto;
         for node in &old.nodes {
             let title = &node.title;
@@ -480,6 +480,11 @@ impl Flow {
             ensure!(node.kind != Kind::Human, "新步骤只能是 AI 或命令步骤");
             ensure!(node.on_fail.is_none(), "新步骤「{title}」不能带 on_fail");
             ensure!(node.end.is_none(), "新步骤「{title}」不能带 end");
+            ensure!(node.each.is_none(), "新步骤「{title}」不能带 each");
+            ensure!(
+                !node.gives.values().any(|g| matches!(g, Give::Items { .. })),
+                "新步骤「{title}」不能交出清单"
+            );
             ensure!(
                 before_target.contains(node.id.as_str()),
                 "新步骤「{title}」必须在原打回目标之前：让原打回目标（或它上游的步骤）读取它的产出"
@@ -494,6 +499,15 @@ impl Flow {
                 ensure!(
                     session.product.join(file).is_file(),
                     "新步骤「{title}」引用的文件 {file} 不存在"
+                );
+            }
+        }
+        // A new source from outside a loop would start its list over.
+        for end in new.nodes.iter().filter(|n| n.each.is_some()) {
+            let was = old.loop_sources(old.node(&end.id)?);
+            if let Some(more) = new.loop_sources(end).into_iter().find(|id| !was.contains(id)) {
+                bail!(
+                    "不能让逐项循环依赖循环外的新来源（{more}），那会让清单从头来；只能改打回目标、带回的内容，或在循环里加步骤"
                 );
             }
         }
@@ -523,7 +537,7 @@ impl Flow {
                 let goto = new.node(&now.goto)?;
                 for name in &goto.reads {
                     ensure!(
-                        self.input(session, name)?.is_some(),
+                        self.input(session, name, step.item.as_ref())?.is_some(),
                         "打回到「{}」时它要读的 {name} 还没有产出",
                         goto.title
                     );

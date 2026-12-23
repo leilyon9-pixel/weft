@@ -153,6 +153,10 @@ impl Inspection {
                 format!("结束运行 · {}", field("conclusion")),
                 field("reason").into(),
             ),
+            "item" => (
+                format!("第 {}/{} 项", p["index"], p["total"]),
+                field("text").into(),
+            ),
             "restored" => (
                 format!("分数变差，代码已还原到第 {} 次开始前", p["attempt"]),
                 String::new(),

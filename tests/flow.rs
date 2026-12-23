@@ -17,6 +17,7 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod each_item;
 mod real_cli;
 
 /// What the model does when asked next.

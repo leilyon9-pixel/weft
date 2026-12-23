@@ -8,6 +8,7 @@ use super::{
     Flow, agent,
     code::{export_tree, fingerprint},
     definition::{Agent, Give, Kind, Node, Workflow},
+    each,
     picture::{self, picture_at},
     prompt,
     store::{Input, StepStatus},
@@ -488,6 +489,14 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    if let Give::Items { .. } = give {
+                        match delivered.get(name).map(each::delivered) {
+                            Some(Ok(listed)) if !listed.is_empty() => value = listed,
+                            _ => {
+                                refused.get_or_insert(format!("清单 {name} 是空的"));
+                            }
+                        }
+                    }
                     // The sandbox goes away, so a picture is told by what it
                     // is rather than where it was.
                     if let Give::Image { .. } = give {

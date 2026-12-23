@@ -270,6 +270,9 @@ fn source_name(w: &Workflow, reference: &str) -> String {
     if reference == REQUIREMENT {
         return "需求".into();
     }
+    if reference == ITEM {
+        return "当前项".into();
+    }
     let output = match output {
         COMMENT => "备注",
         CONSTRAINTS => "约束",
@@ -374,6 +377,12 @@ fn node_changes(w: &Workflow, before: &Workflow, old: &Node, new: &Node, out: &m
         }
         (None, None) => {}
     }
+    if old.each != new.each {
+        out.push(match &new.each {
+            Some(each) => format!("{who}{}", each_text(w, each)),
+            None => format!("{who}不再逐项循环"),
+        });
+    }
     if old.has_agent() || new.has_agent() {
         let agent = |w: &Workflow, n| json!(w.agent(n).ok());
         agent_changes(&who, &agent(before, old), &agent(w, new), out);
@@ -442,6 +451,14 @@ fn node_changes(w: &Workflow, before: &Workflow, old: &Node, new: &Node, out: &m
     }
 }
 
+fn each_text(w: &Workflow, each: &Each) -> String {
+    format!(
+        "通过后按{}做下一项，从「{}」开始",
+        source_name(w, &each.list),
+        title_of(w, &each.goto)
+    )
+}
+
 fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::Agent => " AI ",
@@ -478,6 +495,9 @@ fn added(w: &Workflow, node: &Node) -> String {
     }
     if let Some(end) = &node.end {
         place += &format!("，{}", end_text(end));
+    }
+    if let Some(each) = &node.each {
+        place += &format!("，{}", each_text(w, each));
     }
     if node.has_agent()
         && let Ok(agent) = w.agent(node)
@@ -517,6 +537,9 @@ fn changes(
                     title_of(after, &back.goto),
                     back.max
                 ));
+            }
+            if let Some(each) = &node.each {
+                out.push(format!("「{}」{}", node.title, each_text(after, each)));
             }
         }
         for (name, argv) in &after.commands {

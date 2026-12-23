@@ -21,7 +21,7 @@ fn load(dir: &Path, nodes: Value) -> Result<Workflow> {
         json!({
             "format": 1, "name": "测试",
             "agent": {"executor":"pi","model":"anthropic/claude-haiku-5-5","effort":"off"},
-            "commands": {"commit": ["git","commit","-F","{make.message}"]},
+            "commands": {"commit": ["git","commit","-F","{make.message}"], "ok": ["git","--version"]},
             "nodes": nodes,
         })
         .to_string(),
@@ -166,6 +166,7 @@ fn step(usage: Value) -> Step {
         usage,
         started: String::new(),
         finished: None,
+        item: None,
     }
 }
 
@@ -256,6 +257,7 @@ fn existing_db_upgrades_and_observers_see_incremental_changes() -> Result<()> {
             status: StepStatus::Waiting,
             definition: "def",
             before: "tree",
+            item: None,
         },
         &[],
     )?;
@@ -1036,5 +1038,104 @@ fn keep_best_goes_by_a_number_the_command_hands_over() -> Result<()> {
             "run":["commit"],"on_fail":{"goto":"make","max":1}}]),
     )?;
     assert!(!plain.node_text(plain.node("check")?)?.contains("keep_best"));
+    Ok(())
+}
+
+/// plan lists, make starts the loop, check ends it, done follows.
+fn loop_nodes() -> Value {
+    json!([
+        {"id":"plan","title":"清单","kind":"command","run":["ok"],"gives":{"items":{"list":"物件"}}},
+        {"id":"make","title":"做","kind":"agent","reads":["run.item"],"gives":{"message":"说明"}},
+        {"id":"check","title":"检查","kind":"command","reads":["make.message"],"run":["ok"],
+         "on_fail":{"goto":"make","max":1},"each":{"list":"plan.items","goto":"make"}},
+        {"id":"done","title":"收尾","kind":"command","reads":["check.log"],"run":["ok"]},
+    ])
+}
+
+#[test]
+fn loops_that_cannot_work_are_refused_with_the_reason() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let checked = load(dir.path(), loop_nodes())?;
+    let order: Vec<_> = checked.order().iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(order, ["plan", "make", "check", "done"]);
+    // A source written after the loop still comes before all of it.
+    let mut nodes = loop_nodes();
+    nodes[2]["reads"] = json!(["make.message", "ref.log"]);
+    nodes.as_array_mut().context("nodes")?.push(
+        json!({"id":"ref","title":"参考","kind":"command","run":["ok"]}),
+    );
+    let late = load(dir.path(), nodes)?;
+    let order: Vec<_> = late.order().iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(order, ["plan", "ref", "make", "check", "done"]);
+
+    let refused = |edit: &dyn Fn(&mut Value)| -> Result<String> {
+        let mut nodes = loop_nodes();
+        edit(&mut nodes);
+        Ok(load(dir.path(), nodes).err().context("应当被拒绝")?.to_string())
+    };
+    for (why, error) in [
+        ("不能嵌套或交叉", refused(&|n| {
+            n[1]["each"] = json!({"list":"plan.items","goto":"make"});
+        })?),
+        ("不能打回到循环外的 plan", refused(&|n| n[2]["on_fail"]["goto"] = json!("plan"))?),
+        ("不能打回到循环里的 make", refused(&|n| {
+            n[3]["on_fail"] = json!({"goto":"make","max":1});
+        })?),
+        ("只有逐项循环体里的步骤能读", refused(&|n| {
+            n[3]["reads"] = json!(["check.log", "run.item"]);
+        })?),
+        ("它要读 run.item", refused(&|n| n[1]["reads"] = json!(["plan.items"]))?),
+        ("不能来自循环体", refused(&|n| {
+            n[2]["each"]["goto"] = json!("plan");
+            n[1]["reads"] = json!(["run.item", "plan.log"]);
+        })?),
+        ("要是清单类产出", refused(&|n| n[2]["each"]["list"] = json!("plan.log"))?),
+        ("不能用清单产出", refused(&|n| {
+            n[0] = json!({"id":"plan","title":"清单","kind":"agent","gives":{"items":{"list":"物件"}},
+                "pass":{"items":"x"}});
+        })?),
+    ] {
+        assert!(error.contains(why), "缺 {why}：{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn edits_keep_a_loop_in_step_or_take_it_away_whole() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let original = load(dir.path(), loop_nodes())?;
+    let end = |w: &Workflow, id: &str| -> Result<(String, String)> {
+        let each = w.node(id)?.each.clone().context("each")?;
+        Ok((each.list, each.goto))
+    };
+    let mut edited = original.clone();
+    edited.rename_node("make", "build")?;
+    edited.rename_node("plan", "list")?;
+    edited.rename_output("list", "items", "things")?;
+    assert_eq!(end(&edited, "check")?, ("list.things".into(), "build".into()));
+    edited.validate()?;
+
+    let mut edited = original.clone();
+    edited.copy_node("check", "check2")?;
+    edited.copy_node("make", "make2")?;
+    assert!(edited.node("check2")?.each.is_none() && edited.node("check2")?.on_fail.is_none());
+    assert!(edited.node("make2")?.reads.is_empty());
+    assert_eq!(end(&edited, "check")?, ("plan.items".into(), "make".into()));
+    edited.validate()?;
+
+    for gone in ["plan", "make"] {
+        let mut edited = original.clone();
+        let removal = edited.remove_node(gone)?;
+        assert!(edited.node("check")?.each.is_none(), "{gone}");
+        assert!(removal.affected.contains(&"check".into()), "{gone}");
+        assert!(edited.nodes.iter().all(|n| !n.reads.contains(&"run.item".into())));
+    }
+    let mut edited = original.clone();
+    edited.remove_node("done")?;
+    assert!(edited.node("check")?.each.is_some());
+    let error = edited.disconnect("plan", "make", None).unwrap_err();
+    assert!(error.to_string().contains("逐项清单"), "{error}");
+    // A node outside loops is written as before, so older runs still match.
+    assert!(!original.node_text(original.node("done")?)?.contains("each"));
     Ok(())
 }

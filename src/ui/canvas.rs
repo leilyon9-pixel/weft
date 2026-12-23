@@ -18,6 +18,10 @@ const ROW: f32 = 86.;
 const COLUMN: f32 = CARD.x + 52.;
 /// Kept right of the graph for what a return edge says.
 const RETURN_LABEL: f32 = 70.;
+/// Kept left of the graph for where a loop over a list stands.
+const NEXT_LABEL: f32 = 130.;
+/// How much of an item's text a line shows.
+const ITEM_TEXT: usize = 8;
 
 struct Drag {
     id: String,
@@ -36,6 +40,13 @@ struct ReturnLink {
     to: usize,
     used: u64,
     max: u64,
+}
+
+/// From the node that ends a loop over a list back to where it starts.
+struct NextLink {
+    from: usize,
+    to: usize,
+    label: String,
 }
 
 struct Card {
@@ -87,6 +98,7 @@ pub(super) struct Canvas {
     cards: Vec<Card>,
     links: Vec<Link>,
     returns: Vec<ReturnLink>,
+    nexts: Vec<NextLink>,
     glide: Option<(usize, f64, Vec2, f32)>,
     clicked: bool,
     pub(super) selected: Option<usize>,
@@ -125,6 +137,7 @@ impl Default for Canvas {
             cards: Vec::new(),
             links: Vec::new(),
             returns: Vec::new(),
+            nexts: Vec::new(),
             glide: None,
             clicked: false,
             selected: None,
@@ -235,6 +248,18 @@ impl Canvas {
                 canvas.links.push(Link { from, to });
             }
         }
+        for node in &workflow.nodes {
+            if let Some(each) = &node.each
+                && let (Some(&from), Some(&to)) =
+                    (indices.get(node.id.as_str()), indices.get(each.goto.as_str()))
+            {
+                canvas.nexts.push(NextLink {
+                    from,
+                    to,
+                    label: "逐项".into(),
+                });
+            }
+        }
         canvas.fit = true;
         canvas
     }
@@ -273,6 +298,24 @@ impl Canvas {
                 edge.used = used;
                 edge.max = max;
             }
+        }
+        for edge in &mut self.nexts {
+            let end = &self.cards[edge.from].id;
+            let item = steps
+                .iter()
+                .rev()
+                .filter(|s| !s.superseded)
+                .find_map(|s| s.item.as_ref().filter(|item| item.each == *end));
+            edge.label = item.map_or_else(
+                || "逐项".into(),
+                |item| {
+                    let mut text: String = item.text.chars().take(ITEM_TEXT).collect();
+                    if text.len() < item.text.len() {
+                        text.push('…');
+                    }
+                    format!("{} · {text}", item.place())
+                },
+            );
         }
     }
 
@@ -343,6 +386,9 @@ impl Canvas {
         if !self.returns.is_empty() {
             r.max.x += RETURN_LABEL;
         }
+        if !self.nexts.is_empty() {
+            r.min.x -= NEXT_LABEL;
+        }
         r
     }
 
@@ -412,19 +458,28 @@ impl Canvas {
         order
     }
 
-    /// The lines to draw: every dependency, then every return edge.
+    /// The lines to draw: every dependency, then every return edge, then every
+    /// line on to a next item.
     fn wires(&self) -> Vec<route::Wire> {
         let links = self.links.iter().map(|l| route::Wire {
             from: l.from,
             to: l.to,
             back: false,
+            next: false,
         });
         let returns = self.returns.iter().map(|r| route::Wire {
             from: r.from,
             to: r.to,
             back: true,
+            next: false,
         });
-        links.chain(returns).collect()
+        let nexts = self.nexts.iter().map(|n| route::Wire {
+            from: n.from,
+            to: n.to,
+            back: false,
+            next: true,
+        });
+        links.chain(returns).chain(nexts).collect()
     }
 
     fn routes(&self) -> Vec<route::Route> {
@@ -844,6 +899,8 @@ impl Canvas {
                 t.accent
             } else if wire.back {
                 t.wire
+            } else if wire.next {
+                t.run
             } else {
                 t.branch
             };
@@ -870,23 +927,36 @@ impl Canvas {
                 );
                 labels.push((galley, points.clone(), dimmed, tint));
             }
-            if !wire.back {
+            if wire.next && z >= 0.47 {
+                let next = &self.nexts[index - self.links.len() - self.returns.len()];
+                let galley = paint.layout_no_wrap(
+                    next.label.clone(),
+                    FontId::proportional((11. * z).clamp(10., 14.)),
+                    t.run,
+                );
+                labels.push((galley, points.clone(), dimmed, t.run));
+            }
+            if !wire.back && !wire.next {
                 ports.push((wire.from, points[0], dimmed, color, lit));
                 ports.push((wire.to, points[points.len() - 1], dimmed, color, lit));
             }
-            lines.push((lit, picked, edge, points, color, dimmed, wire.back));
+            // A line to a next item only shows: it cannot be chosen.
+            let edge = (!wire.next).then_some(edge);
+            lines.push((lit, picked, edge, points, color, dimmed, (wire.back, wire.next)));
         }
 
         // Lines go under the cards, the highlighted ones over the others.
         lines.sort_by_key(|line| line.0);
         ports.sort_by_key(|port| port.4);
-        for (_, picked, _, points, color, dimmed, back) in &lines {
+        for (_, picked, _, points, color, dimmed, (back, next)) in &lines {
             let p = faded(*dimmed);
             let width = if *picked { z * 1.7 } else { z };
             let base = if *back { 1.35 } else { 1.5 };
             let stroke = Stroke::new((base * width).max(1.), *color);
-            if *back {
-                p.extend(egui::Shape::dashed_line(points, stroke, 4. * z, 4. * z));
+            if *back || *next {
+                // Long dashes for the next item, short ones for a return.
+                let dash = if *next { 10. } else { 4. };
+                p.extend(egui::Shape::dashed_line(points, stroke, dash * z, 4. * z));
                 let tip = points[points.len() - 1];
                 let foot = tip - vec2(0., 8.) * z;
                 let wing = vec2(4., 0.) * z;
@@ -1017,7 +1087,7 @@ impl Canvas {
         let hit = |pos: Pos2| {
             lines
                 .iter()
-                .map(|line| (route::distance(pos, &line.3), &line.2))
+                .filter_map(|line| Some((route::distance(pos, &line.3), line.2.as_ref()?)))
                 .filter(|(distance, _)| *distance < 8.)
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, edge)| edge.clone())

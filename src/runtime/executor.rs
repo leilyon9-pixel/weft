@@ -168,13 +168,19 @@ pub(crate) fn validate_delivery(value: Value, schema: &Value) -> Result<Map<Stri
             let val = obj
                 .get(key)
                 .with_context(|| format!("交付缺少必填字段 {key}"))?;
+            let property = properties.and_then(|p| p.get(key));
+            if property.is_some_and(|prop| prop["type"] == "array") {
+                ensure!(
+                    val.as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_string)),
+                    "交付字段 {key} 必须为字符串数组"
+                );
+                continue;
+            }
             let text = val
                 .as_str()
                 .with_context(|| format!("交付字段 {key} 必须为字符串"))?;
-            if let Some(choices) = properties
-                .and_then(|p| p.get(key))
-                .and_then(|prop| prop["enum"].as_array())
-            {
+            if let Some(choices) = property.and_then(|prop| prop["enum"].as_array()) {
                 let allowed: Vec<&str> = choices.iter().filter_map(Value::as_str).collect();
                 ensure!(
                     allowed.contains(&text),

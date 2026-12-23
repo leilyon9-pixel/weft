@@ -9,6 +9,8 @@ use std::{
 };
 
 pub const REQUIREMENT: &str = "run.requirement";
+/// The item of the list the loop is at, for the steps inside the loop.
+pub const ITEM: &str = "run.item";
 pub const CHANGES: &str = "changes";
 pub const LOG: &str = "log";
 pub const COMMENT: &str = "comment";
@@ -133,6 +135,10 @@ pub struct Node {
     pub run: Vec<String>,
     pub timeout_minutes: Option<u64>,
     pub on_fail: Option<OnFail>,
+    /// Ends a loop over a list: once this node passes, the steps from `goto` to
+    /// here are done again for the next item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub each: Option<Each>,
     agent: Option<Agent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -149,6 +155,8 @@ pub enum Give {
     Choice { choices: Vec<String>, about: String },
     Image { image: String },
     Number { number: String },
+    /// Text items a loop can go through one at a time.
+    Items { list: String },
 }
 
 impl Give {
@@ -157,9 +165,19 @@ impl Give {
             Give::Text(about)
             | Give::Choice { about, .. }
             | Give::Image { image: about }
-            | Give::Number { number: about } => about,
+            | Give::Number { number: about }
+            | Give::Items { list: about } => about,
         }
     }
+}
+
+/// The loop a node ends: over the items of the output `list`, starting at the
+/// node `goto`.
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Each {
+    pub list: String,
+    pub goto: String,
 }
 
 /// Finishes the run, as done, when the choice `when` is one of `is`. The text
@@ -222,6 +240,7 @@ impl Node {
             run: Vec::new(),
             timeout_minutes: None,
             on_fail: None,
+            each: None,
             agent: None,
             role: None,
             bind: BTreeMap::new(),
@@ -260,6 +279,16 @@ impl Node {
         }
         names
     }
+}
+
+/// The nodes whose outputs `node` reads.
+fn read_sources(node: &Node) -> BTreeSet<&str> {
+    node.reads
+        .iter()
+        .filter(|r| *r != REQUIREMENT && *r != ITEM)
+        .filter_map(|r| split_ref(r))
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// `{node.output}` and `{cache}` references inside a command or env value.
@@ -491,6 +520,7 @@ impl Workflow {
             run: Vec::new(),
             timeout_minutes: None,
             on_fail: None,
+            each: None,
             agent: None,
             role: None,
             bind: BTreeMap::new(),
@@ -653,6 +683,7 @@ impl Workflow {
             run: Vec::new(),
             timeout_minutes: None,
             on_fail: None,
+            each: None,
             agent,
             role: Some(role_spec.to_owned()),
             bind,
@@ -879,6 +910,36 @@ impl Workflow {
                 affected.push(name);
             }
         }
+        // A loop that lost its list, its start or the way between goes, and
+        // the current item with it.
+        let broken: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.each.as_ref().is_some_and(|each| {
+                    each.list.starts_with(&prefix)
+                        || !self.read_upstream(n).contains(each.goto.as_str())
+                })
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        for name in &broken {
+            self.node_mut(name)?.each = None;
+        }
+        let outside: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|n| n.reads.iter().any(|r| r == ITEM) && self.each_of(&n.id).is_none())
+            .map(|n| n.id.clone())
+            .collect();
+        for name in &outside {
+            self.node_mut(name)?.reads.retain(|r| r != ITEM);
+        }
+        for name in broken.into_iter().chain(outside) {
+            if !affected.contains(&name) {
+                affected.push(name);
+            }
+        }
         self.ensure_sound()?;
         Ok(Removal {
             affected,
@@ -899,6 +960,9 @@ impl Workflow {
             node.bind.values_mut().for_each(apply);
             if let Some(back) = &mut node.on_fail {
                 back.send.iter_mut().for_each(apply);
+            }
+            if let Some(each) = &mut node.each {
+                apply(&mut each.list);
             }
         }
         for arg in self.commands.values_mut().flatten() {
@@ -922,6 +986,11 @@ impl Workflow {
                 && back.goto == old
             {
                 back.goto = new.into();
+            }
+            if let Some(each) = &mut node.each
+                && each.goto == old
+            {
+                each.goto = new.into();
             }
         }
         if let Some(body) = self.bodies.remove(old) {
@@ -977,7 +1046,8 @@ impl Workflow {
     }
 
     /// Adds a copy of a node, reading what the original reads. A copy that
-    /// returns to itself returns to the copy.
+    /// returns to itself returns to the copy. The copy is in no loop, unless
+    /// the node loops on its own: two loops may not share steps.
     pub fn copy_node(&mut self, id: &str, new: &str) -> Result<()> {
         let mut node = self.node(id)?.clone();
         self.ensure_free_id(new, None)?;
@@ -993,6 +1063,21 @@ impl Workflow {
                 {
                     *name = format!("{new}.{output}");
                 }
+            }
+        }
+        // Nor may it send the run back into one from outside.
+        if node
+            .on_fail
+            .as_ref()
+            .is_some_and(|back| back.goto != new && self.each_of(&back.goto).is_some())
+        {
+            node.on_fail = None;
+        }
+        match &mut node.each {
+            Some(each) if each.goto == id => each.goto = new.into(),
+            _ => {
+                node.each = None;
+                node.reads.retain(|r| r != ITEM);
             }
         }
         // A command that writes the node's own outputs names the node, so the
@@ -1152,6 +1237,16 @@ impl Workflow {
         let before = node.reads.len();
         node.reads.retain(|r| !matches(r));
         node.bind.retain(|_, v| !matches(v));
+        let unchanged = node.reads.len() == before;
+        if unchanged {
+            let target = self.node(to_node)?;
+            ensure!(
+                !(target.reads.iter().any(|r| r == ITEM)
+                    && self.list_node(to_node) == Some(from_node)),
+                "这条线来自逐项清单，要去掉先改 each"
+            );
+        }
+        let node = self.node_mut(to_node)?;
         ensure!(
             node.reads.len() < before,
             "节点 {to_node} 没有读取来自 {from_node} 的对应产出"
@@ -1407,6 +1502,15 @@ impl Workflow {
                     {
                         items.push(output.to_owned());
                     }
+                }
+                if node.reads.iter().any(|r| r == ITEM)
+                    && let Some((end, _)) = self.each_of(&node.id)
+                    && let Some((from, output)) =
+                        end.each.as_ref().and_then(|each| split_ref(&each.list))
+                    && from == source
+                    && !items.iter().any(|existing| existing == output)
+                {
+                    items.push(output.to_owned());
                 }
                 edges.push(Edge {
                     from: source.into(),
@@ -1702,22 +1806,36 @@ impl Workflow {
         ))
     }
 
-    /// Nodes this one reads from directly.
+    /// Nodes this one reads from directly. Reading the current item is reading
+    /// from the node that lists the items.
     pub fn sources<'a>(&'a self, node: &'a Node) -> BTreeSet<&'a str> {
-        node.reads
-            .iter()
-            .filter(|r| *r != REQUIREMENT)
-            .filter_map(|r| split_ref(r))
-            .map(|(id, _)| id)
-            .collect()
+        let mut found = read_sources(node);
+        if node.reads.iter().any(|r| r == ITEM) {
+            found.extend(self.list_node(&node.id));
+        }
+        found
     }
 
     /// The node and everything it depends on.
     pub fn upstream<'a>(&'a self, node: &'a Node) -> BTreeSet<&'a str> {
+        self.closure(node, |n| self.sources(n))
+    }
+
+    /// `upstream` by the lines between nodes alone, which is what loops are
+    /// made of.
+    fn read_upstream<'a>(&'a self, node: &'a Node) -> BTreeSet<&'a str> {
+        self.closure(node, read_sources)
+    }
+
+    fn closure<'a>(
+        &'a self,
+        node: &'a Node,
+        sources: impl Fn(&'a Node) -> BTreeSet<&'a str>,
+    ) -> BTreeSet<&'a str> {
         let mut found = BTreeSet::from([node.id.as_str()]);
         let mut pending = vec![node];
         while let Some(next) = pending.pop() {
-            for id in self.sources(next) {
+            for id in sources(next) {
                 if found.insert(id) {
                     pending.extend(self.nodes.iter().find(|n| n.id == id));
                 }
@@ -1726,21 +1844,99 @@ impl Workflow {
         found
     }
 
+    /// The steps of the loop `end` ends: those after its start and before it,
+    /// both included. Empty if it ends none.
+    pub fn loop_body<'a>(&'a self, end: &'a Node) -> BTreeSet<&'a str> {
+        let Some(each) = &end.each else {
+            return BTreeSet::new();
+        };
+        self.read_upstream(end)
+            .into_iter()
+            .filter(|id| {
+                self.nodes
+                    .iter()
+                    .any(|n| n.id == *id && self.read_upstream(n).contains(each.goto.as_str()))
+            })
+            .collect()
+    }
+
+    /// The loop `id` is in: the node that ends it and its steps.
+    pub fn each_of<'a>(&'a self, id: &str) -> Option<(&'a Node, BTreeSet<&'a str>)> {
+        self.nodes
+            .iter()
+            .filter(|n| n.each.is_some())
+            .map(|end| (end, self.loop_body(end)))
+            .find(|(_, body)| body.contains(id))
+    }
+
+    /// The node that lists the items of the loop `id` is in.
+    fn list_node(&self, id: &str) -> Option<&str> {
+        let (end, _) = self.each_of(id)?;
+        split_ref(&end.each.as_ref()?.list).map(|(node, _)| node)
+    }
+
+    /// What a loop depends on from outside it, the list included. Redoing any
+    /// of these starts the list over.
+    pub fn loop_sources<'a>(&'a self, end: &'a Node) -> BTreeSet<&'a str> {
+        let body = self.loop_body(end);
+        let mut found: BTreeSet<&str> = self
+            .nodes
+            .iter()
+            .filter(|n| body.contains(n.id.as_str()))
+            .flat_map(|n| self.sources(n))
+            .collect();
+        found.extend(
+            end.each
+                .as_ref()
+                .and_then(|each| split_ref(&each.list))
+                .map(|(node, _)| node),
+        );
+        found.retain(|id| !body.contains(id));
+        found
+    }
+
     /// Execution order: every node after the ones it reads from, otherwise in
-    /// the order written. Nodes on a cycle are left out; a read of a node that
-    /// is not there does not count as one.
+    /// the order written. The steps of a loop run together, once everything it
+    /// depends on from outside is done. Nodes on a cycle are left out; a read of
+    /// a node that is not there does not count as one.
     pub fn order(&self) -> Vec<&Node> {
-        let mut order: Vec<&Node> = Vec::new();
-        while let Some(next) = self.nodes.iter().find(|n| {
-            !order.iter().any(|done| done.id == n.id)
-                && self.sources(n).iter().all(|id| {
-                    order.iter().any(|done| done.id == *id)
-                        || !self.nodes.iter().any(|other| other.id == *id)
-                })
-        }) {
-            order.push(next);
+        let mut loops: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|n| n.each.is_some())
+            .map(|end| (self.loop_body(end), self.loop_sources(end)))
+            .collect();
+        // Loops that share steps are refused; they keep the plain order here.
+        let mut seen = BTreeSet::new();
+        if !loops.iter().flat_map(|(body, _)| body).all(|id| seen.insert(*id)) {
+            loops.clear();
         }
-        order
+        let mut order: Vec<&Node> = Vec::new();
+        let mut open: Option<usize> = None;
+        loop {
+            let done = |id: &str| {
+                order.iter().any(|done| done.id == id) || !self.nodes.iter().any(|n| n.id == id)
+            };
+            let next = self.nodes.iter().find(|n| {
+                let in_loop = loops.iter().position(|(body, _)| body.contains(n.id.as_str()));
+                !order.iter().any(|o| o.id == n.id)
+                    && self.sources(n).iter().all(|id| done(id))
+                    && match open {
+                        Some(open) => in_loop == Some(open),
+                        None => in_loop.is_none_or(|i| loops[i].1.iter().all(|id| done(id))),
+                    }
+            });
+            let Some(next) = next else {
+                return order;
+            };
+            order.push(next);
+            open = loops
+                .iter()
+                .position(|(body, _)| body.contains(next.id.as_str()))
+                .filter(|&i| {
+                    loops[i].0.iter().any(|id| !order.iter().any(|o| o.id == *id))
+                });
+        }
     }
 
     fn resolves(&self, name: &str) -> bool {
@@ -1818,6 +2014,10 @@ impl Workflow {
                 }
             }
         }
+        self.each_problems(|node, part, structural, text| {
+            let message = format!("节点 {}：{text}", node.id);
+            found.push(issue(Some(node), part, structural, message));
+        });
         let order = self.order();
         let looped: Vec<_> = self
             .nodes
@@ -1830,6 +2030,72 @@ impl Workflow {
             issue(None, Part::Node, true, message)
         });
         (found, cycle)
+    }
+
+    /// What is wrong with the loops over lists. `report` also takes whether the
+    /// graph itself is broken.
+    fn each_problems<'a>(&'a self, mut report: impl FnMut(&'a Node, Part, bool, String)) {
+        let loops: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|n| n.each.is_some())
+            .map(|end| (end, self.loop_body(end)))
+            .collect();
+        for (index, (end, body)) in loops.iter().enumerate() {
+            let Some(each) = &end.each else { continue };
+            if !self.read_upstream(end).contains(each.goto.as_str()) {
+                let text = format!("each 只能从它自己或上游节点开始，不能从 {}", each.goto);
+                report(end, Part::Node, true, text);
+                continue;
+            }
+            let list = split_ref(&each.list).and_then(|(id, output)| {
+                let node = self.nodes.iter().find(|n| n.id == id)?;
+                matches!(node.gives.get(output), Some(Give::Items { .. })).then_some(node)
+            });
+            match list {
+                None => {
+                    let text = format!("each 的 list 要是清单类产出，{} 不是", each.list);
+                    report(end, Part::Node, false, text);
+                }
+                Some(list) if self.upstream(list).iter().any(|id| body.contains(id)) => {
+                    let text = format!("清单 {} 不能来自循环体或依赖循环体", each.list);
+                    report(end, Part::Node, false, text);
+                }
+                Some(_) => {}
+            }
+            if let Ok(start) = self.node(&each.goto)
+                && !start.reads.iter().any(|r| r == ITEM)
+            {
+                let text = format!("循环从 {} 开始，它要读 {ITEM}", each.goto);
+                report(end, Part::Reads, false, text);
+            }
+            for (other, shared) in &loops[..index] {
+                if !body.is_disjoint(shared) {
+                    let text = format!(
+                        "逐项循环和节点 {} 的重叠了：循环不能嵌套或交叉",
+                        other.id
+                    );
+                    report(end, Part::Node, true, text);
+                }
+            }
+        }
+        let inside = |id: &str| loops.iter().position(|(_, body)| body.contains(id));
+        for node in &self.nodes {
+            let own = inside(&node.id);
+            if own.is_none() && node.reads.iter().any(|r| r == ITEM) {
+                let text = format!("读了 {ITEM}，但只有逐项循环体里的步骤能读");
+                report(node, Part::Reads, false, text);
+            }
+            let Some(back) = &node.on_fail else { continue };
+            let target = inside(&back.goto);
+            if own.is_some() && target != own {
+                let text = format!("在逐项循环里，不能打回到循环外的 {}", back.goto);
+                report(node, Part::Return, true, text);
+            } else if own.is_none() && target.is_some() {
+                let text = format!("在逐项循环外，不能打回到循环里的 {}", back.goto);
+                report(node, Part::Return, true, text);
+            }
+        }
     }
 
     /// `broken` takes what is wrong with the graph, `report` what is missing.
@@ -1846,7 +2112,7 @@ impl Workflow {
             report(Part::Body, format!("{e:#}"));
         }
         for name in &node.reads {
-            if !self.resolves(name) {
+            if name != ITEM && !self.resolves(name) {
                 report(Part::Reads, format!("读取的 {name} 不存在"));
             }
         }
@@ -1918,9 +2184,9 @@ impl Workflow {
                     && node
                         .gives
                         .values()
-                        .any(|give| !matches!(give, Give::Image { .. } | Give::Number { .. }))
+                        .any(|give| matches!(give, Give::Text(_) | Give::Choice { .. }))
                 {
-                    report(Part::Gives, "命令节点只能交出图片和数值".into());
+                    report(Part::Gives, "命令节点只能交出图片、数值和清单".into());
                 }
                 if node.kind == Kind::Command && node.run.is_empty() {
                     report(Part::Commands, "没有写要运行的命令".into());
@@ -1951,6 +2217,9 @@ impl Workflow {
                 }
                 Some(Give::Image { .. }) => {
                     report(Part::Pass, format!("通过条件不能用图片产出 {name}"));
+                }
+                Some(Give::Items { .. }) => {
+                    report(Part::Pass, format!("通过条件不能用清单产出 {name}"));
                 }
                 Some(_) => {}
             }

@@ -1002,6 +1002,9 @@ fn show(flow: &Flow, id: i64) -> Result<Output> {
         if let Some((used, allowed)) = loops {
             let _ = write!(text, " · 回边 {used} / {allowed}");
         }
+        if let Some(item) = step.and_then(|s| s.item.as_ref()) {
+            let _ = write!(text, " · {}", item.label());
+        }
         text.push('\n');
         nodes.push(json!({
             "id": node.id, "title": node.title, "kind": node.kind, "latest": step,
@@ -1048,6 +1051,9 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
             step.finished.as_deref().unwrap_or("—"),
             dir.display()
         );
+        if let Some(item) = &step.item {
+            let _ = writeln!(text, "{}", item.label());
+        }
         if step.usage["cost"].is_number() {
             let _ = writeln!(text, "用量 {}", usage_line(&flow::Total::of(&step.usage)));
         }

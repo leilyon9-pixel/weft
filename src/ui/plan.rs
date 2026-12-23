@@ -63,6 +63,10 @@ impl App {
         let now = step
             .and_then(|s| view.workflow.node(&s.node).ok())
             .map_or_else(|| state.into(), |n| format!("{} · {state}", n.title));
+        let now = match step.and_then(|s| s.item.as_ref()) {
+            Some(item) => format!("{now} · {}", item.label()),
+            None => now,
+        };
         // Only the return edges that have been used.
         let mut left = Vec::new();
         let mut edges = 0;

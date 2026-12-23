@@ -5,7 +5,7 @@ use super::{
     code::fingerprint,
     definition::{CONSTRAINTS, Node, Workflow},
     picture::picture,
-    store::{Input, Step},
+    store::{Input, Item, Step},
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -96,9 +96,13 @@ pub fn layers(
     inputs: &[Input],
     steps: &[Step],
     notices: &[String],
+    item: Option<&Item>,
 ) -> Result<PromptLayers> {
     let role = workflow.instructions(node)?.to_owned();
     let mut bindings = String::new();
+    if let Some(item) = item {
+        let _ = writeln!(bindings, "\n# 逐项循环\n\n这次只做{}。", item.place());
+    }
     bindings.push_str("\n# 输入\n");
     for input in inputs.iter().filter(|i| !i.feedback) {
         let from = source_label(input, steps);
@@ -212,8 +216,9 @@ pub fn task(
     inputs: &[Input],
     steps: &[Step],
     notices: &[String],
+    item: Option<&Item>,
 ) -> Result<String> {
-    Ok(layers(workflow, node, product, inputs, steps, notices)?.task)
+    Ok(layers(workflow, node, product, inputs, steps, notices, item)?.task)
 }
 
 fn slot_for_input<'a>(node: &'a Node, name: &str) -> Option<&'a str> {

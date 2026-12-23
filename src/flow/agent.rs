@@ -355,6 +355,9 @@ pub(super) fn schema(node: &Node) -> Value {
                 }
                 // Refused for agent nodes when the definition is checked.
                 Give::Number { number } => json!({"type":"string","description":number}),
+                Give::Items { list } => {
+                    json!({"type":"array","items":{"type":"string"},"description":list})
+                }
                 Give::Image { image } => json!({"type":"string","description":
                     format!("{image}（填图片文件的路径：绝对路径，或相对当前目录）")}),
             };

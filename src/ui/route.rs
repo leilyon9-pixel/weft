@@ -26,6 +26,8 @@ pub(super) struct Wire {
     pub from: usize,
     pub to: usize,
     pub back: bool,
+    /// On to the next item of a list.
+    pub next: bool,
 }
 
 pub(super) struct Route {
@@ -45,7 +47,7 @@ struct Channel {
 /// A direct curve to a target below, unless a third card is in the way;
 /// otherwise down, across to a vertical channel no card stands in, and into the
 /// target from above. Channels take the gap between the two cards, or the
-/// outside of the pair: data on the left, returns on the right.
+/// outside of the pair: data and next items on the left, returns on the right.
 pub(super) fn routes(cards: &[Rect], wires: &[Wire]) -> Vec<Route> {
     // Short spans first, so that they get the inner channels.
     let mut order: Vec<usize> = (0..wires.len()).collect();
@@ -64,6 +66,8 @@ fn route(cards: &[Rect], wire: Wire, taken: &mut Vec<Channel>) -> Route {
     let shift = |card: Rect| {
         if wire.back {
             vec2(card.width() * BACK_SHIFT, 0.)
+        } else if wire.next {
+            vec2(-card.width() * BACK_SHIFT, 0.)
         } else {
             Vec2::ZERO
         }
@@ -187,7 +191,7 @@ mod tests {
     }
 
     fn wire(from: usize, to: usize, back: bool) -> Wire {
-        Wire { from, to, back }
+        Wire { from, to, back, next: false }
     }
 
     /// No vertical part of a routed line passes through a card.

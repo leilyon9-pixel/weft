@@ -7,7 +7,7 @@ use anyhow::Context;
 use weft::{
     effort,
     flow::{
-        CHANGES, COMMENT, CONSTRAINTS, Give, Kind, LOG, Node, NodeEdit, REQUIREMENT, RunStatus,
+        CHANGES, COMMENT, CONSTRAINTS, Give, ITEM, Kind, LOG, Node, NodeEdit, REQUIREMENT, RunStatus,
         StepStatus, Wait, Workflow,
     },
 };
@@ -383,6 +383,9 @@ impl App {
                 ui.weak("这个节点还没有执行。");
             }
             Some(step) => {
+                if let Some(item) = &step.item {
+                    ui.weak(item.label());
+                }
                 if !step.reason.is_empty() {
                     ui.colored_label(t.fail, &step.reason);
                 }
@@ -414,7 +417,7 @@ impl App {
                             output.fingerprint,
                             output.path.display()
                         );
-                        let open = if verbatim(&output.name) {
+                        let open = if verbatim(&view.workflow, &node.id, &output.name) {
                             &mut self.detail
                         } else {
                             &mut self.document
@@ -455,8 +458,8 @@ impl App {
                             input.path.display()
                         );
                         let label = format!("{what}{suffix}");
-                        let name = input.name.split_once('.').map_or("", |(_, output)| output);
-                        let open = if verbatim(name) {
+                        let (from, name) = input.name.split_once('.').unwrap_or_default();
+                        let open = if input.name == ITEM || verbatim(&view.workflow, from, name) {
                             &mut self.detail
                         } else {
                             &mut self.document
@@ -567,9 +570,14 @@ fn decision(run: i64, step: i64, pass: bool, text: &str) -> Action {
     }
 }
 
-/// Whether an output is read as it is rather than as Markdown.
-fn verbatim(output: &str) -> bool {
-    output == LOG || output == CHANGES
+/// Whether an output is read as it is rather than as Markdown. A list keeps one
+/// item a line, which Markdown would run together.
+fn verbatim(workflow: &Workflow, node: &str, output: &str) -> bool {
+    output == LOG
+        || output == CHANGES
+        || workflow
+            .node(node)
+            .is_ok_and(|n| matches!(n.gives.get(output), Some(Give::Items { .. })))
 }
 
 /// A node's title as a name in a sentence.
@@ -581,6 +589,9 @@ pub(super) fn named(workflow: &Workflow, id: &str) -> String {
 fn material(workflow: &Workflow, node: &str, output: &str) -> String {
     if format!("{node}.{output}") == REQUIREMENT {
         return "本次需求".into();
+    }
+    if format!("{node}.{output}") == ITEM {
+        return "当前项".into();
     }
     let about = workflow
         .node(node)
