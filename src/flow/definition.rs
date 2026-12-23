@@ -148,12 +148,16 @@ pub enum Give {
     Text(String),
     Choice { choices: Vec<String>, about: String },
     Image { image: String },
+    Number { number: String },
 }
 
 impl Give {
     pub fn about(&self) -> &str {
         match self {
-            Give::Text(about) | Give::Choice { about, .. } | Give::Image { image: about } => about,
+            Give::Text(about)
+            | Give::Choice { about, .. }
+            | Give::Image { image: about }
+            | Give::Number { number: about } => about,
         }
     }
 }
@@ -175,6 +179,26 @@ pub struct OnFail {
     pub max: u64,
     #[serde(default)]
     pub send: Vec<String>,
+    /// A round that scores worse than the best is undone before going back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_best: Option<KeepBest>,
+}
+
+/// The score rounds are told apart by: a number output of the node itself.
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeepBest {
+    pub by: String,
+    #[serde(default)]
+    pub better: Better,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Better {
+    #[default]
+    Higher,
+    Lower,
 }
 
 impl Node {
@@ -729,6 +753,7 @@ impl Workflow {
                     goto: to.into(),
                     max: 2,
                     send: Vec::new(),
+                    keep_best: None,
                 }),
             )?;
             return Ok(Link::Return);
@@ -921,6 +946,11 @@ impl Workflow {
         node.ensure_free_output(new)?;
         if let Some(give) = node.gives.remove(old) {
             node.gives.insert(new.into(), give);
+        }
+        if let Some(keep) = node.on_fail.as_mut().and_then(|back| back.keep_best.as_mut())
+            && keep.by == old
+        {
+            keep.by = new.into();
         }
         if let Some(value) = node.pass.remove(old) {
             node.pass.insert(new.into(), value);
@@ -1885,9 +1915,12 @@ impl Workflow {
                     report(Part::Node, "pass、end、commands、files 和 agent 只用于 agent 节点，人工节点没有 gives".into());
                 }
                 if node.kind == Kind::Command
-                    && node.gives.values().any(|give| !matches!(give, Give::Image { .. }))
+                    && node
+                        .gives
+                        .values()
+                        .any(|give| !matches!(give, Give::Image { .. } | Give::Number { .. }))
                 {
-                    report(Part::Gives, "命令节点只能交出图片".into());
+                    report(Part::Gives, "命令节点只能交出图片和数值".into());
                 }
                 if node.kind == Kind::Command && node.run.is_empty() {
                     report(Part::Commands, "没有写要运行的命令".into());
@@ -1902,6 +1935,9 @@ impl Workflow {
         for (name, give) in &node.gives {
             if !valid_id(name) || name == CHANGES || (node.kind == Kind::Command && name == LOG) {
                 report(Part::Gives, format!("产出不能叫 {name}"));
+            }
+            if node.kind == Kind::Agent && matches!(give, Give::Number { .. }) {
+                report(Part::Gives, format!("产出 {name}：只有命令节点能交出数值"));
             }
             if matches!(give, Give::Choice { choices, .. } if choices.is_empty()) {
                 report(Part::Gives, format!("产出 {name} 没有可选值"));
@@ -1948,6 +1984,15 @@ impl Workflow {
             }
             if back.max == 0 {
                 report(Part::Return, "回边次数至少为 1".into());
+            }
+            if let Some(keep) = &back.keep_best
+                && !(node.kind == Kind::Command
+                    && matches!(node.gives.get(&keep.by), Some(Give::Number { .. })))
+            {
+                report(
+                    Part::Return,
+                    format!("keep_best 只用于命令节点，by 要是本节点的数值产出，{} 不是", keep.by),
+                );
             }
             for name in &back.send {
                 let message = || format!("反馈 {name} 不是它自己或上游的产出");

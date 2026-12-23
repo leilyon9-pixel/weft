@@ -40,18 +40,19 @@ mod proposal;
 pub use proposal::preview;
 mod replan;
 mod role;
+mod score;
 mod store;
 mod trial;
 #[cfg(test)]
 mod tests;
 
-use code::{Code, fingerprint};
+use code::{Code, State, fingerprint};
 use definition::{fill, split_ref};
 use store::{Finish, NewStep, Store};
 
 pub use definition::{
     Agent, CHANGES, COMMENT, CONSTRAINTS, Edge, End, Give, Issue, Kind, LOG, Link, Node, NodeEdit,
-    OnFail, Part, REQUIREMENT, Removal, Workflow, WorkflowEntry, WorkflowView, discover,
+    Better, KeepBest, OnFail, Part, REQUIREMENT, Removal, Workflow, WorkflowEntry, WorkflowView, discover,
 };
 pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
 pub use replan::changed_nodes;
@@ -215,12 +216,9 @@ impl Flow {
                 let mut notices = Vec::new();
                 if let Some(cause) = step.cause
                     && let Some(failed_step) = steps.iter().find(|s| s.id == cause)
-                    && let Ok(failed) = workflow.node(&failed_step.node)
+                    && workflow.node(&failed_step.node).is_ok()
                 {
-                    notices.push(format!(
-                        "“{}”没有通过：{}。当前目录保留着已有的改动，在其上修正。",
-                        failed.title, failed_step.reason
-                    ));
+                    notices.push(self.sent_back(&workflow, &steps, failed_step)?);
                 }
                 return prompt::layers(&workflow, node, &product_dir, &inputs, &steps, &notices);
             }
@@ -527,11 +525,13 @@ impl Flow {
             }
         }
         let product = self.product(id);
-        let branch = format!("refs/heads/{}", run.branch);
-        ensure!(
-            git(&product, &["symbolic-ref", "HEAD"])? == branch,
-            "运行副本分支已改变"
-        );
+        let index_file = self.run_dir(id).join("index");
+        let code = Code {
+            dir: &product,
+            index: &index_file,
+            base: &run.base,
+        };
+        code.on_branch(&run.branch)?;
         let checkpoint = format!("refs/weft/run-{id}/{}-before", index + 1);
         ensure!(
             git(&product, &["rev-parse", "--verify", &checkpoint])? == target.before,
@@ -550,34 +550,25 @@ impl Flow {
             "运行副本提交或暂存区已改变，无法安全重跑"
         );
         let (old_head, old_index) = git_state(&product, &checkpoint)?;
-        let index_file = self.run_dir(id).join("index");
-        let code = Code {
-            dir: &product,
-            index: &index_file,
-            base: &run.base,
-        };
         ensure!(
             code.snapshot(&format!("run-{id}/pre-rerun"))? == *current,
             "运行副本有额外改动，无法安全重跑"
         );
-        code.restore(&target.before)?;
-        let restart = (|| -> Result<()> {
-            if staged != old_index {
-                git(&product, &["read-tree", &old_index])?;
-            }
-            if head != old_head {
-                git(&product, &["update-ref", &branch, &old_head, &head])?;
-            }
-            self.store.restart(id, target.id, change)
-        })();
+        let found = State {
+            tree: current.clone(),
+            head,
+            index: staged,
+        };
+        let back = State {
+            tree: target.before.clone(),
+            head: old_head,
+            index: old_index,
+        };
+        let restart = code
+            .restore_state(&run.branch, &back)
+            .and_then(|()| self.store.restart(id, target.id, change));
         if let Err(error) = restart {
-            if head != old_head {
-                let _ = git(&product, &["update-ref", &branch, &head, &old_head]);
-            }
-            if staged != old_index {
-                git(&product, &["read-tree", &staged])?;
-            }
-            code.restore(current)?;
+            code.restore_state(&run.branch, &found)?;
             return Err(error);
         }
         self.advance(id, StartAt::Rerun(steps.remove(index)), report)
@@ -792,10 +783,7 @@ impl Flow {
                 .find(|s| s.id == cause)
                 .context("找不到打回的记录")?;
             let failed = session.workflow.node(&step.node)?;
-            notices.push(format!(
-                "“{}”没有通过：{}。当前目录保留着已有的改动，在其上修正。",
-                failed.title, step.reason
-            ));
+            notices.push(self.sent_back(&session.workflow, &steps, step)?);
             for name in failed.on_fail.iter().flat_map(|back| &back.send) {
                 // A node that failed early may not have produced everything.
                 if let Some(input) = self.input(session, name)? {
@@ -863,8 +851,7 @@ impl Flow {
             self.run_commands(session, node, step, &inputs, report)
         };
         let name = format!("run-{}/{count}-after", run.id);
-        let after = code.snapshot(&name)?;
-        record_git_state(&session.product, &name)?;
+        let mut after = code.snapshot(&name)?;
         if !node.writes && after != before {
             // Kept, and noted so it can be traced to this step.
             self.store.event(
@@ -873,6 +860,20 @@ impl Flow {
                 json!({"files": code.changed(&before, &after)?}),
             )?;
         }
+        // A round that did worse than the best is undone here, so that the
+        // branch holds the best one even if the run stops at this step.
+        let result = result.and_then(|mut verdict| {
+            if !verdict.passed
+                && let Some(said) = self
+                    .keep_best(session, node, step, &code, &after)
+                    .context("还原到最好的一轮失败")?
+            {
+                verdict.reason = format!("{}；{said}", verdict.reason);
+                after = code.snapshot(&name)?;
+            }
+            Ok(verdict)
+        });
+        record_git_state(&session.product, &name)?;
         if node.writes {
             let file = dir.join("outputs").join(format!("{CHANGES}.patch"));
             code.changes(&after, &file)?;
@@ -999,8 +1000,14 @@ impl Flow {
         // Where the commands are told to write what the node hands over.
         let own: BTreeMap<String, PathBuf> = node
             .gives
-            .keys()
-            .map(|name| (format!("{}.{name}", node.id), dir.join(format!("{name}.png"))))
+            .iter()
+            .map(|(name, give)| {
+                let extension = match give {
+                    Give::Number { .. } => "txt",
+                    _ => "png",
+                };
+                (format!("{}.{name}", node.id), dir.join(format!("{name}.{extension}")))
+            })
             .collect();
         let mut log = File::create(&path)?;
         let env = session.env()?;
@@ -1042,8 +1049,13 @@ impl Flow {
             }
         }
         self.output(step, LOG, &path)?;
-        for name in node.gives.keys() {
-            match picture::keep(&own[&format!("{}.{name}", node.id)]) {
+        for (name, give) in &node.gives {
+            let written = &own[&format!("{}.{name}", node.id)];
+            let kept = match give {
+                Give::Number { .. } => score::read(written).map(|_| written.clone()),
+                _ => picture::keep(written),
+            };
+            match kept {
                 Ok(file) => self.output(step, name, &file)?,
                 // Passing without it means the test did not happen. A command
                 // that already failed owes nothing.

@@ -177,12 +177,9 @@ impl Flow {
         let mut notices = Vec::new();
         if let Some(cause) = step.cause
             && let Some(failed_step) = all_steps.iter().find(|s| s.id == cause)
-            && let Ok(failed) = workflow.node(&failed_step.node)
+            && workflow.node(&failed_step.node).is_ok()
         {
-            notices.push(format!(
-                "“{}”没有通过：{}。当前目录保留着已有的改动，在其上修正。",
-                failed.title, failed_step.reason
-            ));
+            notices.push(self.sent_back(&workflow, &all_steps, failed_step)?);
         }
 
         let parent = out_dir

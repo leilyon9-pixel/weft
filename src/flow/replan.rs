@@ -83,13 +83,6 @@ struct Answer {
     plan: Option<Built>,
 }
 
-/// The product copy as it was: files, commit and index.
-struct Kept {
-    tree: String,
-    head: String,
-    index: String,
-}
-
 impl Flow {
     /// Reviews the plan before going back from the failed step `id`. Returns
     /// why the run has to wait, if it has to.
@@ -123,7 +116,7 @@ impl Flow {
                 let value = cut_off.payload[key].as_str();
                 value.map(str::to_owned).context("复核开始时的状态没有记全")
             };
-            let started = Kept {
+            let started = State {
                 tree: text("tree")?,
                 head: text("head")?,
                 index: text("index")?,
@@ -136,7 +129,7 @@ impl Flow {
         let tree = code.snapshot(&start)?;
         record_git_state(&session.product, &start)?;
         let (head, index) = git_state(&session.product, &format!("refs/weft/{start}"))?;
-        let kept = Kept { tree, head, index };
+        let kept = State { tree, head, index };
         self.store.event(
             id,
             "review_start",
@@ -190,7 +183,7 @@ impl Flow {
 
     /// Returns the product copy to `kept`. What it held instead stays under
     /// refs named by its content, and is recorded with the failed step.
-    fn put_back(&self, session: &Session, code: &Code, step: i64, kept: &Kept) -> Result<()> {
+    fn put_back(&self, session: &Session, code: &Code, step: i64, kept: &State) -> Result<()> {
         let dir = &session.product;
         let tree = code.snapshot(&format!("run-{}/review", session.run.id))?;
         let head = git(dir, &["rev-parse", "HEAD"])?;
@@ -214,10 +207,7 @@ impl Flow {
         git(dir, &["update-ref", &format!("{found}-head"), &head])?;
         git(dir, &["update-ref", &format!("{found}-index"), &index])?;
         let files = code.changed(&kept.tree, &tree)?;
-        git(dir, &["symbolic-ref", "HEAD", &branch])?;
-        git(dir, &["update-ref", &branch, &kept.head])?;
-        git(dir, &["read-tree", &kept.index])?;
-        code.restore(&kept.tree)?;
+        code.restore_state(&session.run.branch, kept)?;
         self.store.event(
             step,
             "review_reverted",

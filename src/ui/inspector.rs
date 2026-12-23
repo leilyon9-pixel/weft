@@ -399,6 +399,7 @@ impl App {
                     ui.label(title(t, "产出", 12.));
                     for output in outputs {
                         let label = material(&view.workflow, &node.id, &output.name);
+                        let label = scored(&view.workflow, &node.id, &output.name, &output.path, label);
                         if self.gallery.is_picture(&output.path) {
                             shots.push(gallery::Shot {
                                 caption: label,
@@ -430,6 +431,12 @@ impl App {
                         let what = match input.name.split_once('.') {
                             Some((from, output)) => material(&view.workflow, from, output),
                             None => input.name.clone(),
+                        };
+                        let what = match input.name.split_once('.') {
+                            Some((from, output)) => {
+                                scored(&view.workflow, from, output, &input.path, what)
+                            }
+                            None => what,
                         };
                         let from = weft::flow::source_label(input, &self.work.steps);
                         let suffix = if input.feedback { " · 打回" } else { "" };
@@ -588,6 +595,17 @@ fn material(workflow: &Workflow, node: &str, output: &str) -> String {
         (None, CONSTRAINTS) => "确认时补充的要求".into(),
         (None, COMMENT) => "打回意见".into(),
         (None, name) => name.to_owned(),
+    }
+}
+
+/// A score is told by its value as well as by what it is.
+fn scored(workflow: &Workflow, node: &str, output: &str, path: &Path, what: String) -> String {
+    let number = workflow
+        .node(node)
+        .is_ok_and(|n| matches!(n.gives.get(output), Some(Give::Number { .. })));
+    match std::fs::read_to_string(path) {
+        Ok(value) if number => format!("{what}：{}", value.trim()),
+        _ => what,
     }
 }
 

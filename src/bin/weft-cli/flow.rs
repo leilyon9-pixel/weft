@@ -1511,7 +1511,13 @@ fn run_node(args: &[OsString], project: &Path) -> Result<Output> {
                         .collect(),
                     None => Vec::new(),
                 };
-                Some(flow::OnFail { goto, max, send })
+                // What the flags do not cover stays as written.
+                let keep_best = original
+                    .node(from_node)?
+                    .on_fail
+                    .as_ref()
+                    .and_then(|back| back.keep_best.clone());
+                Some(flow::OnFail { goto, max, send, keep_best })
             };
             updated.set_on_fail(from_node, back)?;
             updated.save_checked(wf_path, Some(&original))?;

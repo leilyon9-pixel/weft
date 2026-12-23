@@ -642,6 +642,7 @@ fn unfinished_parts_are_told_apart_from_a_broken_graph() -> Result<()> {
             goto: goto.into(),
             max: 1,
             send: Vec::new(),
+            keep_best: None,
         })
     };
     let refused = |result: Result<()>, reason: &str| {
@@ -989,5 +990,51 @@ fn a_command_hands_over_pictures_it_writes_under_its_own_name() -> Result<()> {
     for why in ["命令节点只能交出图片", "产出不能叫 log", "人工节点没有 gives", "通过条件不能用图片产出 art"] {
         assert!(error.contains(why), "缺 {why}：{error}");
     }
+    Ok(())
+}
+
+#[test]
+fn keep_best_goes_by_a_number_the_command_hands_over() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let check = |gives: Value, by: &str| {
+        json!({"id":"check","title":"检查","kind":"command","run":["commit"],"gives":gives,
+            "on_fail":{"goto":"check","max":1,"keep_best":{"by":by}}})
+    };
+    let make = json!({"id":"make","title":"做","kind":"agent","gives":{"message":"说明"}});
+    fs::write(dir.path().join("check.md"), "")?;
+    let mut checked = load(dir.path(), json!([check(json!({"score":{"number":"分"}}), "score")]))
+        .err()
+        .map(|e| e.to_string())
+        .context("命令引用了不在 reads 里的 make.message")?;
+    assert!(checked.contains("make.message"), "{checked}");
+
+    checked = load(
+        dir.path(),
+        json!([
+            {"id":"make","title":"做","kind":"agent","gives":{"message":{"number":"分"}},
+             "on_fail":{"goto":"make","max":1,"keep_best":{"by":"message"}}},
+            check(json!({"shot":{"image":"图"}}), "shot"),
+        ]),
+    )
+    .err()
+    .context("应当被拒绝")?
+    .to_string();
+    for why in ["只有命令节点能交出数值", "message 不是", "shot 不是"] {
+        assert!(checked.contains(why), "缺 {why}：{checked}");
+    }
+
+    let mut node = check(json!({"score":{"number":"分"}}), "score");
+    node["reads"] = json!(["make.message"]);
+    let mut workflow = load(dir.path(), json!([make, node]))?;
+    workflow.rename_output("check", "score", "points")?;
+    let back = workflow.node("check")?.on_fail.as_ref().context("打回")?;
+    assert_eq!(back.keep_best.as_ref().context("keep_best")?.by, "points");
+    // A line without it is written as before, so older runs still match.
+    let plain = load(
+        dir.path(),
+        json!([make, {"id":"check","title":"检查","kind":"command","reads":["make.message"],
+            "run":["commit"],"on_fail":{"goto":"make","max":1}}]),
+    )?;
+    assert!(!plain.node_text(plain.node("check")?)?.contains("keep_best"));
     Ok(())
 }

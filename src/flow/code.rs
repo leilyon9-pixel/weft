@@ -2,8 +2,8 @@
 //! run has made. Snapshots are bare trees under `refs/weft/`, so the branch
 //! to be delivered keeps only the commits the workflow makes.
 
-use crate::sys::{command, git_output};
-use anyhow::{Context, Result};
+use crate::sys::{command, git, git_output};
+use anyhow::{Context, Result, ensure};
 use std::{
     fs::File,
     io::Write,
@@ -17,6 +17,14 @@ pub struct Code<'a> {
     pub dir: &'a Path,
     pub index: &'a Path,
     pub base: &'a str,
+}
+
+/// The files, the staging area and the branch's commit as they were at one
+/// moment.
+pub struct State {
+    pub tree: String,
+    pub head: String,
+    pub index: String,
 }
 
 impl Code<'_> {
@@ -49,6 +57,25 @@ impl Code<'_> {
     pub fn restore(&self, tree: &str) -> Result<()> {
         self.run(&["read-tree", "--reset", "-u", tree])?;
         Ok(())
+    }
+
+    /// Fails unless the run's branch is the one checked out.
+    pub fn on_branch(&self, branch: &str) -> Result<()> {
+        ensure!(
+            git(self.dir, &["symbolic-ref", "HEAD"])? == format!("refs/heads/{branch}"),
+            "运行副本分支已改变"
+        );
+        Ok(())
+    }
+
+    /// Checks out `branch` at the commit, staging area and files of `state`.
+    /// The last snapshot must be current.
+    pub fn restore_state(&self, branch: &str, state: &State) -> Result<()> {
+        let branch = format!("refs/heads/{branch}");
+        git(self.dir, &["symbolic-ref", "HEAD", &branch])?;
+        git(self.dir, &["update-ref", &branch, &state.head])?;
+        git(self.dir, &["read-tree", &state.index])?;
+        self.restore(&state.tree)
     }
 
     /// The paths that differ between two trees.

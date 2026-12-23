@@ -4700,3 +4700,238 @@ fn a_missing_or_wrong_picture_says_why() -> Result<()> {
     }
     Ok(())
 }
+
+/// A file as Git left it, whatever line endings it was checked out with.
+fn checked_out(file: &Path) -> Result<String> {
+    Ok(fs::read_to_string(file)?.replace("\r\n", "\n"))
+}
+
+/// A check that hands over the next number in `scores.txt` and passes from
+/// `pass` on, sending the work back otherwise.
+fn scored_check(max: u64, pass: &str, keep_best: Option<&str>) -> Value {
+    let mut back = json!({"goto":"implement","max":max});
+    if let Some(better) = keep_best {
+        back["keep_best"] = json!({"by":"score","better":better});
+    }
+    json!({"id":"check","title":"检查","kind":"command","reads":["implement.changes"],
+        "run":[format!("score{pass}")],"gives":{"score":{"number":"画面分"}},"on_fail":back})
+}
+
+/// The command `score<pass>`: `-` writes nothing and fails, `?` writes nothing
+/// and passes.
+fn define_score(lab: &Lab, pass: &str, passes: &str) -> Result<()> {
+    let script = format!(
+        r#"
+        const fs = require('fs'), file = '../../../../scores.txt';
+        const [value, ...rest] = fs.readFileSync(file, 'utf8').split(' ');
+        fs.writeFileSync(file, rest.join(' '));
+        if (value === '-') process.exit(1);
+        if (value === '?') process.exit(0);
+        fs.writeFileSync(process.argv[1], value + '\n');
+        process.exit(Number(value) {passes} ? 0 : 1);
+        "#
+    );
+    lab.redefine(|w| {
+        w["commands"][format!("score{pass}")] = json!(["node", "-e", script, "{check.score}"]);
+        w["commands"]["stage"] = json!(["git", "add", "-A"]);
+        w["commands"]["commit"] = json!(["git", "-c", "user.name=Weft", "-c",
+            "user.email=weft@localhost", "-c", "commit.gpgsign=false", "commit", "-m", "round"]);
+    })
+}
+
+fn writes(file: &str, text: &str) -> Reply {
+    Reply::Call("write", json!({"path":file,"content":text}))
+}
+
+fn runs(name: &str) -> Reply {
+    Reply::Call("run_command", json!({"name":name}))
+}
+
+#[test]
+fn a_round_that_scores_worse_is_undone_and_the_best_one_stays() -> Result<()> {
+    let mut work = implement();
+    work["commands"] = json!(["stage", "commit"]);
+    let lab = Lab::new(json!([work, scored_check(2, "90", Some("higher"))]))?;
+    define_score(&lab, "90", ">= 90")?;
+    let copy = lab.path("home/runs/1/product");
+    let greeting = || checked_out(&copy.join("greeting.txt"));
+    let state = || -> Result<(String, String)> {
+        Ok((git(&copy, &["rev-parse", "HEAD"])?, git(&copy, &["status", "--porcelain"])?))
+    };
+    let check = || -> Result<Value> {
+        let steps = lab.invoke(&["show", "1", "check"], 0)?["steps"].clone();
+        Ok(steps.as_array().context("steps")?.last().context("step")?.clone())
+    };
+
+    write(&lab.path("scores.txt"), "50 70 60")?;
+    lab.script([writes("greeting.txt", "first\n"), deliver()]);
+    lab.script([writes("greeting.txt", "second\n"), runs("stage"), deliver()]);
+    // The third round commits, stages and leaves a file loose.
+    lab.script([
+        writes("greeting.txt", "third\n"),
+        writes("committed.txt", "c"),
+        runs("stage"),
+        runs("commit"),
+        writes("staged.txt", "s"),
+        runs("stage"),
+        writes("loose.txt", "l"),
+        deliver(),
+    ]);
+    let run = lab.start(3)?;
+    let base = run["run"]["base"].as_str().context("base")?.to_owned();
+    assert_eq!(run["run"]["wait"], "回边用完");
+    // Out of attempts, the copy holds the second round.
+    assert_eq!(greeting()?, "second\n");
+    assert_eq!(state()?, (base.clone(), "M  greeting.txt".to_owned()));
+    for gone in ["committed.txt", "staged.txt", "loose.txt"] {
+        assert!(!copy.join(gone).exists(), "{gone}");
+    }
+    let third = check()?;
+    let reason = third["reason"].as_str().context("reason")?;
+    assert_eq!(reason, "score90 退出码 1；画面分 60，差于第 2 次的 70，代码已还原到第 2 次开始前");
+    assert_eq!(third["outputs"].as_array().context("outputs")?.len(), 2);
+    let events = lab.invoke(&["show", "1", "check", "--events"], 0)?["events"].to_string();
+    assert!(events.contains("restored") && !events.contains("unexpected_changes"), "{events}");
+    assert!(lab.text(&["show", "1"])?.contains("代码已还原到第 2 次开始前"));
+
+    // The work goes on from there, told what became of the last round. An
+    // equal score is kept.
+    write(&lab.path("scores.txt"), "70")?;
+    let asked = lab.requests.lock().unwrap().len();
+    lab.script([writes("fourth.txt", "4"), deliver()]);
+    lab.invoke(&["resume", "1", "--more", "1"], 3)?;
+    let told = lab.asked(asked);
+    assert!(
+        told.contains("上次通过之后历轮画面分（越高越好）：第 1 次 50、第 2 次 70、第 3 次 60。")
+            && told.contains("当前目录是第 2 次“检查”开始前的代码；下面的材料来自被撤掉的第 3 次。"),
+        "{told}"
+    );
+    assert_eq!(check()?["reason"], "score90 退出码 1");
+    assert_eq!(greeting()?, "second\n");
+    assert!(copy.join("fourth.txt").exists());
+
+    // Of equal rounds the latest is the one gone back to.
+    write(&lab.path("scores.txt"), "65")?;
+    lab.script([writes("greeting.txt", "fifth\n"), deliver()]);
+    lab.invoke(&["resume", "1", "--more", "1"], 3)?;
+    assert!(check()?["reason"].as_str().context("reason")?.contains("第 4 次开始前"));
+    assert_eq!(greeting()?, "second\n");
+    assert!(copy.join("fourth.txt").exists());
+    assert_eq!(state()?.0, base);
+
+    // Rerunning the undone check measures that round's code again.
+    write(&lab.path("scores.txt"), "95")?;
+    let run = lab.invoke(&["rerun", "1", "check"], 0)?;
+    assert_eq!(run["run"]["status"], "完成");
+    assert_eq!(greeting()?, "fifth\n");
+    Ok(())
+}
+
+#[test]
+fn lower_scores_missing_ones_and_no_keep_best() -> Result<()> {
+    // Lower is better: the third round is undone.
+    let lab = Lab::new(json!([implement(), scored_check(5, "10", Some("lower"))]))?;
+    define_score(&lab, "10", "<= 10")?;
+    let greeting = || checked_out(&lab.path("home/runs/1/product/greeting.txt"));
+    let rounds = |names: &[&str]| {
+        for name in names {
+            lab.script([writes("greeting.txt", name), deliver()]);
+        }
+    };
+    write(&lab.path("scores.txt"), "50 30 40 - ?")?;
+    rounds(&["a", "b", "c", "d", "e"]);
+    let run = lab.start(3)?;
+    // The last round passed without a score, so nothing was tested.
+    assert_eq!(run["run"]["wait"], "中断");
+    let steps = lab.invoke(&["show", "1", "check"], 0)?["steps"].clone();
+    assert!(steps[2]["reason"].as_str().context("reason")?.contains("差于第 2 次的 30"));
+    // Failing without one goes back and leaves the code alone.
+    assert_eq!(steps[3]["reason"], "score10 退出码 1");
+    let why = steps[4]["reason"].as_str().context("reason")?;
+    assert!(why.starts_with("产出 score 没测成") && why.contains("没有写出数值文件"), "{why}");
+    assert_eq!(greeting()?, "e");
+
+    // Editing the line from the command line keeps what its flags do not say.
+    ensure!(lab
+        .command_with(["flow", "node"], &["on-fail", "workflow", "check", "--goto", "implement", "--max", "7"])
+        .status()?
+        .success());
+    let saved: Value = serde_json::from_slice(&fs::read(lab.path("workflow/workflow.json"))?)?;
+    assert_eq!(saved["nodes"][1]["on_fail"]["keep_best"], json!({"by":"score","better":"lower"}));
+
+    // Without keep_best a worse round stays, and is told as before.
+    let lab = Lab::new(json!([implement(), scored_check(2, "90", None)]))?;
+    define_score(&lab, "90", ">= 90")?;
+    write(&lab.path("scores.txt"), "70 50 95")?;
+    for name in ["a", "b", "c"] {
+        lab.script([writes("greeting.txt", name), deliver()]);
+    }
+    lab.start(0)?;
+    let told = lab.asked(4);
+    assert!(
+        told.contains("“检查”没有通过：score90 退出码 1。当前目录保留着已有的改动，在其上修正。")
+            && !told.contains("历轮"),
+        "{told}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rounds_before_the_last_pass_are_not_gone_back_to() -> Result<()> {
+    let lab = Lab::new(json!([
+        implement(),
+        scored_check(3, "80", Some("higher")),
+        {"id":"review","title":"验收","kind":"agent","reads":["check.score"],
+         "gives":{"verdict":{"choices":["pass","fail"],"about":"结论"}},"pass":{"verdict":"pass"},
+         "on_fail":{"goto":"implement","max":1}},
+    ]))?;
+    define_score(&lab, "80", ">= 80")?;
+    let verdict = |v: &str| Reply::Call("deliver", json!({"verdict": v}));
+    write(&lab.path("scores.txt"), "85 60 50 90")?;
+    lab.script([writes("greeting.txt", "passed\n"), deliver(), verdict("fail")]);
+    lab.script([writes("greeting.txt", "reworked\n"), deliver()]);
+    lab.script([writes("greeting.txt", "worse\n"), deliver()]);
+    lab.script([writes("extra.txt", "x"), deliver(), verdict("pass")]);
+    lab.start(0)?;
+    let steps = lab.invoke(&["show", "1", "check"], 0)?["steps"].clone();
+    // 60 is worse than the 85 that passed, and is kept all the same.
+    assert_eq!(steps[1]["reason"], "score80 退出码 1");
+    assert!(steps[2]["reason"].as_str().context("reason")?.contains("差于第 2 次的 60"));
+    // The round after that one builds on the reworked code.
+    let copy = lab.path("home/runs/1/product");
+    assert_eq!(checked_out(&copy.join("greeting.txt"))?, "reworked\n");
+    let told = lab.asked(7);
+    assert!(told.contains("第 2 次 60、第 3 次 50。") && !told.contains("第 1 次 85"), "{told}");
+    Ok(())
+}
+
+#[test]
+fn a_review_of_the_plan_cannot_touch_how_rounds_are_kept() -> Result<()> {
+    let lab = replan_lab(3)?;
+    lab.redefine(|w| {
+        w["commands"]["score"] = json!(["node", "-e",
+            "require('fs').writeFileSync(process.argv[1], '1')", "{check.score}"]);
+        let check = &mut w["nodes"][2];
+        check["run"] = json!(["score", "has-hello"]);
+        check["gives"] = json!({"score":{"number":"分"}});
+        check["on_fail"]["keep_best"] = json!({"by":"score"});
+    })?;
+    let change = lab.proposal(
+        |w| {
+            w["nodes"][2]["on_fail"].as_object_mut().unwrap().remove("keep_best");
+        },
+        json!({}),
+    )?;
+    lab.script(greet("hi"));
+    lab.script(greet("hey"));
+    lab.script([
+        verdict("revise", "check.log", Some(&change)),
+        verdict("revise", "check.log", Some(&change)),
+    ]);
+    lab.script(greet("hello"));
+    lab.start(0)?;
+    let revisions = lab.revisions()?;
+    assert_eq!(revisions[0]["verdict"], "拒绝", "{revisions:?}");
+    assert!(revisions[0]["reason"].as_str().context("reason")?.contains("只能改打回到哪里和带回什么"));
+    Ok(())
+}

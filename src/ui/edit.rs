@@ -618,6 +618,7 @@ impl App {
                             goto: from.into(),
                             max: 2,
                             send: Vec::new(),
+                            keep_best: None,
                         }),
                     )
                 })

@@ -153,6 +153,10 @@ impl Inspection {
                 format!("结束运行 · {}", field("conclusion")),
                 field("reason").into(),
             ),
+            "restored" => (
+                format!("分数变差，代码已还原到第 {} 次开始前", p["attempt"]),
+                String::new(),
+            ),
             "review_reverted" => ("已撤销复核对代码的改动".into(), pretty("files")),
             _ =>("记录".into(), p.to_string()),
         };

@@ -315,6 +315,16 @@ fn agent_changes(who: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn keep_text(keep: Option<&KeepBest>) -> Option<String> {
+    keep.map(|keep| {
+        let way = match keep.better {
+            Better::Higher => "高",
+            Better::Lower => "低",
+        };
+        format!("按 {}（越{way}越好）退回最好的一轮", keep.by)
+    })
+}
+
 fn node_changes(w: &Workflow, before: &Workflow, old: &Node, new: &Node, out: &mut Vec<String>) {
     let who = format!("「{}」：", new.title);
     if old.title != new.title {
@@ -325,9 +335,11 @@ fn node_changes(w: &Workflow, before: &Workflow, old: &Node, new: &Node, out: &m
     }
     match (&old.on_fail, &new.on_fail) {
         (None, Some(back)) => out.push(format!(
-            "{who}不通过时打回到「{}」，最多 {} 次",
+            "{who}不通过时打回到「{}」，最多 {} 次{}",
             title_of(w, &back.goto),
-            back.max
+            back.max,
+            keep_text(back.keep_best.as_ref())
+                .map_or_else(String::new, |keep| format!("，{keep}"))
         )),
         (Some(_), None) => out.push(format!("{who}不通过时不再打回")),
         (Some(a), Some(b)) => {
@@ -340,6 +352,16 @@ fn node_changes(w: &Workflow, before: &Workflow, old: &Node, new: &Node, out: &m
             }
             if a.max != b.max {
                 out.push(format!("{who}最多打回 {} 次 → {} 次", a.max, b.max));
+            }
+            if a.keep_best != b.keep_best {
+                let show = |keep: &Option<KeepBest>| {
+                    keep_text(keep.as_ref()).unwrap_or_else(|| "保留改动".into())
+                };
+                out.push(format!(
+                    "{who}打回时{} → {}",
+                    show(&a.keep_best),
+                    show(&b.keep_best)
+                ));
             }
             if a.send != b.send {
                 let names = |w, send: &[String]| list(send.iter().map(|r| source_name(w, r)));
