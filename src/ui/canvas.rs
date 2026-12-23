@@ -2294,7 +2294,7 @@ pub(super) mod tests {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         let run = theme(&ctx).run;
-        let mut ringed = |canvas: &mut Canvas, zoom: f32| {
+        let ringed = |canvas: &mut Canvas, zoom: f32| {
             let mut found = None;
             for _ in 0..3 {
                 canvas.fit = false;
