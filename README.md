@@ -173,6 +173,42 @@ Claude 的模型列表以官方 CLI 启动时报告的账号可用模型为准�
 
 `flow messages SCOPE [--append FILE]` 读写该范围最近对话的历史（`flow messages --conversation ID` 指定对话），文件为 UTF-8 JSON。建图范围示例为 `{"scope":"architect","project":"."}`，节点范围示例为 `{"scope":"node","project":".","workflow":"workflows/weft-dev","node_id":"implement","run_id":1}`。省略 `run_id` 时单独保存。手动追加的记录不能用作可执行提案。
 
+## 定时和 webhook
+
+除了手动开始，工作流可以按时间开始，或在收到本机 HTTP 请求时开始。可以在对话里直接说什么时候跑，也可以用命令：
+
+```powershell
+& $cli --project . flow trigger add workflows/weft-dev --product . --requirement 需求.md --cron '0 9 * * 1-5' --name 每日检查
+& $cli --project . flow trigger add workflows/weft-dev --product . --requirement 需求.md --webhook --name 来单
+& $cli --project . flow trigger list
+```
+
+`trigger list` 列出触发器、上次没能开始的原因，以及后台进程和监听的状态。`trigger enable|disable|delete ID` 启用、停用或删除，`trigger fire ID` 立即试一次，`trigger port [N]` 查看或设置 webhook 端口（默认 8737）。触发器只存在本机运行库，不写进工作流定义。
+
+- 触发由后台进程负责。有启用的触发器时，打开的 Weft 窗口会启动它，关掉窗口后它继续运行。重启电脑后要打开一次 Weft 才恢复。
+- 要停掉某条触发器，用 `trigger disable ID`。`trigger stop` 停掉整个后台进程，但窗口开着时约 10 秒后会重新启动它。`./build.ps1` 构建前也会停掉它。
+- `--cron` 是五段表达式（分 时 日 月 周），按本机时间。后台进程没开或电脑休眠时错过的不补跑。
+- 撞上正在执行的运行会排队，每条触发器最多排一个。触发的运行执行期间，手动开始、确认和继续会提示另一个运行正在执行。
+- 含人工确认的工作流每次触发都会新建一个运行，不处理会越积越多。
+
+webhook 的编号和口令由 `add` 输出。口令只显示这一次，忘了就删掉重建；在对话里创建时，它会留在那条对话记录里。发请求：
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8737/hooks/1 -Headers @{Authorization='Bearer 换成口令'} -ContentType 'text/plain; charset=utf-8' -Body '订单 42'
+```
+
+`charset=utf-8` 不能省，否则 Windows PowerShell 5.1 会把中文变成问号。正文附在固定需求后面，并标明来自外部。
+
+| 状态 | 含义 |
+| --- | --- |
+| 202 | 已排队 |
+| 401 | 口令错或没带，触发器不存在或已停用 |
+| 429 | 已有一个在排队，本次没有收下 |
+| 404 / 405 | 路径不对 / 不是 POST |
+| 411 / 413 / 400 | 没有 `Content-Length` / 正文超过 64 KiB / 请求不完整或不是 UTF-8 |
+
+没有启用的 webhook 时不监听端口。只接收本机请求，外网访问要自己做转发；只会给正文签名的服务（如 GitHub 自带的 webhook）需要在转发时补上口令。节点有完整权限，正文即使标明来自外部仍可能左右 AI，不要转发陌生人能写的内容。
+
 ## 本地数据与诊断
 
 运行记录和对话在 `%LOCALAPPDATA%\Weft\flow.sqlite`，工作副本与步骤文件在 `runs\<编号>\`，构建缓存位于 `cache`。记录可能含代码和日志，按项目敏感数据保管。工作流源文件随仓库进行 Git 版本管理。
