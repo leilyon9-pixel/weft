@@ -14,13 +14,15 @@ const CAPTION: f32 = 18.;
 pub(super) struct Shot {
     pub caption: String,
     pub path: PathBuf,
-    pub fingerprint: String,
+    /// Told on hover, where it is known.
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Default)]
 pub(super) struct Gallery {
-    /// By fingerprint. Only what the last frame looked at is kept.
-    seen: HashMap<String, Seen>,
+    /// By path, as a step writes a file once. Only what the last frame looked
+    /// at is kept.
+    seen: HashMap<PathBuf, Seen>,
     viewer: Option<Viewer>,
 }
 
@@ -38,10 +40,10 @@ struct Viewer {
 }
 
 impl Gallery {
-    fn seen(&mut self, path: &Path, fingerprint: &str) -> &mut Seen {
+    fn seen(&mut self, path: &Path) -> &mut Seen {
         let seen = self
             .seen
-            .entry(fingerprint.to_owned())
+            .entry(path.to_owned())
             .or_insert_with(|| Seen {
                 picture: picture_at(path).is_some(),
                 texture: None,
@@ -51,12 +53,12 @@ impl Gallery {
         seen
     }
 
-    pub fn is_picture(&mut self, path: &Path, fingerprint: &str) -> bool {
-        self.seen(path, fingerprint).picture
+    pub fn is_picture(&mut self, path: &Path) -> bool {
+        self.seen(path).picture
     }
 
     fn texture(&mut self, ctx: &egui::Context, shot: &Shot) -> Result<TextureHandle, String> {
-        self.seen(&shot.path, &shot.fingerprint)
+        self.seen(&shot.path)
             .texture
             .get_or_insert_with(|| load(ctx, &shot.path).map_err(|e| format!("{e:#}")))
             .clone()
@@ -82,12 +84,11 @@ impl Gallery {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name)
                 });
                 self.paint(ui, shot, rect);
-                let hover = format!(
-                    "{}\n指纹：{}\n路径：{}",
-                    shot.caption,
-                    shot.fingerprint,
-                    shot.path.display()
-                );
+                let mark = shot
+                    .fingerprint
+                    .as_ref()
+                    .map_or_else(String::new, |f| format!("指纹：{f}\n"));
+                let hover = format!("{}\n{mark}路径：{}", shot.caption, shot.path.display());
                 if response.on_hover_text(hover).clicked() {
                     clicked = Some(index);
                 }
@@ -304,6 +305,34 @@ mod tests {
         ui.key(&mut app, Key::Escape, egui::Modifiers::NONE);
         assert!(app.gallery.viewer.is_none());
         assert!(app.canvas.selected.is_some());
+
+        // What a review of the plan rested on shows the same way.
+        let engine = app.db.as_ref().context("运行库")?;
+        let made = engine.steps(run)?[0].id;
+        let path = engine.outputs(made)?.into_iter().find(|o| o.name == "one").context("图")?.path;
+        app.work.revisions = vec![weft::flow::Revision {
+            version: None,
+            parent: 1,
+            source: weft::flow::Author::Ai,
+            step: Some(made),
+            verdict: weft::flow::Conclusion::Keep,
+            reason: "再试一次".into(),
+            evidence: serde_json::json!([{"name": "make.one", "path": path}]),
+            expected: String::new(),
+            changes: serde_json::json!([]),
+            diff: String::new(),
+            usage: serde_json::json!({}),
+            withdrawn: false,
+            created: String::new(),
+            outcome: None,
+        }];
+        app.work.change_open = true;
+        ui.settle(&mut app);
+        let header = ui.find(|text, _| text == "依据 make.one");
+        ui.click(&mut app, header);
+        let caption = ui.find(|text, _| text == "make.one");
+        ui.click(&mut app, caption - vec2(0., 30.));
+        assert_eq!(app.gallery.viewer.as_ref().and_then(|v| v.single), Some(0));
         Ok(())
     }
 }

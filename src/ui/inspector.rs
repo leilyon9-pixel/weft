@@ -399,11 +399,11 @@ impl App {
                     ui.label(title(t, "产出", 12.));
                     for output in outputs {
                         let label = material(&view.workflow, &node.id, &output.name);
-                        if self.gallery.is_picture(&output.path, &output.fingerprint) {
+                        if self.gallery.is_picture(&output.path) {
                             shots.push(gallery::Shot {
                                 caption: label,
                                 path: output.path.clone(),
-                                fingerprint: output.fingerprint.clone(),
+                                fingerprint: Some(output.fingerprint.clone()),
                             });
                             continue;
                         }
@@ -433,11 +433,11 @@ impl App {
                         };
                         let from = weft::flow::source_label(input, &self.work.steps);
                         let suffix = if input.feedback { " · 打回" } else { "" };
-                        if self.gallery.is_picture(&input.path, &input.fingerprint) {
+                        if self.gallery.is_picture(&input.path) {
                             shots.push(gallery::Shot {
                                 caption: format!("{what}{suffix} · {from}"),
                                 path: input.path.clone(),
-                                fingerprint: input.fingerprint.clone(),
+                                fingerprint: Some(input.fingerprint.clone()),
                             });
                             continue;
                         }

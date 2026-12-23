@@ -2,6 +2,7 @@
 //! changed, and its earlier versions, which can only be read.
 
 use super::*;
+use super::gallery;
 use anyhow::Context;
 use egui::{Sense, Ui};
 use weft::flow::{self, Author, Revision};
@@ -84,7 +85,7 @@ impl App {
                 .collect();
             goal = format!("打回剩 {}  ·  {goal}", left.join(" · "));
         }
-        let review = self.reviewed(plan).filter(|_| old.is_none());
+        let review = reviewed(&self.work, plan).filter(|_| old.is_none());
         let change = review.map(|r| {
             if r.version.is_some() {
                 format!("本次变化 {}", first_line(&r.reason))
@@ -103,17 +104,6 @@ impl App {
             goal,
             change,
             proof,
-        })
-    }
-
-    /// What made `version`, or for the first one the last look that left it.
-    fn reviewed(&self, version: i64) -> Option<&Revision> {
-        self.work.revisions.iter().rfind(|r| {
-            if version > 1 {
-                r.version == Some(version)
-            } else {
-                self.work.plan == 1 && r.source == Author::Ai && !r.withdrawn
-            }
         })
     }
 
@@ -252,8 +242,8 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(8, 9))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        match self.reviewed(viewed) {
-                            Some(revision) => describe(ui, revision),
+                        match reviewed(&self.work, viewed) {
+                            Some(revision) => describe(ui, revision, &mut self.gallery),
                             None => {
                                 ui.label(title(t, format!("计划 v{viewed} · 启动时的定义"), 14.));
                             }
@@ -300,8 +290,19 @@ impl App {
     }
 }
 
+/// What made `version`, or for the first one the last look that left it.
+fn reviewed(work: &workspace::Workspace, version: i64) -> Option<&Revision> {
+    work.revisions.iter().rfind(|r| {
+        if version > 1 {
+            r.version == Some(version)
+        } else {
+            work.plan == 1 && r.source == Author::Ai && !r.withdrawn
+        }
+    })
+}
+
 /// One review or version: the three questions about it.
-fn describe(ui: &mut Ui, revision: &Revision) {
+fn describe(ui: &mut Ui, revision: &Revision, gallery: &mut gallery::Gallery) {
     let t = theme(ui.ctx());
     let head = revision.version.map_or_else(
         || format!("复核 · {}", revision.verdict.as_str()),
@@ -316,18 +317,42 @@ fn describe(ui: &mut Ui, revision: &Revision) {
     ui.add_space(8.);
     ui.label(title(t, "为什么改", 12.));
     prose_block(ui, ("reason", &revision.created), &revision.reason);
-    for item in revision.evidence.as_array().into_iter().flatten() {
-        let (Some(name), Some(path)) = (item["name"].as_str(), item["path"].as_str()) else {
-            continue;
-        };
+    let evidence: Vec<(&str, &str)> = revision
+        .evidence
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| Some((item["name"].as_str()?, item["path"].as_str()?)))
+        .collect();
+    // The pictures among it, to be compared together.
+    let shots: Vec<_> = evidence
+        .iter()
+        .filter(|(_, path)| gallery.is_picture(Path::new(path)))
+        .map(|(name, path)| gallery::Shot {
+            caption: (*name).to_owned(),
+            path: path.into(),
+            fingerprint: None,
+        })
+        .collect();
+    let mut clicked = None;
+    for (name, path) in evidence {
         egui::CollapsingHeader::new(format!("依据 {name}"))
             .id_salt(("evidence", &revision.created, name))
             .show(ui, |ui| {
+                if let Some(index) = shots.iter().position(|s| s.path == Path::new(path)) {
+                    if gallery.thumbnails(ui, &shots[index..=index]).is_some() {
+                        clicked = Some(index);
+                    }
+                    return;
+                }
                 let text = std::fs::read(path)
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .unwrap_or_else(|e| format!("无法读取 {path}：{e}"));
                 prose_block(ui, ("evidence", name), &text);
             });
+    }
+    if let Some(index) = clicked {
+        gallery.open(shots, index);
     }
     if revision.version.is_some() {
         ui.add_space(8.);
