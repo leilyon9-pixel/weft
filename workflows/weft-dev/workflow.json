@@ -6,7 +6,8 @@
     "model": "anthropic/claude-opus-5-5",
     "effort": "medium"
   },
-  "env": { "CARGO_TARGET_DIR": "{cache}/target" },
+  "replan": true,
+  "env":{ "CARGO_TARGET_DIR": "{cache}/target" },
   "commands": {
     "build": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1"],
     "test": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "build.ps1", "-Test"],

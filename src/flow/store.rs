@@ -3,6 +3,7 @@ use fs2::FileExt;
 use rusqlite::{
     Connection, OptionalExtension, Row, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
+    Transaction, TransactionBehavior,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -61,6 +62,18 @@ text_enum!(Wait {
     Exhausted = "回边用完",
     Interrupted = "中断",
     ExtraUsage = "额外用量",
+    Help = "求助",
+});
+text_enum!(Conclusion {
+    Keep = "沿用",
+    Revise = "改计划",
+    Help = "求助",
+    Rejected = "拒绝",
+    Cut = "中断",
+});
+text_enum!(Author {
+    Ai = "AI",
+    User = "用户",
 });
 text_enum!(StepStatus {
     Running = "运行中",
@@ -92,6 +105,45 @@ pub struct Run {
     pub elapsed_seconds: u64,
     pub created: String,
     pub updated: String,
+}
+
+/// One look at a run's plan: what was concluded and, if it changed the plan,
+/// the version that came of it. Version 1 is the definition the run began with.
+#[derive(Serialize)]
+pub struct Revision {
+    /// Only a conclusion that changed the plan takes a version number.
+    pub version: Option<i64>,
+    /// The version in effect when it was made.
+    pub parent: i64,
+    pub source: Author,
+    /// The failed step that was reviewed, or the one a rerun replaced.
+    pub step: Option<i64>,
+    pub verdict: Conclusion,
+    pub reason: String,
+    /// The outputs it rests on, each with its name and path.
+    pub evidence: Value,
+    pub expected: String,
+    pub changes: Value,
+    pub diff: String,
+    pub usage: Value,
+    /// A rerun went back to before it.
+    pub withdrawn: bool,
+    pub created: String,
+}
+
+pub struct NewRevision<'a> {
+    pub run: i64,
+    pub source: Author,
+    pub step: Option<i64>,
+    pub verdict: Conclusion,
+    pub reason: &'a str,
+    pub evidence: Value,
+    pub expected: &'a str,
+    pub changes: Value,
+    pub diff: &'a str,
+    /// The new plan, if this changes it.
+    pub plan: Option<&'a super::Workflow>,
+    pub usage: Value,
 }
 
 #[derive(Serialize)]
@@ -220,7 +272,15 @@ CREATE TABLE IF NOT EXISTS step_events(
   id INTEGER PRIMARY KEY, step INTEGER NOT NULL REFERENCES steps(id), seq INTEGER NOT NULL,
   kind TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now','localtime')),
   UNIQUE(step,seq));
-CREATE TABLE IF NOT EXISTS run_definitions(run INTEGER PRIMARY KEY REFERENCES runs(id),view_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS revisions(
+  id INTEGER PRIMARY KEY, run INTEGER NOT NULL REFERENCES runs(id), version INTEGER,
+  parent INTEGER NOT NULL, source TEXT NOT NULL, step INTEGER REFERENCES steps(id),
+  verdict TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '[]',
+  expected TEXT NOT NULL DEFAULT '', changes TEXT NOT NULL DEFAULT '[]',
+  diff TEXT NOT NULL DEFAULT '', view_json TEXT, usage TEXT NOT NULL DEFAULT '{}',
+  withdrawn INTEGER NOT NULL DEFAULT 0,
+  created TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE INDEX IF NOT EXISTS revision_run ON revisions(run);
 CREATE TABLE IF NOT EXISTS superseded(step INTEGER PRIMARY KEY REFERENCES steps(id));
 ";
 
@@ -237,6 +297,7 @@ impl Store {
             file,
             lock: home.join("flow.lock"),
         };
+        store.migrate_run_definitions()?;
         store.open_conversations()?;
         store.recover()?;
         Ok(store)
@@ -275,15 +336,142 @@ impl Store {
         )
     }
 
-    pub fn run_definition(&self, run: i64) -> Result<Option<super::WorkflowView>> {
+    /// Moves the single override an older Weft kept for a run into its
+    /// versions. Looked for on every open, as an older one brings the table back.
+    fn migrate_run_definitions(&self) -> Result<()> {
+        let old = || {
+            self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_definitions')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+        };
+        if !old()? {
+            return Ok(());
+        }
+        // Another process may be opening the same library: look again once
+        // nobody else can write.
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        if old()? {
+            self.db.execute_batch(
+                "INSERT INTO revisions(run,version,parent,source,verdict,reason,view_json)
+                 SELECT run,
+                   1+coalesce((SELECT max(version) FROM revisions r WHERE r.run=d.run),1),
+                   coalesce((SELECT max(version) FROM revisions r WHERE r.run=d.run AND withdrawn=0),1),
+                   '用户', '改计划', '应用到本次运行（升级前）', view_json
+                 FROM run_definitions d;
+                 DROP TABLE run_definitions;",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The version of the plan the run goes by now.
+    pub fn plan_version(&self, run: i64) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT coalesce(max(version),1) FROM revisions WHERE run=? AND withdrawn=0",
+            [run],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The definition of a version later than the first.
+    pub fn plan(&self, run: i64, version: i64) -> Result<Option<super::WorkflowView>> {
         Ok(self
             .db
             .query_row(
-                "SELECT view_json FROM run_definitions WHERE run=?",
-                [run],
+                "SELECT view_json FROM revisions WHERE run=? AND version=?",
+                [run, version],
                 |r| decode(r.get(0)?),
             )
             .optional()?)
+    }
+
+    pub fn revisions(&self, run: i64) -> Result<Vec<Revision>> {
+        self.query(
+            "SELECT * FROM revisions WHERE run=? ORDER BY id",
+            [run],
+            |r| {
+                Ok(Revision {
+                    version: r.get("version")?,
+                    parent: r.get("parent")?,
+                    source: r.get("source")?,
+                    step: r.get("step")?,
+                    verdict: r.get("verdict")?,
+                    reason: r.get("reason")?,
+                    evidence: decode(r.get("evidence")?)?,
+                    expected: r.get("expected")?,
+                    changes: decode(r.get("changes")?)?,
+                    diff: r.get("diff")?,
+                    usage: decode(r.get("usage")?)?,
+                    withdrawn: r.get("withdrawn")?,
+                    created: r.get("created")?,
+                })
+            },
+        )
+    }
+
+    /// Whether the failure of this step has been looked at already. One that
+    /// was cut short has not.
+    pub fn reviewed(&self, step: i64) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE step=? AND source=? AND verdict!=?)",
+            params![step, Author::Ai, Conclusion::Cut],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn add_revision(&self, new: &NewRevision, parent: i64) -> Result<Option<i64>> {
+        let plan = new
+            .plan
+            .map(|workflow| serde_json::to_string(&workflow.view()))
+            .transpose()?;
+        self.db.execute(
+            "INSERT INTO revisions(run,version,parent,source,step,verdict,reason,evidence,expected,changes,diff,view_json,usage)
+             VALUES(?1,
+               CASE WHEN ?11 IS NULL THEN NULL
+                 ELSE 1+coalesce((SELECT max(version) FROM revisions WHERE run=?1),1) END,
+               ?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                new.run,
+                parent,
+                new.source,
+                new.step,
+                new.verdict,
+                new.reason,
+                new.evidence.to_string(),
+                new.expected,
+                new.changes.to_string(),
+                new.diff,
+                plan,
+                new.usage.to_string()
+            ],
+        )?;
+        Ok(self.db.query_row(
+            "SELECT version FROM revisions WHERE id=?",
+            [self.db.last_insert_rowid()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Records a review of the failed step. A new plan takes effect with it,
+    /// and a call for help leaves the run waiting with it.
+    pub fn conclude(&self, new: &NewRevision) -> Result<Option<i64>> {
+        let tx = self.db.unchecked_transaction()?;
+        let version = self.add_revision(new, self.plan_version(new.run)?)?;
+        if let Some(step) = new.step {
+            self.event(
+                step,
+                "review_end",
+                json!({"verdict":new.verdict,"reason":new.reason,"version":version}),
+            )?;
+        }
+        if new.verdict == Conclusion::Help {
+            self.set_run(new.run, RunStatus::Waiting, Some(Wait::Help))?;
+        }
+        tx.commit()?;
+        Ok(version)
     }
 
     /// Held by the process that executes a run, for as long as it does.
@@ -379,14 +567,20 @@ impl Store {
         self.set_run(id, RunStatus::Running, None)
     }
 
-    /// Retain history while retiring the old suffix of the execution.
+    /// Retain history while retiring the old suffix of the execution, along
+    /// with the plans the AI made in it. What the user applied stays.
     pub fn restart(
         &self,
         run: i64,
         from: i64,
-        change: Option<(i64, &super::Workflow)>,
+        change: Option<(i64, &super::Workflow, &Value)>,
     ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
+        let parent = self.plan_version(run)?;
+        tx.execute(
+            "UPDATE revisions SET withdrawn=1 WHERE run=? AND source=? AND step>=?",
+            params![run, Author::Ai, from],
+        )?;
         tx.execute(
             "INSERT OR IGNORE INTO superseded(step) SELECT id FROM steps WHERE run=? AND id>=?",
             [run, from],
@@ -395,12 +589,22 @@ impl Store {
             "UPDATE runs SET stop=0,allow_extra_usage=0 WHERE id=?",
             [run],
         )?;
-        if let Some((proposal, workflow)) = change {
+        if let Some((proposal, workflow, offered)) = change {
             self.resolve(proposal, "rerun")?;
-            tx.execute(
-                "INSERT OR REPLACE INTO run_definitions(run,view_json) VALUES(?,?)",
-                params![run, serde_json::to_string(&workflow.view())?],
-            )?;
+            let new = NewRevision {
+                run,
+                source: Author::User,
+                step: Some(from),
+                verdict: Conclusion::Revise,
+                reason: offered["change"]["summary"].as_str().unwrap_or_default(),
+                evidence: json!([]),
+                expected: "",
+                changes: offered["changes"].clone(),
+                diff: offered["diff"].as_str().unwrap_or_default(),
+                plan: Some(workflow),
+                usage: json!({}),
+            };
+            self.add_revision(&new, parent)?;
         }
         self.set_run(run, RunStatus::Running, None)?;
         tx.commit()?;

@@ -50,7 +50,8 @@ const INSTRUCTIONS: &str = concat!(
 工作流格式示例 {"format":1,"name":"review","agent":{"executor":"auto","model":""#,
     default_model!(),
     r#"","effort":"medium"},"nodes":[{"id":"plan","title":"方案","kind":"agent","reads":["run.requirement"],"gives":{"plan":"方案正文"}},{"id":"approve","title":"确认","kind":"human","reads":["plan.plan"],"on_fail":{"goto":"plan","max":2,"send":["approve.comment"]}},{"id":"check","title":"检查","kind":"command","reads":["approve.constraints"],"run":["version"]}],"commands":{"version":["git","--version"]}}。
-reads 推导依赖，节点 ID 只用英文字母数字及 - _。agent 用 gives 描述交付字段，writes 表示这一步交付代码改动并产生 changes，commands 是写进提示词的项目常用命令，只能引用工作流已定义的命令。human 输出 constraints（通过时生效的补充约束）和 comment（备注或打回意见），command 输出 log。不要猜测新命令，优先查阅工程文件。"#
+reads 推导依赖，节点 ID 只用英文字母数字及 - _。agent 用 gives 描述交付字段，writes 表示这一步交付代码改动并产生 changes，commands 是写进提示词的项目常用命令，只能引用工作流已定义的命令。human 输出 constraints（通过时生效的补充约束）和 comment（备注或打回意见），command 输出 log。不要猜测新命令，优先查阅工程文件。
+顶层可选字段 replan（默认 false）：打开后，运行中同一步连续不通过时，默认 agent 先复核，可以只为这次运行改计划；需要有默认 agent。"#
 );
 
 /// The service tier of the next turn on `model`, in the order of `chat_choice`.
@@ -653,7 +654,7 @@ impl Flow {
                 .find(|s| s.node == node_id)
                 .context("该节点还未执行")?;
             ensure!(p["step"] == step.id, "节点已重新执行，请重新提案");
-            self.replay(run, &node_id, Some((id, &after)), report)?;
+            self.replay(run, &node_id, Some((id, &after, &p)), report)?;
             result.run_id = Some(run);
             return Ok(result);
         }

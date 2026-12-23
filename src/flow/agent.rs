@@ -31,18 +31,27 @@ pub(super) fn missing(workflow: &Workflow) -> Result<Vec<String>> {
     let mut pairs = BTreeSet::new();
     let mut needs_pi = false;
     let mut problems = Vec::new();
+    let mut agents = Vec::new();
     for node in workflow.nodes.iter().filter(|n| n.kind == Kind::Agent) {
-        let agent = workflow.agent(node)?;
+        agents.push((format!("节点 {}", node.id), workflow.agent(node)?));
+    }
+    // Reviewing the plan asks the default agent.
+    if workflow.replan
+        && let Some(agent) = workflow.default_agent()
+    {
+        agents.push(("自主改计划".into(), agent));
+    }
+    for (who, agent) in agents {
         let Some(provider) = agent.model.split('/').next() else {
             continue;
         };
         if let Err(error) = effort::check(&agent.executor, &agent.model, &agent.effort) {
-            problems.push(format!("节点 {}：{error}", node.id));
+            problems.push(format!("{who}：{error}"));
         }
         if let Err(error) =
             service_tier::check(&agent.executor, &agent.model, &agent.service_tier)
         {
-            problems.push(format!("节点 {}：{error}", node.id));
+            problems.push(format!("{who}：{error}"));
         }
         if agent.executor == "pi" || provider == "local" {
             needs_pi = true;

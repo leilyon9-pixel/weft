@@ -26,6 +26,7 @@ const HELP: &str = "Weft 命令行
                                  为产品仓库开始一次运行，FILE 为 - 时读取标准输入
   flow list                        所有运行及状态、累计用量和费用
   flow show RUN [NODE] [--events]  节点状态、输入产出和按步骤排列的事件
+  flow versions RUN [VERSION]      运行的计划版本和复核记录；带 VERSION 时给出差异和完整定义
   flow rerun RUN NODE              还原到节点开始前，从这里重跑
   flow chat WORKFLOW NODE [--run RUN] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT
   flow architect [--workflow DIR] [--model PROVIDER/MODEL] [--effort LEVEL] [--service-tier TIER] --message TEXT

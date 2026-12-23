@@ -139,7 +139,18 @@ impl Inspection {
             "message_end" => ("模型回复结束".into(), field("error").into()),
             "notice" => ("提示".into(), field("message").into()),
             "error" => ("中断".into(), field("message").into()),
-            _ => ("记录".into(), p.to_string()),
+            "review_start" => ("复核计划".into(), String::new()),
+            "review_end" => {
+                let version = p["version"]
+                    .as_i64()
+                    .map_or_else(String::new, |v| format!(" · 计划 v{v}"));
+                (
+                    format!("复核结论 · {}{version}", field("verdict")),
+                    field("reason").into(),
+                )
+            }
+            "review_reverted" => ("已撤销复核对代码的改动".into(), pretty("files")),
+            _ =>("记录".into(), p.to_string()),
         };
         self.items.push(Item {
             seq: e.seq,

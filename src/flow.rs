@@ -36,6 +36,7 @@ pub use process::{Activity, summary};
 mod prompt;
 mod proposal;
 pub use proposal::preview;
+mod replan;
 mod role;
 mod store;
 mod trial;
@@ -54,7 +55,10 @@ pub use prompt::{PromptLayers, short_fingerprint, source_label, tail};
 pub use role::{
     Role, RoleEntry, RoleUsage, Slot, discover_roles, extract_from_node, find_roles_dir,
 };
-pub use store::{Input, Output, Run, RunStatus, Step, StepEvent, StepStatus, Trigger, Wait};
+pub use store::{
+    Author, Conclusion, Input, Output, Revision, Run, RunStatus, Step, StepEvent, StepStatus,
+    Trigger, Wait,
+};
 pub use trial::{Case, TrialOptions, TrialReport, run_trial};
 
 const DEFAULT_TIMEOUT_MINUTES: u64 = 60;
@@ -82,6 +86,8 @@ enum StartAt {
 
 enum Next<'a> {
     Run(PlannedStep<'a>),
+    /// The failed step to look at the plan for before going back.
+    Review(i64),
     Wait(Wait),
     Done,
 }
@@ -204,10 +210,37 @@ impl Flow {
 
     /// The definition as this run uses it.
     pub fn workflow(&self, run: i64) -> Result<Workflow> {
-        if let Some(view) = self.store.run_definition(run)? {
-            return view.into_workflow();
+        self.definition(run, self.plan_version(run)?)
+    }
+
+    /// The version of the plan the run goes by now. It begins at 1.
+    pub fn plan_version(&self, run: i64) -> Result<i64> {
+        self.store.plan_version(run)
+    }
+
+    /// The definition of any version the run has had, withdrawn ones included.
+    pub fn definition(&self, run: i64, version: i64) -> Result<Workflow> {
+        if version == 1 {
+            return Workflow::load(&self.run_dir(run).join("workflow"));
         }
-        Workflow::load(&self.run_dir(run).join("workflow"))
+        self.store
+            .plan(run, version)?
+            .with_context(|| format!("运行 #{run} 没有计划 v{version}"))?
+            .into_workflow()
+    }
+
+    /// Reviews of the run's plan and the versions it has had, oldest first.
+    pub fn revisions(&self, run: i64) -> Result<Vec<Revision>> {
+        self.store.revisions(run)
+    }
+
+    /// What the run has used, on its steps and on reviewing its plan.
+    pub fn total(&self, run: i64) -> Result<Total> {
+        let mut sum = total(&self.steps(run)?);
+        for review in self.revisions(run)? {
+            sum.add(&Total::of(&review.usage));
+        }
+        Ok(sum)
     }
 
     /// The product copy this run works in.
@@ -390,7 +423,7 @@ impl Flow {
         &self,
         id: i64,
         node: &str,
-        change: Option<(i64, &Workflow)>,
+        change: Option<(i64, &Workflow, &Value)>,
         report: &dyn Fn(&str),
     ) -> Result<()> {
         let run = self.run(id)?;
@@ -403,7 +436,7 @@ impl Flow {
             .rposition(|s| !s.superseded && s.node == node)
             .with_context(|| format!("节点 {node} 还没有可重跑的记录"))?;
         let target = &steps[index];
-        if let Some((_, new)) = change {
+        if let Some((_, new, _)) = change {
             // A new dependency must already be available at the checkpoint.
             for name in &new.node(node)?.reads {
                 if name == REQUIREMENT {
@@ -521,7 +554,7 @@ impl Flow {
         let key = fingerprint(format!("{}\n{}", run.workflow, run.product).as_bytes())?;
         let cache = self.home.join("cache").join(&key[..12]);
         fs::create_dir_all(&cache)?;
-        let session = Session {
+        let mut session = Session {
             run,
             workflow: self.workflow(id)?,
             dir: self.run_dir(id),
@@ -530,8 +563,29 @@ impl Flow {
             cancel: Arc::new(AtomicBool::new(false)),
         };
         self.store.watch_stop(id, &session.cancel)?;
+        let mut start = start;
+        // A review may change the plan, so the definition is read again after
+        // one.
+        while let Some(failed) = self.drive(&session, start, report)? {
+            let wait = self.review(&session, failed, report)?;
+            if session.cancel.load(Ordering::Relaxed) {
+                return self.store.set_run(id, RunStatus::Stopped, None);
+            }
+            if wait.is_some() {
+                return self.store.set_run(id, RunStatus::Waiting, wait);
+            }
+            session.workflow = self.workflow(id)?;
+            start = StartAt::Next;
+        }
+        Ok(())
+    }
+
+    /// Executes nodes under one definition, until the run has to end or the
+    /// plan is to be reviewed, and then returns the failed step.
+    fn drive(&self, session: &Session, start: StartAt, report: &dyn Fn(&str)) -> Result<Option<i64>> {
+        let id = session.run.id;
         let mut next = match start {
-            StartAt::Resume => self.take_up(&session)?,
+            StartAt::Resume => self.take_up(session)?,
             StartAt::Next => None,
             StartAt::Rerun(target) => Some(Next::Run(PlannedStep {
                 node: session.workflow.node(&target.node)?,
@@ -540,19 +594,22 @@ impl Flow {
                 redo: None,
             })),
         };
-        loop {
-            let wait = match next.take().map_or_else(|| self.next(&session), Ok)? {
-                Next::Run(task) => self.step(&session, task, report)?,
+        let (status, wait) = loop {
+            let wait = match next.take().map_or_else(|| self.next(session), Ok)? {
+                Next::Run(task) => self.step(session, task, report)?,
+                Next::Review(failed) => return Ok(Some(failed)),
                 Next::Wait(wait) => Some(wait),
-                Next::Done => return self.store.set_run(id, RunStatus::Done, None),
+                Next::Done => break (RunStatus::Done, None),
             };
             if session.cancel.load(Ordering::Relaxed) {
-                return self.store.set_run(id, RunStatus::Stopped, None);
+                break (RunStatus::Stopped, None);
             }
             if wait.is_some() {
-                return self.store.set_run(id, RunStatus::Waiting, wait);
+                break (RunStatus::Waiting, wait);
             }
-        }
+        };
+        self.store.set_run(id, status, wait)?;
+        Ok(None)
     }
 
     /// What to run first when continuing, if the records alone would only say
@@ -593,6 +650,15 @@ impl Flow {
                     if used >= allowed {
                         return Ok(Next::Wait(Wait::Exhausted));
                     }
+                    // Failing again is a reason to look at the plan, except
+                    // where a person said what to change.
+                    if session.workflow.replan
+                        && node.kind != Kind::Human
+                        && used > 0
+                        && !self.store.reviewed(last.id)?
+                    {
+                        return Ok(Next::Review(last.id));
+                    }
                     return Ok(Next::Run(PlannedStep {
                         node: session.workflow.node(&back.goto)?,
                         trigger: Trigger::Back,
@@ -625,13 +691,40 @@ impl Flow {
                     return Ok(Next::Run(PlannedStep {
                         node,
                         trigger: Trigger::Forward,
-                        cause: None,
+                        cause: self.owed_failure(session, node, &steps)?,
                         redo: None,
                     }));
                 }
             }
         }
         Ok(Next::Done)
+    }
+
+    /// A new plan may send a failure further back than the node that used to
+    /// fix it. That node is still told of the failure when its turn comes.
+    fn owed_failure(&self, session: &Session, node: &Node, steps: &[Step]) -> Result<Option<i64>> {
+        if !session.workflow.replan {
+            return Ok(None);
+        }
+        let Some(failed) = steps
+            .iter()
+            .rev()
+            .find_map(|s| s.cause)
+            .and_then(|cause| steps.iter().find(|s| s.id == cause))
+        else {
+            return Ok(None);
+        };
+        // The node that failed has run since, so the failure is dealt with.
+        if steps.iter().any(|s| s.node == failed.node && s.id > failed.id) {
+            return Ok(None);
+        }
+        let goto = |workflow: &Workflow| {
+            let back = workflow.node(&failed.node).ok()?.on_fail.as_ref()?;
+            Some(back.goto.clone())
+        };
+        let original = goto(&self.definition(session.run.id, 1)?);
+        Ok((original.as_deref() == Some(node.id.as_str()) && goto(&session.workflow) != original)
+            .then_some(failed.id))
     }
 
     /// Runs one node and records it. Returns why the run has to wait if the
@@ -1084,6 +1177,14 @@ impl Total {
         self.input + self.output + self.cache_read + self.cache_write
     }
 
+    fn add(&mut self, other: &Total) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.cost += other.cost;
+    }
+
     /// The figures stored for one step, zero where they are missing.
     pub fn of(usage: &Value) -> Self {
         Self {
@@ -1096,20 +1197,10 @@ impl Total {
     }
 }
 
-pub fn total(steps: &[Step]) -> Total {
+fn total(steps: &[Step]) -> Total {
     let mut total = Total::default();
     for step in steps {
-        let usage = Total::of(&step.usage);
-        total.input += usage.input;
-        total.output += usage.output;
-        total.cache_read += usage.cache_read;
-        total.cache_write += usage.cache_write;
-        total.cost += usage.cost;
+        total.add(&Total::of(&step.usage));
     }
     total
-}
-
-/// What the recorded steps would have cost at API list prices.
-pub fn cost(steps: &[Step]) -> f64 {
-    total(steps).cost
 }

@@ -1,6 +1,6 @@
 use super::{Output, exact, parse_command_args, positionals, run_id, utf8};
 use anyhow::{Context, Result, bail};
-use weft::flow::{self, Flow, RunStatus, Step, Wait, tail};
+use weft::flow::{self, Author, Conclusion, Flow, RunStatus, Step, Wait, tail};
 use serde_json::{Value, json};
 use std::{
     ffi::{OsStr, OsString},
@@ -691,7 +691,7 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             let mut text = String::new();
             let mut items = Vec::new();
             for run in flow.runs()? {
-                let total = flow::total(&flow.steps(run.id)?);
+                let total = flow.total(run.id)?;
                 let _ = writeln!(
                     text,
                     "#{} {} · {} · {} · {} · 用量 {} · 费用 ${:.4}",
@@ -751,8 +751,97 @@ pub fn run(args: &[OsString], project: &Path) -> Result<Output> {
             }
             Ok(out)
         }
+        Some("versions") => {
+            let usage = "flow versions RUN [VERSION]";
+            let (id, version) = match rest {
+                [run] => (run_id(run)?, None),
+                [run, version] => (run_id(run)?, Some(run_id(version)?)),
+                _ => bail!("用法  weft-cli {usage}"),
+            };
+            let flow = Flow::open()?;
+            flow.run(id)?;
+            match version {
+                Some(version) => show_version(&flow, id, version),
+                None => versions(&flow, id),
+            }
+        }
         _ => bail!("请查看 weft-cli --help 中的 flow 用法"),
     }
+}
+
+/// The evidence a review rests on, one line each.
+fn evidence_lines(review: &flow::Revision) -> String {
+    review
+        .evidence
+        .as_array()
+        .into_iter()
+        .flatten()
+        .fold(String::new(), |mut text, item| {
+            let _ = writeln!(
+                text,
+                "  依据 {} · {}",
+                item["name"].as_str().unwrap_or_default(),
+                item["path"].as_str().unwrap_or_default()
+            );
+            text
+        })
+}
+
+/// Every version of a run's plan and every review of it, oldest first.
+fn versions(flow: &Flow, id: i64) -> Result<Output> {
+    let current = flow.plan_version(id)?;
+    let steps = flow.steps(id)?;
+    let mark = |version: i64| if version == current { " · 当前" } else { "" };
+    let mut text = format!("v1 · 启动时的定义{}\n", mark(1));
+    let revisions = flow.revisions(id)?;
+    for revision in &revisions {
+        let head = revision.version.map_or_else(
+            || "复核".to_owned(),
+            |v| format!("v{v}（基于 v{}）", revision.parent),
+        );
+        let _ = write!(
+            text,
+            "{head} · {} · {}",
+            revision.source.as_str(),
+            revision.verdict.as_str()
+        );
+        if let Some(step) = steps.iter().find(|s| Some(s.id) == revision.step) {
+            let _ = write!(text, " · 起于 {}#{}", step.node, step.attempt);
+        }
+        let _ = write!(text, " · {}", revision.created);
+        if revision.withdrawn {
+            text.push_str(" · 已撤回");
+        }
+        let _ = writeln!(text, "{}", revision.version.map_or("", mark));
+        for (label, value) in [("理由", &revision.reason), ("预期", &revision.expected)] {
+            if !value.is_empty() {
+                let _ = writeln!(text, "  {label} {value}");
+            }
+        }
+        text.push_str(&evidence_lines(revision));
+        for change in revision.changes.as_array().into_iter().flatten() {
+            let _ = writeln!(text, "  改动 {}", change.as_str().unwrap_or_default());
+        }
+    }
+    Ok(Output::new(
+        json!({"current": current, "revisions": revisions}),
+        text,
+    ))
+}
+
+/// One version in full: how it differs from the one before and its definition.
+fn show_version(flow: &Flow, id: i64, version: i64) -> Result<Output> {
+    let view = flow.definition(id, version)?.view();
+    let revision = flow
+        .revisions(id)?
+        .into_iter()
+        .find(|r| r.version == Some(version));
+    let diff = revision.as_ref().map_or("", |r| r.diff.as_str());
+    let text = format!("{diff}{}", serde_json::to_string_pretty(&view)?);
+    Ok(Output::new(
+        json!({"version": version, "revision": revision, "definition": view}),
+        text,
+    ))
 }
 
 fn progress(text: &str) {
@@ -784,6 +873,7 @@ fn pending(flow: &Flow, run: &flow::Run) -> Result<Option<(Value, String)>> {
         Wait::Confirm => format!("flow decide {id} pass|reject --note TEXT"),
         Wait::Exhausted => format!("flow resume {id} --more N"),
         Wait::Failed | Wait::Interrupted => format!("处理原因后 flow resume {id}"),
+        Wait::Help => format!("处理后 flow resume {id}，按当前计划打回"),
         Wait::ExtraUsage => {
             format!("等套餐额度恢复后 flow resume {id}，或加 --allow-extra-usage 允许额外扣费")
         }
@@ -804,9 +894,30 @@ fn pending(flow: &Flow, run: &flow::Run) -> Result<Option<(Value, String)>> {
     for input in &materials {
         let _ = writeln!(text, "  看 {} · {}", input.name, input.path.display());
     }
+    // What the last review made of it, for a wait it has something to say to.
+    let review = flow.revisions(id)?.into_iter().rfind(|r| {
+        r.source == Author::Ai
+            && !r.withdrawn
+            && match wait {
+                Wait::Help | Wait::Exhausted => true,
+                Wait::Interrupted | Wait::ExtraUsage => {
+                    r.verdict == Conclusion::Cut && r.step == step.map(|s| s.id)
+                }
+                Wait::Confirm | Wait::Failed => false,
+            }
+    });
+    if let Some(review) = &review {
+        let _ = writeln!(
+            text,
+            "  复核 {}：{}",
+            review.verdict.as_str(),
+            review.reason
+        );
+        text.push_str(&evidence_lines(review));
+    }
     let item = json!({
         "run": id, "wait": wait, "requirement": run.requirement, "node": node,
-        "reason": reason, "action": action, "materials": materials,
+        "reason": reason, "action": action, "materials": materials, "review": review,
     });
     Ok(Some((item, text)))
 }
@@ -839,7 +950,13 @@ fn show(flow: &Flow, id: i64) -> Result<Output> {
     let run = flow.run(id)?;
     let steps = flow.steps(id)?;
     let workflow = flow.workflow(id)?;
-    let total = flow::cost(&steps);
+    let total = flow.total(id)?.cost;
+    let version = flow.plan_version(id)?;
+    let reviews: Vec<_> = flow
+        .revisions(id)?
+        .into_iter()
+        .filter(|r| r.source == Author::Ai)
+        .collect();
     let mut text = format!(
         "#{id} {} · {}\n需求 {}\n产品 {} · 分支 {}\n副本 {}\n",
         state(&run),
@@ -849,6 +966,18 @@ fn show(flow: &Flow, id: i64) -> Result<Output> {
         run.branch,
         flow.product(id).display()
     );
+    if version > 1 || !reviews.is_empty() {
+        let _ = write!(text, "计划 v{version}");
+        if let Some(last) = reviews.iter().rfind(|r| !r.withdrawn) {
+            let _ = write!(
+                text,
+                " · 最近复核 {}：{}",
+                last.verdict.as_str(),
+                last.reason
+            );
+        }
+        text.push_str(&format!("（flow versions {id}）\n"));
+    }
     let mut nodes = Vec::new();
     for (node, step) in flow::progress(&workflow, &steps) {
         let _ = write!(text, "  {} {} · ", node.id, node.title);
@@ -874,7 +1003,8 @@ fn show(flow: &Flow, id: i64) -> Result<Output> {
     }
     let _ = write!(text, "用量折算 ${total:.4}（按 API 价，不等于实际扣费）");
     Ok(Output::new(
-        json!({"run": run, "worktree": flow.product(id), "nodes": nodes, "cost": total}),
+        json!({"run": run, "worktree": flow.product(id), "nodes": nodes, "cost": total,
+            "version": version, "reviews": reviews}),
         text,
     ))
 }
@@ -889,11 +1019,16 @@ fn note(step: &Step) -> &str {
 
 fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
     let workflow = flow.workflow(run)?;
-    let node = workflow.node(node)?;
-    let mut text = format!("{} {}\n", node.id, node.title);
-    let mut shown = Vec::new();
     let all_steps = flow.steps(run)?;
-    for step in all_steps.iter().filter(|s| s.node == node.id) {
+    // A step of a withdrawn plan keeps its history under its ID.
+    let (node, title) = match workflow.node(node) {
+        Ok(found) => (found.id.as_str(), found.title.as_str()),
+        Err(_) if all_steps.iter().any(|s| s.node == node) => (node, node),
+        Err(error) => return Err(error),
+    };
+    let mut text = format!("{node} {title}\n");
+    let mut shown = Vec::new();
+    for step in all_steps.iter().filter(|s| s.node == node) {
         let dir = flow.step_dir(run, step.id);
         let _ = writeln!(
             text,
@@ -960,7 +1095,7 @@ fn show_node(flow: &Flow, run: i64, node: &str) -> Result<Output> {
     if shown.is_empty() {
         text.push_str("还没有运行");
     }
-    Ok(Output::new(json!({"id": node.id, "steps": shown}), text))
+    Ok(Output::new(json!({"id": node, "steps": shown}), text))
 }
 
 fn parse_kv_list(raw: Option<&std::ffi::OsStr>) -> Result<std::collections::BTreeMap<String, String>> {

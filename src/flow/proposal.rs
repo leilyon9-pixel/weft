@@ -21,9 +21,9 @@ pub(super) struct Built {
     /// The definition it was made from.
     base: Option<String>,
     renames: BTreeMap<String, String>,
-    after: Workflow,
-    changes: Vec<String>,
-    diff: String,
+    pub(super) after: Workflow,
+    pub(super) changes: Vec<String>,
+    pub(super) diff: String,
 }
 
 impl Built {
@@ -496,6 +496,10 @@ fn changes(
     };
     if before.name != after.name {
         out.push(format!("工作流改名：{} → {}", before.name, after.name));
+    }
+    if before.replan != after.replan {
+        let now = if after.replan { "打开" } else { "关闭" };
+        out.push(format!("{now}自主改计划"));
     }
     let (old, new) = (json!(before), json!(after));
     agent_changes("默认", &old["agent"], &new["agent"], &mut out);

@@ -14,6 +14,8 @@ pub(super) struct Workspace {
     pub dir: Option<PathBuf>,
     pub view: Option<WorkflowView>,
     pub run_id: Option<i64>,
+    /// The version of the run's plan that `view` shows.
+    plan: i64,
     pub steps: Vec<Step>,
     pub inspect: timeline::Inspection,
     /// What is being typed for a waiting step, by step.
@@ -94,6 +96,9 @@ impl App {
             Some(id) => self.db.as_ref().unwrap().steps(id)?,
             None => Vec::new(),
         };
+        if let Some(id) = run {
+            self.work.plan = self.db.as_ref().unwrap().plan_version(id)?;
+        }
         let same = self.work.dir.as_ref() == Some(&dir);
         // A run shares the positions, and their history, with the workflow it
         // came from, which may be gone.
@@ -372,7 +377,9 @@ impl App {
             }
         } else if let Some(id) = self.work.run_id {
             let steps = db.steps(id)?;
-            if steps.len() != self.work.steps.len() {
+            let plan = db.plan_version(id)?;
+            if steps.len() != self.work.steps.len() || plan != self.work.plan {
+                self.work.plan = plan;
                 let mut view = db.workflow(id)?.view();
                 // Positions on screen stay, saved or not.
                 if let Some(old) = &self.work.view {

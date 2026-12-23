@@ -27,6 +27,9 @@ pub struct Workflow {
     pub commands: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub requires: Vec<Requirement>,
+    /// A run may revise its own plan after repeated failures.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replan: bool,
     pub nodes: Vec<Node>,
     #[serde(skip)]
     pub bodies: BTreeMap<String, String>,
@@ -463,6 +466,7 @@ impl Workflow {
             env: BTreeMap::new(),
             commands: BTreeMap::new(),
             requires: Vec::new(),
+            replan: false,
             nodes: vec![node],
             bodies,
         };
@@ -740,6 +744,10 @@ impl Workflow {
     /// Whether nodes may leave their model to the workflow.
     pub fn has_default_agent(&self) -> bool {
         self.agent.is_some()
+    }
+
+    pub fn default_agent(&self) -> Option<&Agent> {
+        self.agent.as_ref()
     }
 
     /// What each node with a return edge depends on, itself included.
@@ -1145,6 +1153,7 @@ impl Workflow {
             env,
             commands,
             requires: Vec::new(),
+            replan: false,
             nodes: vec![node],
             bodies,
         }
@@ -1680,6 +1689,10 @@ impl Workflow {
         }
         if self.nodes.is_empty() {
             found.push(issue(None, Part::Node, true, "没有节点".into()));
+        }
+        if self.replan && self.agent.is_none() {
+            let message = "打开了自主改计划（replan），需要默认 agent".into();
+            found.push(issue(None, Part::Model, false, message));
         }
         for (name, argv) in &self.commands {
             if argv.is_empty() {
