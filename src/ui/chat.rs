@@ -6,6 +6,7 @@ use egui::Ui;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use weft::{
+    auth::Provider,
     effort,
     flow::{self, Activity, Agent, Apply, Conversation, NodeSubject, SavedMessage, Scope, Speaker},
 };
@@ -62,6 +63,8 @@ pub(super) struct Panel {
     shown: (String, String),
     /// Replies being written here, by conversation.
     pending: HashMap<i64, Pending>,
+    /// Why the last question got no reply, by conversation.
+    failed: HashMap<i64, String>,
     /// The proposal last brought up on the canvas.
     offered: Option<i64>,
     /// The workflow and run a preview stands in for, to go back to.
@@ -75,7 +78,14 @@ pub(super) struct Panel {
 }
 
 impl Panel {
-    pub fn poll(&mut self, ctx: &egui::Context, db: Option<&flow::Flow>) -> Result<()> {
+    /// A failed reply is told in its conversation, and returned as an error
+    /// too unless that conversation is on show and `visible`.
+    pub fn poll(
+        &mut self,
+        ctx: &egui::Context,
+        db: Option<&flow::Flow>,
+        visible: bool,
+    ) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -102,7 +112,9 @@ impl Panel {
             self.version = None;
             self.listed_at = None;
             if let Err(err) = result {
-                if self.current == Some(Current::Saved(id))
+                self.failed.insert(id, format!("{err:#}"));
+                let on_show = self.current == Some(Current::Saved(id));
+                if on_show
                     && let Some(c) = &mut self.composer
                     && c.text().is_empty()
                 {
@@ -110,10 +122,19 @@ impl Panel {
                 } else {
                     self.drafts.push((Current::Saved(id), text));
                 }
-                failed = Err(err.context(format!("对话「{name}」回复失败")));
+                if !(on_show && visible) {
+                    failed = Err(err.context(format!("对话「{name}」回复失败")));
+                }
             }
         }
         failed
+    }
+
+    /// Drops the failures that a sign-in has since put right.
+    pub(super) fn signed_in(&mut self, connections: &title_bar::Connections) {
+        self.failed.retain(|_, error| {
+            !Provider::to_sign_in(error).is_some_and(|provider| connections.ready(provider))
+        });
     }
 
     /// What a stored conversation is called.
@@ -634,7 +655,8 @@ impl App {
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if self.chat.messages.is_empty() {
+                    let failed = saved.and_then(|id| self.chat.failed.get(&id));
+                    if self.chat.messages.is_empty() && failed.is_none() {
                         ui.weak(hint);
                         ui.add_space(8.);
                         for example in examples {
@@ -685,6 +707,9 @@ impl App {
                             ui.spinner();
                             ui.weak("正在回复…");
                         });
+                    }
+                    if let Some(error) = failed {
+                        failure(ui, error, &mut self.connections);
                     }
                 });
             ui.spacing_mut().item_spacing.y = 4.;
@@ -763,6 +788,7 @@ impl App {
             Some(subject) => subject.title.clone(),
             None => short(first_line(&text), 20),
         };
+        self.chat.failed.remove(&id);
         self.chat.pending.insert(
             id,
             Pending {
@@ -929,6 +955,35 @@ fn user_block(ui: &mut Ui, text: &str) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(egui::Label::new(text.trim_end()).wrap().selectable(true));
+        });
+}
+
+/// Why a question got no reply, and the sign-in if that is what is missing.
+fn failure(ui: &mut Ui, error: &str, connections: &mut title_bar::Connections) {
+    let t = theme(ui.ctx());
+    ui.add_space(10.);
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0_f32, t.fail))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let provider = Provider::to_sign_in(error);
+            let heading = match provider {
+                Some(p) => format!("没有发出去：{} 的登录已失效", p.name()),
+                None => "这次没有收到回复".into(),
+            };
+            ui.colored_label(t.fail, format!("{}  {heading}", icon::WARNING_CIRCLE));
+            match provider {
+                Some(provider) => {
+                    ui.weak("你写的内容还在输入框里，登录后再点一次发送。");
+                    connections.sign_in(ui, provider);
+                }
+                None => {
+                    ui.add(egui::Label::new(error).wrap().selectable(true));
+                    ui.weak("你写的内容还在输入框里，可以再点一次发送。");
+                }
+            }
         });
 }
 
@@ -1283,6 +1338,69 @@ mod tests {
         assert_eq!(app.chat.current, before);
         assert!(!ui.shows("正在讨论节点"));
         assert_eq!(app.canvas.talking, None);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_failed_reply_is_told_in_its_conversation_with_the_way_to_sign_in() -> Result<()> {
+        use super::super::probe::Probe;
+        let root = tempfile::tempdir()?;
+        sys::git(root.path(), &["init"])?;
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Some(root.path().into()),
+        );
+        let scope = Scope::Architect {
+            project: app.project.clone().unwrap(),
+        };
+        let id = app.db.as_ref().unwrap().latest_or_create(&scope)?;
+        app.open_chat(Current::Saved(id))?;
+        let mut ui = Probe::new(&ctx);
+        ui.size = vec2(2560., 1400.);
+        ui.settle(&mut app);
+        // Stands in for the CLI: fails the way it reports a failure.
+        let fail = |app: &mut App, ui: &mut Probe, error: &str| -> Result<()> {
+            let reply = root.path().join("reply.json");
+            std::fs::write(&reply, json!({"error":error}).to_string())?;
+            let script = root.path().join("fail.cmd");
+            std::fs::write(&script, format!("@type \"{}\"\r\n@exit /b 1\r\n", reply.display()))?;
+            let job = Job::spawn(sys::command(&script), root.path(), Action::Resume(1, false))?;
+            app.chat.composer.as_mut().unwrap().clear();
+            app.chat.pending.insert(
+                id,
+                Pending {
+                    job,
+                    text: "把这套流程总结成图".into(),
+                    name: "甲".into(),
+                    stopping: false,
+                },
+            );
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !app.chat.pending.is_empty() {
+                ensure!(Instant::now() < deadline, "后台没有结束");
+                std::thread::sleep(Duration::from_millis(20));
+                ui.settle(app);
+            }
+            ui.settle(app);
+            Ok(())
+        };
+        fail(&mut app, &mut ui, "Claude 未登录订阅 OAuth，请运行 weft-cli auth login claude")?;
+        for part in ["Claude 的登录已失效", "登录 Claude", "还在输入框里"] {
+            assert!(ui.shows(part), "缺少 {part} {:?}", ui.labels());
+        }
+        assert_eq!(app.chat.composer.as_ref().unwrap().text(), "把这套流程总结成图");
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+
+        fail(&mut app, &mut ui, "GPT 执行失败：连接中断")?;
+        assert!(ui.shows("GPT 执行失败：连接中断") && !ui.shows("登录 GPT"), "{:?}", ui.labels());
+
+        // Behind a panel over the conversation it is told at the top as well.
+        app.layout.open = true;
+        app.layout.max = true;
+        fail(&mut app, &mut ui, "GPT 执行失败：连接中断")?;
+        assert!(app.last_error.as_ref().unwrap().contains("回复失败"));
         Ok(())
     }
 

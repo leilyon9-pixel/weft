@@ -30,6 +30,10 @@ impl Default for Layout {
 const LAYOUT_SETTING: &str = "ui-layout.json";
 
 impl Layout {
+    pub(super) fn covers_chat(&self) -> bool {
+        self.open && self.max
+    }
+
     pub(super) fn load(dir: &Path) -> Self {
         std::fs::read_to_string(dir.join(LAYOUT_SETTING))
             .ok()

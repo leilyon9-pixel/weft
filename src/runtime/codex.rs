@@ -361,7 +361,7 @@ pub(crate) fn run(
 
     let status = pipe.wait_status()?;
     if let Some(err) = turn_error {
-        bail!("{}", classify_error("Codex", &err));
+        bail!("{}", classify_error(crate::auth::Provider::Gpt.name(), &err));
     }
     if !status.success() {
         let stderr = pipe.stderr_summary();
@@ -370,7 +370,7 @@ pub(crate) fn run(
         } else {
             stderr
         };
-        bail!("{}", classify_error("Codex", &detail));
+        bail!("{}", classify_error(crate::auth::Provider::Gpt.name(), &detail));
     }
     let raw = fs::read_to_string(&out_file)
         .ok()

@@ -270,8 +270,9 @@ impl App {
         chrome::resize_border(ctx);
         if self.connections.poll() {
             self.model_lists = Default::default();
+            self.chat.signed_in(&self.connections);
         }
-        let result = self.chat.poll(ctx, self.db.as_ref());
+        let result = self.chat.poll(ctx, self.db.as_ref(), !self.layout.covers_chat());
         self.report(result);
         let polled = self.poll_workspace(ctx);
         self.report(polled);
@@ -297,8 +298,11 @@ impl App {
                             if button(ui, "查看详情", ButtonKind::Secondary).clicked() {
                                 self.detail = Some(("操作未完成".into(), message.clone()));
                             }
-                            ui.add(egui::Label::new(first_line(&message)).truncate())
-                                .on_hover_text(&message);
+                            // Next to the icon, however wide the window is.
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(first_line(&message)).truncate())
+                                    .on_hover_text(&message);
+                            });
                         });
                     });
                 });

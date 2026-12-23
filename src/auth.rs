@@ -51,6 +51,15 @@ impl Provider {
         runtime::provider(prefix).ok()
     }
 
+    /// The provider whose sign-in a failed turn says is missing or over.
+    pub fn to_sign_in(error: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| {
+            ["未登录订阅", "订阅登录已失效"]
+                .iter()
+                .any(|why| error.contains(&format!("{} {why}", p.name())))
+        })
+    }
+
     pub fn mode(self) -> &'static str {
         match self {
             Self::Claude => "Claude OAuth",
@@ -291,6 +300,17 @@ mod tests {
         assert_eq!(tick.get(), 3);
         assert!(matches!(row.state, AuthStatus::Ready(_)));
         Ok(())
+    }
+
+    #[test]
+    fn a_failed_turn_names_the_provider_to_sign_in_to() {
+        for (error, provider) in [
+            ("Claude 未登录订阅 OAuth，请运行 weft-cli auth login claude", Some(Provider::Claude)),
+            ("GPT 订阅登录已失效，请重新运行 auth login 后继续：401", Some(Provider::Gpt)),
+            ("GPT 执行失败：连接中断", None),
+        ] {
+            assert_eq!(Provider::to_sign_in(error), provider, "{error}");
+        }
     }
 
     #[test]

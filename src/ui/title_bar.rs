@@ -38,6 +38,37 @@ impl Connections {
         });
     }
 
+    /// Whether `provider` was found signed in when last checked.
+    pub(super) fn ready(&self, provider: Provider) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.provider == provider && matches!(row.state, AuthStatus::Ready(_)))
+    }
+
+    /// The way back in for a turn that failed for want of a sign-in.
+    pub(super) fn sign_in(&mut self, ui: &mut Ui, provider: Provider) {
+        let t = theme(ui.ctx());
+        if self.signing_in == Some(provider) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("登录中，请在打开的窗口或浏览器里完成");
+            });
+            return;
+        }
+        let caption = format!("登录 {}", provider.name());
+        let idle = self.pending.is_none();
+        if ui
+            .add_enabled_ui(idle, |ui| button(ui, &caption, ButtonKind::Primary))
+            .inner
+            .clicked()
+        {
+            self.start(ui.ctx(), Some(provider));
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(t.fail, error);
+        }
+    }
+
     pub(super) fn poll(&mut self) -> bool {
         let Some(rx) = &self.pending else {
             return false;
