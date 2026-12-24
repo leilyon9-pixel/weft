@@ -312,6 +312,10 @@ pub(crate) fn bind_children() -> Result<()> {
     Ok(())
 }
 
+/// How long an agent waits for one terminal command unless it asks for longer,
+/// so that a command that hangs cannot use up the whole step.
+pub(crate) const COMMAND_WAIT: Duration = Duration::from_secs(10 * 60);
+
 /// When a run may no longer continue: the user stopped it or time ran out.
 #[derive(Clone)]
 pub(crate) struct Limit {
@@ -319,6 +323,11 @@ pub(crate) struct Limit {
     pub timeout: Duration,
 }
 impl Limit {
+    /// [`COMMAND_WAIT`], or all the time there is if that is less.
+    pub(crate) fn command_wait(&self) -> Duration {
+        COMMAND_WAIT.min(self.timeout)
+    }
+
     fn check(&self, started: Instant) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "用户已停止任务");
         ensure!(

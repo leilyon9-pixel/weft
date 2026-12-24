@@ -258,6 +258,7 @@ fn existing_db_upgrades_and_observers_see_incremental_changes() -> Result<()> {
             definition: "def",
             before: "tree",
             item: None,
+            continues: None,
         },
         &[],
     )?;

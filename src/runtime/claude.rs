@@ -230,7 +230,9 @@ impl RuntimeAdapter for Claude {
 
 /// Settings passed on the command line, which win over the user's and the
 /// product's. Their `env` may not move the CLI off the subscription login, and
-/// terminal and MCP calls get the node's whole time instead of minutes.
+/// an MCP call gets the node's whole time instead of minutes. A terminal command
+/// that outlasts the default goes on in the background and the agent takes over
+/// again; it may ask for up to the node's whole time.
 fn session_settings(limit: &Limit) -> Value {
     let mut env: Map<String, Value> = BYPASS_KEYS
         .iter()
@@ -241,13 +243,12 @@ fn session_settings(limit: &Limit) -> Value {
         })
         .map(|key| ((*key).to_owned(), json!("")))
         .collect();
-    let timeout = limit.timeout.as_millis().to_string();
-    for key in [
-        "BASH_DEFAULT_TIMEOUT_MS",
-        "BASH_MAX_TIMEOUT_MS",
-        "MCP_TOOL_TIMEOUT",
+    for (key, time) in [
+        ("BASH_DEFAULT_TIMEOUT_MS", limit.command_wait()),
+        ("BASH_MAX_TIMEOUT_MS", limit.timeout),
+        ("MCP_TOOL_TIMEOUT", limit.timeout),
     ] {
-        env.insert(key.into(), json!(timeout));
+        env.insert(key.into(), json!(time.as_millis().to_string()));
     }
     json!({"apiKeyHelper": "", "env": env})
 }

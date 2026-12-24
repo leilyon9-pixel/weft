@@ -19,6 +19,7 @@ use tempfile::TempDir;
 
 mod each_item;
 mod parallel;
+mod partial;
 mod real_cli;
 mod run_commit;
 mod run_edit;
@@ -2616,7 +2617,7 @@ fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
             assert.equal(args[args.indexOf(pinned) - 1], "-c", pinned);
         }
         assert(args.includes("project_doc_max_bytes=0"));
-        assert(args.includes("background_terminal_max_timeout=3600000"));
+        assert(args.includes("background_terminal_max_timeout=600000"));
         assert(args.includes('model_reasoning_effort="xhigh"'));
         const prompt = readFileSync(0, "utf8");
         assert(prompt.includes("CLAUDE_PLAN_OK"));
@@ -3078,6 +3079,8 @@ fn official_cli_trial_writes_its_own_copy_and_chat_proposes_via_schema() -> Resu
         assert(args.includes("--dangerously-skip-permissions"));
         assert(!args.includes("--tools") && !args.includes("--restricted"));
         const settings = JSON.parse(readFileSync(args[args.indexOf("--settings") + 1], "utf8"));
+        // One command may not use up all the time by default.
+        assert.equal(settings.env.BASH_DEFAULT_TIMEOUT_MS, "600000");
         assert.equal(settings.env.BASH_MAX_TIMEOUT_MS, "3600000");
         const system = args[args.indexOf("--system-prompt") + 1];
         assert(system.includes("完整权限") && !system.includes("只读"), system);

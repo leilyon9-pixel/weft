@@ -255,6 +255,8 @@ pub struct NewStep<'a> {
     pub definition: &'a str,
     pub before: &'a str,
     pub item: Option<&'a Item>,
+    /// The cut-off step this one takes up.
+    pub continues: Option<i64>,
 }
 
 pub struct Finish<'a> {
@@ -440,6 +442,13 @@ impl Store {
             )
             .optional()?;
         Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
+    }
+
+    /// The cut-off step that `step` takes up.
+    pub fn continued(&self, step: i64) -> Result<Option<i64>> {
+        Ok(self
+            .last_event(step, "step_start")?
+            .and_then(|start| start["continues"].as_i64()))
     }
 
     /// When a step started and, once it has, ended, in seconds since 1970. The
@@ -926,7 +935,8 @@ impl Store {
         self.event(
             id,
             "step_start",
-            json!({"node": step.node,"trigger": step.trigger,"status":step.status}),
+            json!({"node": step.node,"trigger": step.trigger,"status":step.status,
+                "continues": step.continues}),
         )?;
         if let Some(item) = step.item {
             self.event(id, "item", json!(item))?;

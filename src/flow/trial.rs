@@ -422,7 +422,7 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
             schema: agent::schema(&trial_node),
             product: &sandbox_product,
             dir: &sandbox_step,
-            system: &prompt::system_for(&trial_node, Some(&agent_cfg), &commands_ref),
+            system: &prompt::system_for(&trial_node, Some(&agent_cfg), &commands_ref, None),
             prompt: &prompt_text,
             commands: commands_ref,
             env: &case.env,

@@ -34,6 +34,7 @@ pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
 mod definition;
 mod each;
 pub mod layout;
+mod partial;
 mod picture;
 pub use picture::{Picture, picture_at};
 mod process;
@@ -968,10 +969,7 @@ impl Flow {
             }
         }
         if let Some(redo) = &task.redo {
-            notices.push(format!(
-                "上一次执行没有做完（{}）。当前目录可能有未完成的改动，检查后在其上继续。",
-                redo.reason
-            ));
+            notices.push(self.left_off(run.id, redo)?);
         }
         let index = session.dir.join("index");
         let code = Code {
@@ -998,11 +996,16 @@ impl Flow {
                 definition: &fingerprint(session.workflow.node_text(node)?.as_bytes())?,
                 before: &before,
                 item: item.as_ref(),
+                continues: task.redo.as_ref().map(|redo| redo.id),
             },
             &inputs,
         )?;
         let dir = self.step_dir(run.id, step);
         fs::create_dir_all(dir.join("outputs"))?;
+        let partial = self.partial_dir(run.id, step)?;
+        if !human {
+            fs::create_dir_all(&partial)?;
+        }
         let place = item
             .as_ref()
             .map_or_else(String::new, |item| format!(" · {}", item.label()));
@@ -1024,9 +1027,9 @@ impl Flow {
                 &notices,
                 item.as_ref(),
             )?;
-            self.run_agent(session, node, step, &inputs, &prompt, &mut agent, report)
+            self.run_agent(session, node, step, &inputs, &prompt, &partial, &mut agent, report)
         } else {
-            self.run_commands(session, node, step, &inputs, report)
+            self.run_commands(session, node, step, &inputs, &partial, report)
         };
         let name = format!("run-{}/{count}-after", run.id);
         let mut after = code.snapshot(&name)?;
@@ -1088,6 +1091,7 @@ impl Flow {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_agent(
         &self,
         session: &Session,
@@ -1095,6 +1099,7 @@ impl Flow {
         step: i64,
         inputs: &[Input],
         prompt: &str,
+        partial: &Path,
         agent: &mut agent::Report,
         report: &dyn Fn(&str),
     ) -> Result<Verdict> {
@@ -1128,10 +1133,10 @@ impl Flow {
                 schema: agent::schema(node),
                 product: &session.product,
                 dir: &dir,
-                system: &prompt::system_for(node, Some(&setup), &commands),
+                system: &prompt::system_for(node, Some(&setup), &commands, Some(&partial.display().to_string())),
                 prompt,
                 commands,
-                env: &session.env()?,
+                env: &session.step_env(partial)?,
                 readable: inputs.iter().map(|i| i.path.clone()).collect(),
                 isolate_workflows: !node.writes,
                 allowed_files: node.files.clone(),
@@ -1195,6 +1200,7 @@ impl Flow {
         node: &Node,
         step: i64,
         inputs: &[Input],
+        partial: &Path,
         report: &dyn Fn(&str),
     ) -> Result<Verdict> {
         let dir = self.step_dir(session.run.id, step).join("outputs");
@@ -1212,7 +1218,7 @@ impl Flow {
             })
             .collect();
         let mut log = File::create(&path)?;
-        let env = session.env()?;
+        let env = session.step_env(partial)?;
         let mut verdict = Ok(Verdict::passed());
         for name in &node.run {
             let argv = session.argv(name, inputs, &own)?;
@@ -1316,6 +1322,14 @@ impl Session {
                 Ok((name.clone(), fill(value, |r| self.value(r, &[], &BTreeMap::new()))?))
             })
             .collect()
+    }
+
+    /// The same, and where the step at hand keeps its finished parts.
+    fn step_env(&self, partial: &Path) -> Result<BTreeMap<String, String>> {
+        let mut env = self.env()?;
+        let dir = partial.to_str().context("路径编码错误")?;
+        env.insert(partial::PARTIAL_ENV.into(), dir.to_owned());
+        Ok(env)
     }
 
     /// `own` are the files the node's commands are to write.

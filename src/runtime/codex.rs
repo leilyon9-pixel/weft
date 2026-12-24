@@ -215,10 +215,11 @@ pub(crate) fn run(
     for setting in SUBSCRIPTION_CONFIG {
         cmd.args(["-c", setting]);
     }
-    // A long terminal command may be waited for as long as the node may run.
+    // How long one wait for a running terminal command may take. The command
+    // itself goes on, and the agent may wait again.
     cmd.arg("-c").arg(format!(
         "background_terminal_max_timeout={}",
-        req.limit.timeout.as_millis()
+        req.limit.command_wait().as_millis()
     ));
     if req.effort != "off" {
         cmd.args(["-c", &format!("model_reasoning_effort=\"{}\"", req.effort)]);

@@ -26,6 +26,8 @@ Weft 把工作流定义、一次运行和对话分开保存。定义跟随目标
 
 Command 节点里任一命令以退出码 75 结束表示“没测成”（如测试用的浏览器崩溃）：步骤记为中断，运行停下等人处理，不打回、不计打回次数，`flow resume` 重跑这一步。其他非零退出码是没通过。
 
+每一步有一个放已完成部分的目录 `steps/<步骤号>/partial/`（[阶段成果模块](../src/flow/partial.rs)），写进去就在磁盘上，步骤超时、进程被杀都不影响。路径写在 Agent 节点的提示词里，也放在 Agent 和 Command 节点的环境变量 `WEFT_PARTIAL_DIR` 里。`flow resume` 接手中断的步骤时，新的一次执行沿用同一个目录（`step_start` 事件的 `continues` 记着接的是哪一步，连断几次都指回第一次的目录），提示词里另给上次的任务清单和目录里的文件名。`flow rerun` 和打回后重做从空目录开始。引擎不判断 Command 节点里哪些命令可以跳过，续跑仍从第一条开始，由脚本自己看目录里已有什么。
+
 `gives` 里写成 `{"image":"说明"}` 的字段交出一张图片（PNG、JPEG、WebP，按内容识别，原样保存，[图片模块](../src/flow/picture.rs)）。Agent 节点填图片文件的路径（绝对或相对产品副本），引擎复制进本步 `outputs/`；缺失或不是图片算没通过。Command 节点只能声明图片和数值产出，命令参数里的 `{本节点.产出}` 是要写图的路径；命令全部成功但图不合格按中断处理，命令没通过时只登记已写好的。图片进提示词和对话上下文时只给类型与路径，由 agent 用看图工具打开；`flow show` 不输出图片内容。桌面的节点面板把图片排成缩略图，点开可放大和并排对比（[图片视图](../src/ui/gallery.rs)）。
 
 Command 节点还可以交出数值（`{"number":"说明"}`，脚本把一个有限数字写到 `{本节点.产出}`；缺失处理同图片）。打回线可加 `"keep_best":{"by":"score","better":"higher"}`（`lower` 则越低越好）：本步没通过且分数差于上次通过之后最好的一轮时（并列取最近），引擎在本步收尾时把文件、暂存区和分支提交还原到那一轮开始前（[分数模块](../src/flow/score.rs)，与重跑共用还原代码），次数用完停下时分支上就是最好的一轮。步骤原因和 `restored` 事件记下还原到第几次，打回说明带上这几轮的分数。被 git 忽略的文件不还原。重跑、复核后放回和按分数退回共用一个还原函数：还原后快照核对，有文件被别的进程占住、没能改写或删除时整个退回原状并报错；连退回也做不到时步骤记 `mixed` 事件，`resume`、确认和重跑先补做还原，做不到就不继续。AI 改计划不能动 `keep_best` 和命令节点的 `gives`。
@@ -69,7 +71,7 @@ flowchart LR
 
 [执行器](../src/runner.rs) 在工作流环境覆盖之后移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 等变量，处理超时、停止和进程树回收。[节点执行](../src/flow/agent.rs) 每次新起无会话的官方 CLI，节点、对话和试跑都以完整权限启动，不按节点声明收紧：
 
-- Claude 用 `--dangerously-skip-permissions`；Codex 用 `--dangerously-bypass-approvals-and-sandbox` 并加载用户配置和规则；Antigravity 用 `--dangerously-skip-permissions`。终端、联网、任意路径、子代理、MCP、技能、插件和用户的 CLI 设置都可用。终端命令的时限放宽到节点超时（Claude 的 `BASH_*_TIMEOUT_MS`，Codex 的 `background_terminal_max_timeout`），对话超时 60 分钟。
+- Claude 用 `--dangerously-skip-permissions`；Codex 用 `--dangerously-bypass-approvals-and-sandbox` 并加载用户配置和规则；Antigravity 用 `--dangerously-skip-permissions`。终端、联网、任意路径、子代理、MCP、技能、插件和用户的 CLI 设置都可用。单条终端命令默认等 10 分钟（`COMMAND_WAIT`，不超过节点超时），一条挂住的命令耗不掉整步：Claude 到时把命令转到后台、交回控制权，后台再跑 10 分钟仍没完才结束它，模型可以给单条命令显式设更长时限，上限是节点超时（`BASH_DEFAULT_TIMEOUT_MS`、`BASH_MAX_TIMEOUT_MS`）；Codex 限的是每次等待的时长（`background_terminal_max_timeout`），命令继续跑；Antigravity 没有对应的设置，只在提示词里要求。对话超时 60 分钟，单条命令同样默认 10 分钟。Command 节点的 `timeout_minutes` 按 `run` 里的每条命令单独计时。
 - 工作流声明的 `commands` 展开后写进提示词的「项目常用命令」，agent 用自己的终端运行。`writes` 只表示这一步产出 `changes`；没声明的节点（含命令节点）改了产品文件时改动留在副本里，步骤事件记 `unexpected_changes`。
 - 订阅计费不随用户设置改变：Claude 经 `--settings` 把改认证和端点的变量置空、清掉 `apiKeyHelper`，并检查 `apiKeySource` 和额外用量；Codex 用 `-c` 固定 `openai` 提供方、ChatGPT 登录和订阅端点；Antigravity 关闭 G1 credits。
 - `CLAUDE.md`、`AGENTS.md` 和自动记忆不自动注入，每一步只看交给它的材料；agent 仍可自己读这些文件。
