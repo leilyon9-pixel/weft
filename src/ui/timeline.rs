@@ -179,6 +179,8 @@ impl Inspection {
             }
             // What a running tool has so far is replaced by its result.
             "tool_update" => return,
+            // Only there for going on with a step that was cut off.
+            "session" => return,
             // Only worth a line if the reply went wrong.
             "message_end" if field("error").is_empty() && !failed => return,
             "message_end" => ("模型回复出错".into(), field("error").into()),

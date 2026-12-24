@@ -2,7 +2,7 @@
 
 use super::{
     AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
-    executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
+    executor::{Outcome, Request, SESSION, Session, Usage, classify_error, parse_structured_text},
 };
 use crate::{
     flow::{Task, TaskStatus},
@@ -229,12 +229,9 @@ impl RuntimeAdapter for Claude {
 }
 
 /// Settings passed on the command line, which win over the user's and the
-/// product's. Their `env` may not move the CLI off the subscription login, and
-/// an MCP call gets the node's whole time instead of minutes. A terminal command
-/// that outlasts the default goes on in the background and the agent takes over
-/// again; it may ask for up to the node's whole time.
-fn session_settings(limit: &Limit) -> Value {
-    let mut env: Map<String, Value> = BYPASS_KEYS
+/// product's. Their `env` may not move the CLI off the subscription login.
+fn session_settings() -> Value {
+    let env: Map<String, Value> = BYPASS_KEYS
         .iter()
         .filter(|key| {
             ["ANTHROPIC_", "CLAUDE_", "AWS_BEARER_TOKEN_BEDROCK"]
@@ -243,13 +240,6 @@ fn session_settings(limit: &Limit) -> Value {
         })
         .map(|key| ((*key).to_owned(), json!("")))
         .collect();
-    for (key, time) in [
-        ("BASH_DEFAULT_TIMEOUT_MS", limit.command_wait()),
-        ("BASH_MAX_TIMEOUT_MS", limit.timeout),
-        ("MCP_TOOL_TIMEOUT", limit.timeout),
-    ] {
-        env.insert(key.into(), json!(time.as_millis().to_string()));
-    }
     json!({"apiKeyHelper": "", "env": env})
 }
 
@@ -298,14 +288,13 @@ pub(crate) fn run(
         .env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")
         .env("CLAUDE_CODE_ENABLE_TASKS", "0");
     let settings = req.dir.join("claude-settings.json");
-    fs::write(&settings, session_settings(&req.limit).to_string())?;
+    fs::write(&settings, session_settings().to_string())?;
     cmd.args([
         "--print",
         "--dangerously-skip-permissions",
         // Nobody is there to answer a question.
         "--permission-prompts",
         "none",
-        "--no-session-persistence",
         "--model",
         req.model,
         "--system-prompt",
@@ -317,6 +306,15 @@ pub(crate) fn run(
         "--json-schema",
         &schema_json,
     ]);
+    match req.session {
+        Session::Once => {
+            cmd.arg("--no-session-persistence");
+        }
+        Session::Kept => {}
+        Session::Resumed(id) => {
+            cmd.args(["--resume", id]);
+        }
+    }
     cmd.arg("--settings").arg(&settings);
     if req.effort != "off" {
         cmd.args(["--effort", req.effort]);
@@ -339,6 +337,9 @@ pub(crate) fn run(
         };
         match event["type"].as_str() {
             Some("system") if event["subtype"] == "init" => {
+                if let (Session::Kept, Some(id)) = (req.session, event["session_id"].as_str()) {
+                    (req.emit)(SESSION, json!({"id": id}))?;
+                }
                 if let Some(src) = event["apiKeySource"].as_str() {
                     ensure!(
                         src == "none" || src.is_empty(),
@@ -443,7 +444,10 @@ pub(crate) fn run(
                         .map(|code| format!("HTTP {code} "))
                         .unwrap_or_default();
                     let kind = event["api_error"].as_str().unwrap_or_default();
-                    let msg = event["result"].as_str().unwrap_or("Claude Code 执行出错");
+                    let msg = event["result"]
+                        .as_str()
+                        .or_else(|| event["errors"][0].as_str())
+                        .unwrap_or("Claude Code 执行出错");
                     format!("{status}{kind} {msg}").trim().to_owned()
                 });
                 (req.emit)(

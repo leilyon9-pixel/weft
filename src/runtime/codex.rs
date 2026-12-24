@@ -1,8 +1,8 @@
-//! Direct headless driver for OpenAI Codex CLI (`codex exec --ephemeral --json`).
+//! Direct headless driver for OpenAI Codex CLI (`codex exec --json`).
 
 use super::{
     AccountSummary, AuthAdapter, AuthStatus, ModelConfig, Provider, RuntimeAdapter,
-    executor::{Outcome, Request, Usage, classify_error, parse_structured_text},
+    executor::{Outcome, Request, SESSION, Session, Usage, classify_error, parse_structured_text},
     service_tier,
 };
 use crate::{
@@ -196,9 +196,18 @@ pub(crate) fn run(
     let _ = fs::remove_file(&out_file);
 
     let mut cmd = codex_cmd(req.env)?;
+    // `resume` takes the directory only in front of it.
+    cmd.args(["exec", "-C"]).arg(req.product);
+    match req.session {
+        Session::Once => {
+            cmd.arg("--ephemeral");
+        }
+        Session::Kept => {}
+        Session::Resumed(_) => {
+            cmd.arg("resume");
+        }
+    }
     cmd.args([
-        "exec",
-        "--ephemeral",
         // Trial copies are plain directories, not Git repositories.
         "--skip-git-repo-check",
         "--dangerously-bypass-approvals-and-sandbox",
@@ -215,12 +224,6 @@ pub(crate) fn run(
     for setting in SUBSCRIPTION_CONFIG {
         cmd.args(["-c", setting]);
     }
-    // How long one wait for a running terminal command may take. The command
-    // itself goes on, and the agent may wait again.
-    cmd.arg("-c").arg(format!(
-        "background_terminal_max_timeout={}",
-        req.limit.command_wait().as_millis()
-    ));
     if req.effort != "off" {
         cmd.args(["-c", &format!("model_reasoning_effort=\"{}\"", req.effort)]);
     }
@@ -236,15 +239,19 @@ pub(crate) fn run(
         }
         _ => {}
     }
-    cmd.arg("-C")
-        .arg(req.product)
-        .args(["-m", req.model, "--json", "--output-schema"])
+    cmd.args(["-m", req.model, "--json", "--output-schema"])
         .arg(&schema_file)
         .arg("-o")
-        .arg(&out_file)
-        .arg("-");
-
-    let stdin_prompt = format!("{}\n\n{}", req.system, req.prompt);
+        .arg(&out_file);
+    let stdin_prompt = match req.session {
+        // The session began with the system text.
+        Session::Resumed(id) => {
+            cmd.arg(id);
+            req.prompt.to_owned()
+        }
+        _ => format!("{}\n\n{}", req.system, req.prompt),
+    };
+    cmd.arg("-");
     let mut pipe = Pipe::open_headless(cmd, req.product, Some(stdin_prompt), req.limit.clone())?;
 
     let mut last_message: Option<String> = None;
@@ -262,6 +269,11 @@ pub(crate) fn run(
             continue;
         }
         match event["type"].as_str() {
+            Some("thread.started") => {
+                if let (Session::Kept, Some(id)) = (req.session, event["thread_id"].as_str()) {
+                    (req.emit)(SESSION, json!({"id": id}))?;
+                }
+            }
             Some("item.started") => {
                 let item = &event["item"];
                 let id = item["id"].as_str().unwrap_or_default();

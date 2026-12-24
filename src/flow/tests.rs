@@ -216,6 +216,7 @@ fn nothing_is_sent_unless_the_extension_answers() -> Result<()> {
         isolate_workflows: true,
         allowed_files: vec![],
         allow_extra_usage: false,
+        session: crate::runtime::executor::Session::Once,
         limit: Limit {
             cancel: Arc::new(AtomicBool::new(false)),
             timeout: Duration::from_secs(60),
@@ -258,7 +259,6 @@ fn existing_db_upgrades_and_observers_see_incremental_changes() -> Result<()> {
             definition: "def",
             before: "tree",
             item: None,
-            continues: None,
         },
         &[],
     )?;

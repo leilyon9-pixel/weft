@@ -1,5 +1,5 @@
 //! Dispatches agent nodes and chats to the resolved executor
-//! (official stateless CLIs by default, with transitional Pi 1.6.1 compatibility).
+//! (official CLIs by default, with transitional Pi 1.6.1 compatibility).
 
 use super::{
     definition::{Give, Kind, Node, Workflow},
@@ -8,7 +8,7 @@ use crate::{
     runner::{Limit, Pipe, inherited_login_dirs, packaged_with_env, pi_turn},
     runtime::{
         self, effort,
-        executor::{self, ExecutorKind},
+        executor::{self, ExecutorKind, Session},
         service_tier,
     },
 };
@@ -107,6 +107,8 @@ pub(super) struct Job<'a> {
     pub isolate_workflows: bool,
     pub allowed_files: Vec<String>,
     pub allow_extra_usage: bool,
+    /// Official CLIs only: Pi never keeps one.
+    pub session: Session<'a>,
     pub limit: Limit,
 }
 
@@ -180,6 +182,7 @@ pub(super) fn run(job: &Job, report: &mut Report, activity: &mut dyn FnMut(&str)
         prompt: job.prompt,
         env: job.env,
         allow_extra_usage: job.allow_extra_usage,
+        session: job.session,
         limit: job.limit.clone(),
         emit: job.emit,
     };
@@ -432,6 +435,7 @@ pub(super) fn chat(
         prompt,
         env: &empty_env,
         allow_extra_usage: false,
+        session: Session::Once,
         limit,
         emit,
     };
@@ -496,6 +500,7 @@ fn chat_pi(
         isolate_workflows: false,
         allowed_files: vec![],
         allow_extra_usage: false,
+        session: Session::Once,
         limit,
         emit,
     };

@@ -274,6 +274,7 @@ impl Flow {
                     isolate_workflows: false,
                     allowed_files: Vec::new(),
                     allow_extra_usage: session.run.allow_extra_usage,
+                    session: crate::runtime::executor::Session::Once,
                     limit: session.limit(node),
                 },
                 spent,

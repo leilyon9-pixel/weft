@@ -5,6 +5,7 @@
 use crate::{
     files,
     runner::{Limit, bind_children, run_logged, subscription_env},
+    runtime::executor::{SESSION, Session as Kept, session_gone},
     sys::{command, create_worktree, data_dir, git},
 };
 use anyhow::{Context as _, Result, bail, ensure};
@@ -34,7 +35,6 @@ pub use conversation::{Conversation, Message, SavedMessage, Scope, Speaker};
 mod definition;
 mod each;
 pub mod layout;
-mod partial;
 mod picture;
 pub use picture::{Picture, picture_at};
 mod process;
@@ -969,7 +969,10 @@ impl Flow {
             }
         }
         if let Some(redo) = &task.redo {
-            notices.push(self.left_off(run.id, redo)?);
+            notices.push(format!(
+                "上一次执行没有做完（{}）。当前目录可能有未完成的改动，检查后在其上继续。",
+                redo.reason
+            ));
         }
         let index = session.dir.join("index");
         let code = Code {
@@ -977,6 +980,17 @@ impl Flow {
             index: &index,
             base: &run.base,
         };
+        let definition = fingerprint(session.workflow.node_text(node)?.as_bytes())?;
+        // All that the conversation of a step rests on.
+        let given = fingerprint(
+            json!([
+                definition,
+                item,
+                inputs.iter().map(|i| (&i.name, &i.fingerprint)).collect::<Vec<_>>()
+            ])
+            .to_string()
+            .as_bytes(),
+        )?;
         let count = self.steps(run.id)?.len() + 1;
         let name = format!("run-{}/{count}-before", run.id);
         let before = code.snapshot(&name)?;
@@ -993,19 +1007,14 @@ impl Flow {
                 } else {
                     StepStatus::Running
                 },
-                definition: &fingerprint(session.workflow.node_text(node)?.as_bytes())?,
+                definition: &definition,
                 before: &before,
                 item: item.as_ref(),
-                continues: task.redo.as_ref().map(|redo| redo.id),
             },
             &inputs,
         )?;
         let dir = self.step_dir(run.id, step);
         fs::create_dir_all(dir.join("outputs"))?;
-        let partial = self.partial_dir(run.id, step)?;
-        if !human {
-            fs::create_dir_all(&partial)?;
-        }
         let place = item
             .as_ref()
             .map_or_else(String::new, |item| format!(" · {}", item.label()));
@@ -1027,9 +1036,14 @@ impl Flow {
                 &notices,
                 item.as_ref(),
             )?;
-            self.run_agent(session, node, step, &inputs, &prompt, &partial, &mut agent, report)
+            let talk = Talk {
+                prompt: &prompt,
+                resume: self.cut_talk(task.redo.as_ref(), &given)?,
+                given: &given,
+            };
+            self.run_agent(session, node, step, &inputs, &talk, &mut agent, report)
         } else {
-            self.run_commands(session, node, step, &inputs, &partial, report)
+            self.run_commands(session, node, step, &inputs, report)
         };
         let name = format!("run-{}/{count}-after", run.id);
         let mut after = code.snapshot(&name)?;
@@ -1091,20 +1105,36 @@ impl Flow {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The conversation of a step that was cut off, if its CLI kept one and it
+    /// was about the same thing, with what to say in it to go on.
+    fn cut_talk(&self, cut: Option<&Step>, given: &str) -> Result<Option<(String, String)>> {
+        let Some(cut) = cut else { return Ok(None) };
+        Ok(self
+            .store
+            .last_event(cut.id, SESSION)?
+            .filter(|kept| kept["given"] == given)
+            .and_then(|kept| kept["id"].as_str().map(str::to_owned))
+            .map(|id| {
+                let text = format!(
+                    "上一次执行中断了（{}）。从停下的地方接着做，已经做完的不要重做。\
+                     当时还在运行的命令和后台任务都已结束，结果没记下来的要重新核对。",
+                    cut.reason
+                );
+                (id, text)
+            }))
+    }
+
     fn run_agent(
         &self,
         session: &Session,
         node: &Node,
         step: i64,
         inputs: &[Input],
-        prompt: &str,
-        partial: &Path,
+        talk: &Talk,
         agent: &mut agent::Report,
         report: &dyn Fn(&str),
     ) -> Result<Verdict> {
         let dir = self.step_dir(session.run.id, step);
-        fs::write(dir.join("prompt.md"), prompt)?;
         let commands = node
             .commands
             .iter()
@@ -1113,15 +1143,21 @@ impl Flow {
         let setup = session.workflow.agent(node)?;
         // A card tells the list's current item, or failing one the latest call.
         let doing = RefCell::new(None::<String>);
-        agent::run(
-            &agent::Job {
-                emit: &|kind, payload| {
+        let system = prompt::system_for(node, Some(&setup), &commands);
+        let env = session.env()?;
+        let mut run = |prompt: &str, kept: Kept| {
+            fs::write(dir.join("prompt.md"), prompt)?;
+            let job = agent::Job {
+                emit: &|kind, mut payload| {
                     if kind == TASKS {
                         let task = progress::current_task(&payload);
                         if let Some(task) = &task {
                             let _ = self.store.set_activity(step, task);
                         }
                         doing.replace(task);
+                    }
+                    if kind == SESSION {
+                        payload["given"] = json!(talk.given);
                     }
                     self.store.event(step, kind, payload)
                 },
@@ -1133,26 +1169,45 @@ impl Flow {
                 schema: agent::schema(node),
                 product: &session.product,
                 dir: &dir,
-                system: &prompt::system_for(node, Some(&setup), &commands, Some(&partial.display().to_string())),
+                system: &system,
                 prompt,
-                commands,
-                env: &session.step_env(partial)?,
+                commands: commands.clone(),
+                env: &env,
                 readable: inputs.iter().map(|i| i.path.clone()).collect(),
                 isolate_workflows: !node.writes,
                 allowed_files: node.files.clone(),
                 allow_extra_usage: session.run.allow_extra_usage,
+                session: kept,
                 limit: session.limit(node),
-            },
-            agent,
-            &mut |text| {
+            };
+            agent::run(&job, agent, &mut |text| {
                 report(&format!("{} · {text}", node.title));
                 // Progress is only for display, so failing to save it must
                 // not end the step.
                 let _ = self
                     .store
                     .set_activity(step, doing.borrow().as_deref().unwrap_or(text));
-            },
-        )?;
+            })
+        };
+        match &talk.resume {
+            Some((id, text)) => {
+                // Noted again here, should this one be cut off as well.
+                self.store
+                    .event(step, SESSION, json!({"id": id, "given": talk.given}))?;
+                match run(text, Kept::Resumed(id)) {
+                    Err(error) if session_gone(&error) => {
+                        self.store.event(
+                            step,
+                            "notice",
+                            json!({"message": "上次的会话已经不在，重新开始这一步"}),
+                        )?;
+                        run(talk.prompt, Kept::Kept)
+                    }
+                    ended => ended,
+                }
+            }
+            None => run(talk.prompt, Kept::Kept),
+        }?;
         let Some(outputs) = &agent.outputs else {
             return Ok(Verdict::failed("没有交出产出".into()));
         };
@@ -1200,7 +1255,6 @@ impl Flow {
         node: &Node,
         step: i64,
         inputs: &[Input],
-        partial: &Path,
         report: &dyn Fn(&str),
     ) -> Result<Verdict> {
         let dir = self.step_dir(session.run.id, step).join("outputs");
@@ -1218,7 +1272,7 @@ impl Flow {
             })
             .collect();
         let mut log = File::create(&path)?;
-        let env = session.step_env(partial)?;
+        let env = session.env()?;
         let mut verdict = Ok(Verdict::passed());
         for name in &node.run {
             let argv = session.argv(name, inputs, &own)?;
@@ -1284,6 +1338,16 @@ impl Flow {
     }
 }
 
+/// What an agent step is told.
+struct Talk<'a> {
+    /// The whole task, for a conversation of its own.
+    prompt: &'a str,
+    /// The conversation to go on with instead, and what to say in it.
+    resume: Option<(String, String)>,
+    /// Identifies what the step was given.
+    given: &'a str,
+}
+
 /// Retain the real index and any commits made by workflow commands too.
 fn record_git_state(dir: &Path, name: &str) -> Result<()> {
     let index = git(dir, &["write-tree"])?;
@@ -1322,14 +1386,6 @@ impl Session {
                 Ok((name.clone(), fill(value, |r| self.value(r, &[], &BTreeMap::new()))?))
             })
             .collect()
-    }
-
-    /// The same, and where the step at hand keeps its finished parts.
-    fn step_env(&self, partial: &Path) -> Result<BTreeMap<String, String>> {
-        let mut env = self.env()?;
-        let dir = partial.to_str().context("路径编码错误")?;
-        env.insert(partial::PARTIAL_ENV.into(), dir.to_owned());
-        Ok(env)
     }
 
     /// `own` are the files the node's commands are to write.

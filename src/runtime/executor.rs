@@ -92,6 +92,27 @@ impl Usage {
     }
 }
 
+/// Whether a CLI keeps the conversation on disk as it goes, so that one cut off
+/// can be gone on with.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Session<'a> {
+    /// Leaves nothing behind.
+    Once,
+    /// Kept. Its id is told in a [`SESSION`] event as soon as it is known.
+    Kept,
+    /// Goes on with the kept one of this id.
+    Resumed(&'a str),
+}
+
+/// The event that tells a kept session's id.
+pub(crate) const SESSION: &str = "session";
+
+/// Whether resuming failed because the CLI no longer has the session.
+pub(crate) fn session_gone(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("No conversation found with session ID") || text.contains("no rollout found for thread id")
+}
+
 pub(crate) struct Request<'a> {
     pub model: &'a str,
     pub effort: &'a str,
@@ -103,6 +124,7 @@ pub(crate) struct Request<'a> {
     pub prompt: &'a str,
     pub env: &'a BTreeMap<String, String>,
     pub allow_extra_usage: bool,
+    pub session: Session<'a>,
     pub limit: Limit,
     pub emit: &'a dyn Fn(&str, Value) -> Result<()>,
 }
@@ -118,7 +140,7 @@ pub(crate) struct Outcome {
     pub denied: Vec<String>,
 }
 
-/// Runs one stateless headless turn on the selected official CLI.
+/// Runs one headless turn on the selected official CLI.
 pub(crate) fn run(
     kind: ExecutorKind,
     req: &Request<'_>,

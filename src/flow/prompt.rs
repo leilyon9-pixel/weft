@@ -4,14 +4,10 @@
 use super::{
     code::fingerprint,
     definition::{Agent, CONSTRAINTS, Node, Workflow},
-    partial::PARTIAL_PREVIEW,
     picture::picture,
     store::{Input, Item, Step},
 };
-use crate::{
-    runner::COMMAND_WAIT,
-    runtime::executor::{self, ExecutorKind},
-};
+use crate::runtime::executor::{self, ExecutorKind};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::json;
@@ -29,13 +25,10 @@ pub struct PromptLayers {
 }
 
 /// `commands` are the node's declared ones by name, as far as they are known.
-/// `partial` is where the step keeps its finished parts, if it can be taken up
-/// again.
 pub fn system_for(
     node: &Node,
     agent: Option<&Agent>,
     commands: &BTreeMap<&str, Vec<String>>,
-    partial: Option<&str>,
 ) -> String {
     let executor = agent.map_or("auto", |a| a.executor.as_str());
     let task_list = match agent.map(|a| executor::resolve(&a.executor, &a.model)) {
@@ -67,20 +60,11 @@ pub fn system_for(
                  做完一项就更新一项；换到下一件事时说一句话。"
             );
         }
-        let _ = writeln!(
-            text,
-            "- 每条终端命令都要有时限，一般不超过 {} 分钟。确实要跑更久的，先估好时间并显式设长时限，\
-             或放到后台、把输出写进文件，隔一会儿看一次。",
-            COMMAND_WAIT.as_secs() / 60
+        // The CLI asks for the outputs as soon as the model stops talking, even
+        // with a command it needs still running.
+        text.push_str(
+            "- 需要结果的命令转到后台后还没结束时，不要交付，在前台等它结束再继续。\n",
         );
-        if let Some(dir) = partial {
-            let _ = writeln!(
-                text,
-                "- 这一步随时可能中断，接手的那次执行只看得到当前目录、任务清单和 {dir}。\
-                 每做完一部分，就立刻把结论、数据和写好的产出存成那里的文件，不要攒到最后；\
-                 自己写的长脚本也要逐项存结果，重跑时跳过已有的。"
-            );
-        }
         text.push_str(
             "- 完成后严格按指定的 JSON Schema 输出全部产出字段（不要输出未声明的多余字段）。\n",
         );
@@ -181,12 +165,7 @@ pub fn layers(
     }
     let task = format!("{role}{bindings}");
     Ok(PromptLayers {
-        system: system_for(
-            node,
-            workflow.agent(node).ok(),
-            &declared(workflow, node),
-            Some(PARTIAL_PREVIEW),
-        ),
+        system: system_for(node, workflow.agent(node).ok(), &declared(workflow, node)),
         role,
         bindings,
         task,
@@ -237,12 +216,7 @@ pub fn preview_definition(
     }
     let task = format!("{role}{bindings}");
     Ok(PromptLayers {
-        system: system_for(
-            node,
-            workflow.agent(node).ok(),
-            &declared(workflow, node),
-            Some(PARTIAL_PREVIEW),
-        ),
+        system: system_for(node, workflow.agent(node).ok(), &declared(workflow, node)),
         role,
         bindings,
         task,

@@ -13,7 +13,7 @@ use super::{
     prompt,
     store::{Input, StepStatus},
 };
-use crate::{effort, runner::Limit, service_tier};
+use crate::{effort, runner::Limit, runtime::executor, service_tier};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -422,7 +422,7 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
             schema: agent::schema(&trial_node),
             product: &sandbox_product,
             dir: &sandbox_step,
-            system: &prompt::system_for(&trial_node, Some(&agent_cfg), &commands_ref, None),
+            system: &prompt::system_for(&trial_node, Some(&agent_cfg), &commands_ref),
             prompt: &prompt_text,
             commands: commands_ref,
             env: &case.env,
@@ -430,6 +430,7 @@ pub fn run_trial(options: &TrialOptions, report_activity: &dyn Fn(&str)) -> Resu
             isolate_workflows: true,
             allowed_files: trial_node.files.clone(),
             allow_extra_usage: false,
+            session: executor::Session::Once,
             limit: Limit {
                 cancel: Arc::new(AtomicBool::new(false)),
                 timeout: Duration::from_secs(timeout_minutes.saturating_mul(60)),

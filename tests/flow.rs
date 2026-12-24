@@ -19,10 +19,10 @@ use tempfile::TempDir;
 
 mod each_item;
 mod parallel;
-mod partial;
 mod real_cli;
 mod run_commit;
 mod run_edit;
+mod session_resume;
 mod triggers;
 
 /// What the model does when asked next.
@@ -2539,7 +2539,8 @@ fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
             process.exit(0);
         }
         assert(args.includes("--print"));
-        assert(args.includes("--no-session-persistence"));
+        // Kept, so that a step that is cut off can go on in it.
+        assert(!args.includes("--no-session-persistence") && !args.includes("--resume"));
         assert(args.includes("--dangerously-skip-permissions"));
         for (const limit of ["--restricted", "--safe-mode", "--tools", "--allowedTools", "--disallowedTools",
                 "--strict-mcp-config", "--disable-slash-commands", "--mcp-config", "--add-dir", "--permission-mode"]) {
@@ -2553,9 +2554,9 @@ fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
                 "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_OAUTH_TOKEN"]) {
             assert.equal(settings.env[key], "", key);
         }
-        // Terminal calls get the node's time.
-        assert.equal(settings.env.BASH_MAX_TIMEOUT_MS, "420000");
-        assert.equal(settings.env.BASH_DEFAULT_TIMEOUT_MS, "420000");
+        // Commands keep the CLI's own time limits.
+        assert(!Object.keys(settings.env).some((key) => key.includes("TIMEOUT")));
+        assert(args[args.indexOf("--system-prompt") + 1].includes("后台"));
         assert.equal(process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1");
         const system = args[args.indexOf("--system-prompt") + 1];
         assert(system.includes("完整权限") && system.includes('version：["git","--version"]'), system);
@@ -2602,7 +2603,7 @@ fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
             process.exit(0);
         }
         assert.equal(args[0], "exec");
-        assert(args.includes("--ephemeral"));
+        assert(!args.includes("--ephemeral") && !args.includes("resume"));
         assert(args.includes("--dangerously-bypass-approvals-and-sandbox"));
         for (const limit of ["-s", "--sandbox", "--disable", "--ignore-user-config", "--ignore-rules"]) {
             assert(!args.includes(limit), limit);
@@ -2617,7 +2618,7 @@ fn official_clis_start_with_full_access_and_deliver_via_schema() -> Result<()> {
             assert.equal(args[args.indexOf(pinned) - 1], "-c", pinned);
         }
         assert(args.includes("project_doc_max_bytes=0"));
-        assert(args.includes("background_terminal_max_timeout=600000"));
+        assert(!args.some((arg) => arg.startsWith("background_terminal")));
         assert(args.includes('model_reasoning_effort="xhigh"'));
         const prompt = readFileSync(0, "utf8");
         assert(prompt.includes("CLAUDE_PLAN_OK"));
@@ -3079,9 +3080,8 @@ fn official_cli_trial_writes_its_own_copy_and_chat_proposes_via_schema() -> Resu
         assert(args.includes("--dangerously-skip-permissions"));
         assert(!args.includes("--tools") && !args.includes("--restricted"));
         const settings = JSON.parse(readFileSync(args[args.indexOf("--settings") + 1], "utf8"));
-        // One command may not use up all the time by default.
-        assert.equal(settings.env.BASH_DEFAULT_TIMEOUT_MS, "600000");
-        assert.equal(settings.env.BASH_MAX_TIMEOUT_MS, "3600000");
+        assert.equal(settings.env.BASH_MAX_TIMEOUT_MS, undefined);
+        assert(args.includes("--no-session-persistence"));
         const system = args[args.indexOf("--system-prompt") + 1];
         assert(system.includes("完整权限") && !system.includes("只读"), system);
         console.log(JSON.stringify({type:"system",subtype:"init",apiKeySource:"none"}));
