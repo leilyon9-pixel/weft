@@ -1,0 +1,604 @@
+{
+  "format": 1,
+  "name": "V18 双循环",
+  "agent": {
+    "executor": "auto",
+    "model": "anthropic/claude-opus-5-6",
+    "effort": "medium"
+  },
+  "env": {},
+  "commands": {
+    "check_modules": [
+      "node",
+      "tools/flow/check-modules.mjs"
+    ],
+    "commit": [
+      "git",
+      "commit",
+      "-F",
+      "{art.commit_message}"
+    ],
+    "radar": [
+      "node",
+      "tools/radar/structural-radar.mjs"
+    ],
+    "radar_test": [
+      "node",
+      "tools/radar/test-radar.mjs"
+    ],
+    "stage": [
+      "git",
+      "add",
+      "-A"
+    ]
+  },
+  "requires": [
+    {
+      "name": "Git 提交身份",
+      "run": [
+        "git",
+        "config",
+        "user.email"
+      ],
+      "fix": "运行 git config 设置 user.name 和 user.email"
+    },
+    {
+      "name": "V18 游戏仓库工具",
+      "run": [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "if (!((Test-Path tools/radar/structural-radar.mjs) -and (Test-Path tools/radar/test-radar.mjs) -and (Test-Path tools/flow/check-modules.mjs))) { exit 1 }"
+      ],
+      "fix": "在已合入 V18 Phase 3 工具的游戏仓库里运行，不要在 Weft 仓库里运行"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "contract",
+      "title": "立项编译",
+      "kind": "agent",
+      "reads": [
+        "run.requirement"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "contract": "产品契约：品类、对标、90 分定义、红线、五档锚点、防退化基线",
+        "stage": "当前阶段（Stage 1–4）、判定依据、本阶段允许与禁止的事"
+      },
+      "pass": {},
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "approve",
+      "title": "确认契约",
+      "kind": "human",
+      "reads": [
+        "run.requirement",
+        "contract.contract",
+        "contract.stage"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {},
+      "pass": {},
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": {
+        "goto": "contract",
+        "max": 3,
+        "send": [
+          "contract.contract",
+          "approve.comment"
+        ]
+      },
+      "agent": null
+    },
+    {
+      "id": "calibrate",
+      "title": "裁判校准",
+      "kind": "agent",
+      "reads": [
+        "contract.contract",
+        "approve.constraints"
+      ],
+      "files": [],
+      "writes": true,
+      "gives": {
+        "report": "沿用或重考的依据、MAE、排序结果、协议修订",
+        "verdict": {
+          "choices": [
+            "pass",
+            "fail"
+          ],
+          "about": "裁判是否有资格打分"
+        }
+      },
+      "pass": {
+        "verdict": "pass"
+      },
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": {
+        "goto": "calibrate",
+        "max": 2,
+        "send": [
+          "calibrate.report"
+        ]
+      },
+      "agent": null
+    },
+    {
+      "id": "diagnose",
+      "title": "硬检查与结构雷达",
+      "kind": "agent",
+      "reads": [
+        "contract.contract",
+        "contract.stage",
+        "approve.constraints"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "l1": "L1 硬检查逐项结果，注明 Tier 1 是否通过",
+        "radar": "武器、地图、经济与多策略种群的结构指标及告警"
+      },
+      "pass": {},
+      "commands": [
+        "check_modules",
+        "radar_test",
+        "radar"
+      ],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "evidence",
+      "title": "匿名取证",
+      "kind": "agent",
+      "reads": [
+        "diagnose.l1",
+        "calibrate.report"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "notes": "编号对应关系、采集方法和缺失素材，不给裁判",
+        "pack": "只含匿名编号、素材绝对路径和遥测的盲评包"
+      },
+      "pass": {},
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "judge",
+      "title": "基线盲评",
+      "kind": "agent",
+      "reads": [
+        "evidence.pack"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "report": "逐档证据、硬伤、UNVERIFIED 项、静态工艺分和成品综合分"
+      },
+      "pass": {},
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "map",
+      "title": "画像缺口",
+      "kind": "agent",
+      "reads": [
+        "diagnose.l1",
+        "diagnose.radar",
+        "judge.report"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "gaps": "按严重程度排序的结构缺口",
+        "matrix": "5 类画像 × 4 类场景的得分矩阵及依据"
+      },
+      "pass": {},
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "macro",
+      "title": "宏观战略评审",
+      "kind": "agent",
+      "reads": [
+        "contract.contract",
+        "contract.stage",
+        "approve.constraints",
+        "diagnose.radar",
+        "judge.report",
+        "map.matrix",
+        "map.gaps"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "adr": "已废弃方案的累计复盘，没有则写无",
+        "epic": "Epic 战役单：瓶颈、目标、1–2 个候选方案、胜出指标、产能分配",
+        "verdict": {
+          "choices": [
+            "start",
+            "hold"
+          ],
+          "about": "是否满足触发条件并立项"
+        }
+      },
+      "pass": {
+        "verdict": "start"
+      },
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "sandbox",
+      "title": "白模赛马",
+      "kind": "agent",
+      "reads": [
+        "macro.epic",
+        "contract.stage",
+        "approve.constraints",
+        "evidence.notes"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "metrics": "按匿名编号列出的种群指标与胜出门槛",
+        "pack": "含基线和各方案的匿名对照包，不透露身份",
+        "prototypes": "各方案的位置、做法、匿名编号对应关系"
+      },
+      "pass": {},
+      "commands": [
+        "radar"
+      ],
+      "run": [],
+      "timeout_minutes": 180,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "ab",
+      "title": "A/B 对照",
+      "kind": "agent",
+      "reads": [
+        "sandbox.pack",
+        "sandbox.metrics"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "report": "胜出编号、成对比较、指标对照和淘汰理由",
+        "verdict": {
+          "choices": [
+            "pass",
+            "fail"
+          ],
+          "about": "是否有方案显著跃升"
+        }
+      },
+      "pass": {
+        "verdict": "pass"
+      },
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": {
+        "goto": "macro",
+        "max": 2,
+        "send": [
+          "macro.epic",
+          "macro.adr",
+          "sandbox.prototypes",
+          "ab.report"
+        ]
+      },
+      "agent": null
+    },
+    {
+      "id": "split",
+      "title": "拆模块单",
+      "kind": "agent",
+      "reads": [
+        "macro.epic",
+        "macro.adr",
+        "contract.stage",
+        "approve.constraints",
+        "sandbox.prototypes",
+        "ab.report"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "art_tasks": "美术任务单，没有则写无",
+        "frozen": "建议冻结的旧单及理由",
+        "tasks": "按模块排序的任务单，五项齐全，含验收标准和 ADR 落档"
+      },
+      "pass": {},
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "implement",
+      "title": "模块开发",
+      "kind": "agent",
+      "reads": [
+        "split.tasks",
+        "sandbox.prototypes",
+        "ab.report",
+        "approve.constraints"
+      ],
+      "files": [],
+      "writes": true,
+      "gives": {
+        "summary": "各任务单改了什么、验证了什么、没做什么"
+      },
+      "pass": {},
+      "commands": [
+        "check_modules",
+        "radar_test",
+        "radar"
+      ],
+      "run": [],
+      "timeout_minutes": 240,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "art",
+      "title": "美术制作",
+      "kind": "agent",
+      "reads": [
+        "split.art_tasks",
+        "contract.stage",
+        "approve.constraints",
+        "implement.summary",
+        "implement.changes"
+      ],
+      "files": [],
+      "writes": true,
+      "gives": {
+        "commit_message": "涵盖开发和美术改动的提交说明，第一行不超过 50 字",
+        "summary": "资产、来源和实机效果，没有美术单则写无"
+      },
+      "pass": {},
+      "commands": [
+        "check_modules"
+      ],
+      "run": [],
+      "timeout_minutes": 180,
+      "on_fail": null,
+      "agent": {
+        "executor": "auto",
+        "model": "openai-codex/gpt-6.2-sol",
+        "effort": "medium"
+      }
+    },
+    {
+      "id": "check",
+      "title": "自动检查",
+      "kind": "command",
+      "reads": [
+        "art.changes"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {},
+      "pass": {},
+      "commands": [],
+      "run": [
+        "check_modules",
+        "radar_test"
+      ],
+      "timeout_minutes": null,
+      "on_fail": {
+        "goto": "implement",
+        "max": 3,
+        "send": [
+          "check.log"
+        ]
+      },
+      "agent": null
+    },
+    {
+      "id": "review",
+      "title": "独立验收",
+      "kind": "agent",
+      "reads": [
+        "approve.constraints",
+        "split.tasks",
+        "art.changes",
+        "macro.epic",
+        "check.log"
+      ],
+      "files": [
+        "AGENTS.md"
+      ],
+      "writes": false,
+      "gives": {
+        "report": "逐项核对结论：问题、证据位置、已核实项与未核实项",
+        "verdict": {
+          "choices": [
+            "pass",
+            "fail"
+          ],
+          "about": "是否通过"
+        }
+      },
+      "pass": {
+        "verdict": "pass"
+      },
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": {
+        "goto": "implement",
+        "max": 2,
+        "send": [
+          "review.report"
+        ]
+      },
+      "agent": null,
+      "role": "independent-review@1.0.0",
+      "bind": {
+        "constraints": "approve.constraints",
+        "criteria": "split.tasks",
+        "diff": "art.changes",
+        "requirement": "macro.epic",
+        "test_log": "check.log"
+      },
+      "knowledge": {
+        "guidelines": "AGENTS.md"
+      }
+    },
+    {
+      "id": "recheck",
+      "title": "L1 复检与取证",
+      "kind": "agent",
+      "reads": [
+        "contract.contract",
+        "diagnose.l1",
+        "diagnose.radar",
+        "art.changes",
+        "review.report"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "metrics": "与基线对照的硬指标和结构指标",
+        "pack": "只含匿名编号、素材绝对路径和遥测的盲评包",
+        "verdict": {
+          "choices": [
+            "pass",
+            "fail"
+          ],
+          "about": "硬检查和防退化基线是否通过"
+        }
+      },
+      "pass": {
+        "verdict": "pass"
+      },
+      "commands": [
+        "check_modules",
+        "radar_test",
+        "radar"
+      ],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": {
+        "goto": "implement",
+        "max": 2,
+        "send": [
+          "recheck.metrics"
+        ]
+      },
+      "agent": null
+    },
+    {
+      "id": "orm",
+      "title": "里程碑盲评",
+      "kind": "agent",
+      "reads": [
+        "recheck.pack"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {
+        "report": "逐档证据、硬伤、UNVERIFIED 项、静态工艺分和成品综合分"
+      },
+      "pass": {},
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": null,
+      "agent": null
+    },
+    {
+      "id": "accept",
+      "title": "里程碑拍板",
+      "kind": "human",
+      "reads": [
+        "contract.stage",
+        "macro.epic",
+        "judge.report",
+        "orm.report",
+        "recheck.metrics",
+        "review.report",
+        "split.frozen",
+        "implement.summary",
+        "art.summary"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {},
+      "pass": {},
+      "commands": [],
+      "run": [],
+      "timeout_minutes": null,
+      "on_fail": {
+        "goto": "macro",
+        "max": 3,
+        "send": [
+          "macro.epic",
+          "macro.adr",
+          "orm.report",
+          "recheck.metrics",
+          "accept.comment"
+        ]
+      },
+      "agent": null
+    },
+    {
+      "id": "commit",
+      "title": "提交成果",
+      "kind": "command",
+      "reads": [
+        "accept.constraints",
+        "art.changes",
+        "art.commit_message"
+      ],
+      "files": [],
+      "writes": false,
+      "gives": {},
+      "pass": {},
+      "commands": [],
+      "run": [
+        "stage",
+        "commit"
+      ],
+      "timeout_minutes": null,
+      "on_fail": null,
+      "agent": null
+    }
+  ]
+}
